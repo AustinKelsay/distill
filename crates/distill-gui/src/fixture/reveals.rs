@@ -242,7 +242,10 @@ pub fn read_log_listed() -> State {
             1,
             Reader::Owner,
             Some("claude-code/5d1f0c2a"),
-            ReadResult::Served { events: 42 },
+            ReadResult::Served {
+                events: 42,
+                placeholders: None,
+            },
         ),
         entry(
             2,
@@ -266,7 +269,10 @@ pub fn read_log_listed() -> State {
             6,
             cloud("model-a"),
             Some("claude-code/5d1f0c2a"),
-            ReadResult::Served { events: 42 },
+            ReadResult::Served {
+                events: 42,
+                placeholders: None,
+            },
         ),
         entry(
             12,

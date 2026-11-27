@@ -192,7 +192,8 @@ impl Finding {
     pub fn is_secret(&self) -> bool {
         self.kind.class() == Class::Secret
     }
-    /// What a model reads in its place: `[secret: <kind> #<fingerprint>]`.
+    /// What a reader sees in its place: `[secret: <kind> #<fingerprint>]` for a secret, or
+    /// `[detail: <kind> #<fingerprint>]` for a personal detail (ADR 0002, ADR 0011).
     pub fn placeholder(&self) -> String {
         detect::placeholder(self.kind, self.fingerprint.short())
     }
@@ -413,8 +414,8 @@ pub(crate) fn events_digest(events: &[Event]) -> String {
 
 impl Findings {
     /// Whether these findings are current for `facts` with `key` and `config`. Only the pattern
-    /// scan's count: a missing or out-of-date model section never holds up a read, because
-    /// personal details are never masked.
+    /// scan's count here: a missing or out-of-date model section never holds up a default read,
+    /// while opt-in `--require-detail-scan` checks [`model_details_current`](Self::model_details_current).
     pub fn is_current(&self, facts: &SessionMeta, key: &FingerprintKey, config: &Config) -> bool {
         self.session == facts.key()
             && self.made_from == MadeFrom::current(facts, key, config)
@@ -425,6 +426,21 @@ impl Findings {
         self.events_sha256
             .as_deref()
             .is_some_and(|have| have == events_digest(events))
+    }
+    /// Whether this session's model personal-detail pass has completed for the current events
+    /// digest and configured detail model (or any model when `detail_model` is unset).
+    pub(crate) fn model_details_current(&self, config: &Config) -> bool {
+        self.model_details_current_for(config.steward.detail_model())
+    }
+    /// Whether this session's model personal-detail pass has completed for the current events
+    /// digest and `expected_model` (if `Some`).
+    pub(crate) fn model_details_current_for(&self, expected_model: Option<&str>) -> bool {
+        self.model.as_ref().is_some_and(|m| {
+            m.made_from.detector == crate::details::MODEL_DETECTOR_VERSION
+                && m.made_from
+                    .fits(&self.made_from, self.events_sha256.as_deref())
+                && expected_model.is_none_or(|want| m.made_from.model == want)
+        })
     }
     /// The model's findings, when they fit the events the pattern findings were made from.
     pub fn model_findings(&self) -> &[Finding] {
@@ -566,7 +582,7 @@ fn place_answers(
 
 /// Whether `body[start..end]` is not part of a longer word: a letter or digit at either edge of
 /// it has none beside it.
-fn whole_word(body: &str, start: usize, end: usize) -> bool {
+pub(crate) fn whole_word(body: &str, start: usize, end: usize) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let inner = &body[start..end];
     let before = body[..start].chars().next_back();

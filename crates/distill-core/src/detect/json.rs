@@ -76,6 +76,31 @@ pub(super) fn detect_json(det: &Detector, text: &str, depth: u32) -> Option<Vec<
     Some(hits)
 }
 
+/// Personal-detail hits in `text` read as JSON, ignoring credential-key classification so personal
+/// details that overlap secrets are still recovered on read in `PlaceholderMode::All` (ADR 0011).
+pub(super) fn detect_personal_json(det: &Detector, text: &str, depth: u32) -> Option<Vec<Hit>> {
+    if !text.trim_start().starts_with(['{', '[', '"']) {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for tok in json_tokens(text)? {
+        let raw = &text[tok.start..tok.end];
+        if !raw.starts_with('"') {
+            continue;
+        }
+        let (s, map) = decode(raw);
+        for h in det.detect_personal_at(&s, depth + 1) {
+            let range = map.encoded(&h.range);
+            hits.push(Hit {
+                kind: h.kind,
+                range: tok.start + range.start..tok.start + range.end,
+                value: h.value,
+            });
+        }
+    }
+    Some(hits)
+}
+
 /// Whether a key names a credential, so that its value is a secret whole.
 pub(super) fn is_credential_key(key: &str) -> bool {
     if weak::is_identifier_name(key) || weak::is_pass_suffixed(key) {

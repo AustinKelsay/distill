@@ -31,6 +31,9 @@ pub struct Args {
     /// Print one session key per line for piping into `distill read --format jsonl --stdin`
     #[arg(long)]
     keys: bool,
+    /// Prefilter to sessions whose stored findings report a current model personal-detail scan
+    #[arg(long)]
+    require_detail_scan: bool,
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
@@ -50,7 +53,8 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
         })
     };
     let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
-    let filter = a.filter.into_filter()?;
+    let mut filter = a.filter.into_filter()?;
+    filter.require_detail_scan = a.require_detail_scan;
     if a.keys {
         return match read::list_keys(
             &ctx.home,

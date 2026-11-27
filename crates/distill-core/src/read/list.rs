@@ -65,6 +65,10 @@ pub struct Filter {
     pub tools: Vec<String>,
     /// Only sessions whose current card has this outcome.
     pub outcome: Option<Outcome>,
+    /// Only sessions whose model personal-detail scan is current, checked against stored
+    /// findings metadata without opening event files (#217; `distill read --require-detail-scan`
+    /// additionally verifies against the events file).
+    pub require_detail_scan: bool,
     /// Only the session with this key (`harness/id`): the window reads one session's row with
     /// it, after the owner tags it.
     pub session: Option<String>,
@@ -271,6 +275,7 @@ fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<Ve
         .iter()
         .filter(|m| filter.matches(m, &originals))
         .filter(|m| filter.card_matches(home, config, key.as_ref(), m, &finds))
+        .filter(|m| filter.detail_scan_matches(home, config, key.as_ref(), m))
         .cloned()
         .collect())
 }
@@ -544,6 +549,22 @@ impl Filter {
         }
     }
 
+    /// Whether `m`'s stored findings report a current model personal-detail scan when
+    /// `require_detail_scan` is set. Prefilters from stored metadata without opening event files.
+    pub(super) fn detail_scan_matches(
+        &self,
+        home: &Home,
+        config: &Config,
+        key: Option<&FingerprintKey>,
+        m: &SessionMeta,
+    ) -> bool {
+        !self.require_detail_scan
+            || key.as_ref().is_some_and(|k| {
+                findings::load(home, m)
+                    .is_some_and(|f| f.is_current(m, k, config) && f.model_details_current(config))
+            })
+    }
+
     /// Whether `card` (with its findings `found`) has the tags and outcome the filter names and
     /// none of `exclude_tags`, if any: each tag among the card's tags as they are shown
     /// (`cards::viewed`), all told apart by `tags::screened` with `finds`.
@@ -637,41 +658,6 @@ pub(super) fn facts_line_for_model(
     }
     if let Some(branch) = &f.git_branch {
         line += &format!(" · branch {}", replace_fact_secrets(branch, detector, key));
-    }
-    if !f.models.is_empty() {
-        line += &format!(" · models {}", f.models.join(", "));
-    }
-    if let Some(at) = &f.started_at {
-        line += &format!(" · started {at}");
-    }
-    if let Some(at) = &f.ended_at {
-        line += &format!(" · ended {at}");
-    }
-    line += &format!(
-        " · {}, {}",
-        count(f.counts.events, "event"),
-        count(f.counts.tool_calls, "tool call")
-    );
-    if f.mirror {
-        line += " · mirror";
-    }
-    if f.steward {
-        line += " · previous steward";
-    }
-    line
-}
-
-/// A session's facts on one line, for a model.
-pub(super) fn facts_line(f: &SessionMeta) -> String {
-    let mut line = format!("{} · {}", f.key(), f.harness.label());
-    if let Some(m) = &f.machine {
-        line += &format!(" · on {m}");
-    }
-    if let Some(cwd) = &f.cwd {
-        line += &format!(" · project {cwd}");
-    }
-    if let Some(branch) = &f.git_branch {
-        line += &format!(" · branch {branch}");
     }
     if !f.models.is_empty() {
         line += &format!(" · models {}", f.models.join(", "));

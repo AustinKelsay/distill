@@ -1634,3 +1634,93 @@ fn a_url_query_value_ends_at_the_next_parameter() {
         hits(Kind::AssignedSecret, &[&pw])
     );
 }
+
+#[test]
+fn detail_placeholders_format_distinctly_and_are_not_redetected() {
+    let secret_ph = placeholder(Kind::OpenaiKey, "01234567");
+    let detail_ph = placeholder(Kind::Email, "89abcdef");
+    assert_eq!(secret_ph, "[secret: openai_key #01234567]");
+    assert_eq!(detail_ph, "[detail: email #89abcdef]");
+
+    // Neither secret nor detail placeholders are re-detected as secrets or credential fields.
+    let text = format!("token={detail_ph} email={detail_ph} key={secret_ph}");
+    assert_eq!(found(&text), []);
+    assert!(!field_found(&json!({ "password": detail_ph })));
+}
+
+#[test]
+fn personal_detail_patterns_cover_tool_inputs_and_json_tool_results() {
+    let owner = Owner {
+        username: Some("alice".into()),
+        terms: vec!["Acme Labs".into()],
+    };
+    let det = Detector::new(&owner);
+
+    // ToolCall input (JSON value): git author email, home path username, tailnet host/IP, personal term.
+    let input = json!({
+        "command": "git commit --author='Alice <alice@example.com>' && ssh box.tail1234.ts.net 100.100.2.3",
+        "path": "/Users/alice/Acme Labs/repo/src/main.rs"
+    });
+    let value_kinds: Vec<(Kind, String)> = det
+        .detect_value(&input)
+        .into_iter()
+        .map(|v| (v.hit.kind, v.hit.value))
+        .collect();
+    assert_eq!(
+        value_kinds,
+        [
+            (Kind::Email, "alice@example.com".into()),
+            (Kind::TailnetHost, "box.tail1234.ts.net".into()),
+            (Kind::TailnetAddress, "100.100.2.3".into()),
+            (Kind::Username, "alice".into()),
+            (Kind::PersonalTerm, "Acme Labs".into()),
+        ]
+    );
+
+    // ToolResult text (JSON-encoded tool output): decoded and mapped back to byte ranges.
+    let result_json = json!({
+        "author": "Author: Alice <alice@example.com>",
+        "home": "/home/alice/work",
+        "host": "node.tailbeef.ts.net"
+    })
+    .to_string();
+    let result_kinds: Vec<(Kind, String)> = det
+        .detect(&result_json)
+        .into_iter()
+        .map(|h| (h.kind, h.value))
+        .collect();
+    assert_eq!(
+        result_kinds,
+        [
+            (Kind::Email, "alice@example.com".into()),
+            (Kind::Username, "alice".into()),
+            (Kind::TailnetHost, "node.tailbeef.ts.net".into()),
+        ]
+    );
+}
+
+#[test]
+fn detect_personal_recovers_details_overlapping_secrets_in_text_and_nested_json() {
+    let secret = s(&["sk-proj-", "999988887777666655554444"]);
+    let email = format!("riley.person+{secret}@example.org");
+    let det = Detector::new(&Owner {
+        username: Some("alice".into()),
+        terms: vec![],
+    });
+
+    // Plain text: `detect()` drops the email because a secret overlaps it, while
+    // `detect_personal()` recovers the full email span for read-time partial-overlap masking.
+    let plain_hits = det.detect_personal(&format!("Contact {email}"));
+    assert_eq!(plain_hits.len(), 1);
+    assert_eq!(plain_hits[0].kind, Kind::Email);
+    assert_eq!(plain_hits[0].value, email);
+
+    // JSON with escapes before the hit, nested JSON, and a credential-named key.
+    let inner = json!({ "password": format!("line1\n{email}") }).to_string();
+    let outer = json!({ "payload": inner }).to_string();
+    let json_hits = det.detect_personal(&outer);
+    assert_eq!(json_hits.len(), 1);
+    assert_eq!(json_hits[0].kind, Kind::Email);
+    assert_eq!(json_hits[0].value, email);
+    assert!(outer[json_hits[0].range.clone()].contains("riley.person"));
+}

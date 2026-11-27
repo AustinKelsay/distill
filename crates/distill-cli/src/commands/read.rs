@@ -5,7 +5,7 @@ use std::io::{BufRead, BufWriter, Write};
 use std::ops::ControlFlow;
 
 use anyhow::{Result, bail};
-use distill_core::read::{self, Range, Read, StreamOptions, Streamed};
+use distill_core::read::{self, PlaceholderMode, Range, Read, StreamOptions, Streamed};
 use distill_core::runtime::LocalRuntime;
 use distill_core::trust::Reader;
 
@@ -17,6 +17,22 @@ pub enum Format {
     #[default]
     Text,
     Jsonl,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaceholdersArg {
+    #[default]
+    Secrets,
+    All,
+}
+
+impl From<PlaceholdersArg> for PlaceholderMode {
+    fn from(arg: PlaceholdersArg) -> Self {
+        match arg {
+            PlaceholdersArg::Secrets => PlaceholderMode::SecretsOnly,
+            PlaceholdersArg::All => PlaceholderMode::All,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -32,6 +48,15 @@ pub struct Args {
     /// Output format: `text` (default, notice-wrapped) or `jsonl` (`schema_version: 1` records)
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+    /// Which detected values become placeholders: `secrets` (default) or `all` (secrets and personal details)
+    #[arg(long, value_enum, default_value_t = PlaceholdersArg::Secrets)]
+    placeholders: PlaceholdersArg,
+    /// Rewrite the session's project root to `<project>` and owner home prefix to `<home>` (requires `--format jsonl`)
+    #[arg(long)]
+    normalize_paths: bool,
+    /// Withhold sessions whose model personal-detail scan is not current (requires `--format jsonl`)
+    #[arg(long)]
+    require_detail_scan: bool,
     /// Read one session key per line from standard input (requires `--format jsonl`)
     #[arg(long)]
     stdin: bool,
@@ -50,21 +75,29 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
         to: a.to,
     };
     let has_range = range.from.is_some() || range.to.is_some();
+    let placeholders: PlaceholderMode = a.placeholders.into();
 
     match a.format {
         Format::Text => {
             if a.stdin {
                 bail!("--stdin requires --format jsonl");
             }
+            if a.normalize_paths {
+                bail!("--normalize-paths requires --format jsonl");
+            }
+            if a.require_detail_scan {
+                bail!("--require-detail-scan requires --format jsonl");
+            }
             if a.sessions.len() != 1 {
                 bail!("provide one session key (or use --format jsonl for multiple sessions)");
             }
-            match read::read(
+            match read::read_with(
                 &ctx.home,
                 &LocalRuntime::ollama(),
                 &reader,
                 &a.sessions[0],
                 range,
+                placeholders,
             )? {
                 Read::Text(text) => out(ctx.json, &serde_json::json!({ "text": text }), || {
                     print!("{text}")
@@ -98,7 +131,12 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
                 &LocalRuntime::ollama(),
                 &reader,
                 &keys,
-                &StreamOptions { range },
+                &StreamOptions {
+                    range,
+                    placeholders,
+                    normalize_paths: a.normalize_paths,
+                    require_detail_scan: a.require_detail_scan,
+                },
                 |rec| {
                     serde_json::to_writer(&mut writer, rec)?;
                     writer.write_all(b"\n")?;

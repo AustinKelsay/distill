@@ -267,17 +267,46 @@ fn list_keys_pipes_into_structured_jsonl_read_and_preserves_legacy_text_and_json
     let claude = tmp.path().join("claude");
     fs::create_dir_all(claude.join("proj")).unwrap();
     let secret = format!("{}{}", "sk-ant-", "api03-9999999999abcdefghij1234567890");
+    let email = "alice@example.com";
     fs::write(
         claude.join("proj/s1.jsonl"),
         format!(
-            "{{\"type\":\"user\",\"cwd\":\"/work/app\",\"timestamp\":\"2026-11-10T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"first session {secret}\"}}}}\n\
+            "{{\"type\":\"user\",\"cwd\":\"/work/app\",\"timestamp\":\"2026-11-10T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"first session {secret} {email}\"}}}}\n\
              {{\"type\":\"assistant\",\"timestamp\":\"2026-11-10T10:00:05Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"m\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}\n"
         ),
     )
     .unwrap();
     fs::write(
         claude.join("proj/s2.jsonl"),
-        "{\"type\":\"user\",\"cwd\":\"/work/app\",\"timestamp\":\"2026-11-10T11:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"second session\"}}\n",
+        [
+            serde_json::json!({
+                "type": "user",
+                "cwd": "/Users/alice/app",
+                "timestamp": "2026-11-10T11:00:00Z",
+                "message": { "role": "user", "content": "second session in /Users/alice/app/src and /Users/alice/notes.txt" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": "2026-11-10T11:00:05Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "m",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "t-read",
+                        "name": "Read",
+                        "input": {
+                            "path": "/Users/alice/app/Cargo.toml",
+                            "note": "/Users/alice/other/file.txt"
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n",
     )
     .unwrap();
     let closed = TcpListener::bind("127.0.0.1:0")
@@ -456,4 +485,147 @@ fn list_keys_pipes_into_structured_jsonl_read_and_preserves_legacy_text_and_json
         &[],
     );
     assert!(!ok && out.is_empty() && err.contains("distill providers add unheard-of --trusted"));
+
+    // Reject `--normalize-paths` and `--require-detail-scan` on `--format text`.
+    let (ok_norm, _, bad_norm) = m.run(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--normalize-paths",
+            "claude-code/s1",
+        ],
+        &[],
+    );
+    assert!(
+        !ok_norm && bad_norm.contains("--format jsonl"),
+        "{bad_norm}"
+    );
+    let (ok_req, _, bad_req) = m.run(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--require-detail-scan",
+            "claude-code/s1",
+        ],
+        &[],
+    );
+    assert!(!ok_req && bad_req.contains("--format jsonl"), "{bad_req}");
+
+    // Default `--placeholders secrets` leaves personal details as written while replacing secrets.
+    let def_jsonl = m.ok(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--format",
+            "jsonl",
+            "claude-code/s1",
+        ],
+        &[],
+    );
+    assert!(def_jsonl.contains(email), "{def_jsonl}");
+    assert!(!def_jsonl.contains(&secret), "{def_jsonl}");
+
+    // `--placeholders all --normalize-paths` replaces personal details and normalizes project path
+    // on JSONL reads, and `--placeholders all` also works on `--format text`.
+    let all_jsonl = m.ok(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--format",
+            "jsonl",
+            "--placeholders",
+            "all",
+            "--normalize-paths",
+            "claude-code/s1",
+        ],
+        &[],
+    );
+    let all_rec: Value = serde_json::from_str(all_jsonl.trim()).unwrap();
+    assert_eq!(all_rec["facts"]["project"], "<project>");
+    assert!(all_jsonl.contains("[secret:"), "{all_jsonl}");
+    assert!(all_jsonl.contains("[detail: email #"), "{all_jsonl}");
+    assert!(!all_jsonl.contains(email), "{all_jsonl}");
+    assert!(!all_jsonl.contains("/work/app"), "{all_jsonl}");
+
+    let all_text = m.ok(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--placeholders",
+            "all",
+            "claude-code/s1",
+        ],
+        &[],
+    );
+    assert!(all_text.contains("[detail: email #"), "{all_text}");
+    assert!(!all_text.contains(email), "{all_text}");
+    assert!(!all_text.contains(&secret), "{all_text}");
+
+    // `--require-detail-scan` refuses unscanned sessions on `read` and filters them out on `list`.
+    let (ok_detail, _, req_err) = m.run(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--format",
+            "jsonl",
+            "--require-detail-scan",
+            "claude-code/s1",
+        ],
+        &[],
+    );
+    assert!(!ok_detail && req_err.contains("refused:"), "{req_err}");
+
+    let req_keys = m.ok(
+        &[
+            "list",
+            "--provider",
+            "ollama",
+            "--all",
+            "--keys",
+            "--require-detail-scan",
+        ],
+        &[],
+    );
+    assert!(req_keys.trim().is_empty(), "{req_keys}");
+
+    // `--normalize-paths` rewrites `<project>` and `<home>` across facts, text, and tool input.
+    let norm_jsonl = m.ok(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--format",
+            "jsonl",
+            "--normalize-paths",
+            "claude-code/s2",
+        ],
+        &[],
+    );
+    let norm_rec: Value = serde_json::from_str(norm_jsonl.trim()).unwrap();
+    assert_eq!(norm_rec["facts"]["project"], "<project>");
+    assert_eq!(
+        norm_rec["events"][0]["text"],
+        "second session in <project>/src and <home>/notes.txt"
+    );
+    assert_eq!(
+        norm_rec["events"][1]["input"]["path"],
+        "<project>/Cargo.toml"
+    );
+    assert_eq!(
+        norm_rec["events"][1]["input"]["note"],
+        "<home>/other/file.txt"
+    );
+
+    // Read log records placeholder mode `all`.
+    let reads_log = fs::read_to_string(m.home.join("log/reads.jsonl")).unwrap();
+    assert!(
+        reads_log.contains("\"placeholders\":\"all\""),
+        "{reads_log}"
+    );
 }

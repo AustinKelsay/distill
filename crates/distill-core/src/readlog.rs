@@ -41,8 +41,12 @@ pub struct ReadEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ReadResult {
-    /// Session text, this many events of it.
-    Served { events: u64 },
+    /// Session text, this many events of it (and the placeholder mode when non-default).
+    Served {
+        events: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholders: Option<String>,
+    },
     /// A list of sessions, this many of them, each with its facts and the opening of what the
     /// owner first wrote.
     Listed { sessions: u64 },
@@ -605,7 +609,13 @@ impl ReadResult {
     /// What the reader got, as one line: `served 3 events`, `reveal <id> approved by the owner`.
     pub fn text(&self) -> String {
         match self {
-            ReadResult::Served { events } => format!("served {}", count(*events, "event")),
+            ReadResult::Served {
+                events,
+                placeholders,
+            } => match placeholders.as_deref() {
+                Some(mode) => format!("served {} ({mode} placeholders)", count(*events, "event")),
+                None => format!("served {}", count(*events, "event")),
+            },
             ReadResult::Listed { sessions } => format!("listed {}", count(*sessions, "session")),
             ReadResult::Indexed { sessions, events } => format!(
                 "indexed {}, {}",
@@ -700,13 +710,19 @@ mod tests {
             &home,
             "2026-11-10T23:59:00Z",
             Reader::Owner,
-            ReadResult::Served { events: 3 },
+            ReadResult::Served {
+                events: 3,
+                placeholders: None,
+            },
         );
         line(
             &home,
             "2026-11-11T08:00:00Z",
             cloud(),
-            ReadResult::Served { events: 1 },
+            ReadResult::Served {
+                events: 1,
+                placeholders: None,
+            },
         );
         line(
             &home,
@@ -760,7 +776,15 @@ mod tests {
         let home = Home::new(dir.path());
         let path = home.read_log_path();
         let served = |at: &str| {
-            line(&home, at, Reader::Owner, ReadResult::Served { events: 1 });
+            line(
+                &home,
+                at,
+                Reader::Owner,
+                ReadResult::Served {
+                    events: 1,
+                    placeholders: None,
+                },
+            );
         };
         let lines = || -> Vec<String> {
             fs::read_to_string(&path)
@@ -881,7 +905,10 @@ mod tests {
         let put =
             |hours, reader, session, result| put_by(Some(&rt), hours, reader, session, result);
         let cloud = || Reader::model(Some("Example-Cloud"), Some("m"));
-        let served = || ReadResult::Served { events: 3 };
+        let served = || ReadResult::Served {
+            events: 3,
+            placeholders: None,
+        };
         put(2, cloud(), Some("claude-code/a"), served());
         put(3, cloud(), Some("claude-code/a"), served());
         put(50, cloud(), Some("codex/b"), served());
@@ -1081,7 +1108,10 @@ mod tests {
                             &home,
                             "2026-11-01T00:00:00Z",
                             Reader::Owner,
-                            ReadResult::Served { events: 1 },
+                            ReadResult::Served {
+                                events: 1,
+                                placeholders: None,
+                            },
                         );
                     }
                 });
@@ -1094,7 +1124,20 @@ mod tests {
     #[test]
     fn each_result_reads_as_one_line() {
         let cases = [
-            (ReadResult::Served { events: 1 }, "served 1 event"),
+            (
+                ReadResult::Served {
+                    events: 1,
+                    placeholders: None,
+                },
+                "served 1 event",
+            ),
+            (
+                ReadResult::Served {
+                    events: 2,
+                    placeholders: Some("all".into()),
+                },
+                "served 2 events (all placeholders)",
+            ),
             (ReadResult::Listed { sessions: 2 }, "listed 2 sessions"),
             (
                 ReadResult::Indexed {

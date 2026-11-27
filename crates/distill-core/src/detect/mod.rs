@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The detector's version. Findings made by another version are out of date.
-pub const DETECTOR_VERSION: u32 = 5;
+pub const DETECTOR_VERSION: u32 = 6;
 
 /// How many levels of JSON inside JSON strings are read token by token; deeper text goes to the
 /// text scanner rather than risk the stack.
@@ -91,7 +91,8 @@ pub enum Kind {
 pub enum Class {
     /// A credential. Models read a placeholder in its place.
     Secret,
-    /// A detail that identifies a person or their systems, left in place for models.
+    /// A detail that identifies a person or their systems, left in place for models by default
+    /// or replaced by `[detail: <kind> #<fingerprint>]` when requested (ADR 0011).
     PersonalDetail,
 }
 
@@ -348,9 +349,21 @@ impl Detector {
     }
 }
 
-/// The placeholder a model reads in place of a secret: `[secret: <kind> #<fingerprint>]`.
+/// The placeholder a reader sees in place of a finding: `[secret: <kind> #<fingerprint>]` for a
+/// secret, or `[detail: <kind> #<fingerprint>]` for a personal detail (ADR 0002, ADR 0011).
 pub fn placeholder(kind: Kind, short_fingerprint: &str) -> String {
-    format!("[secret: {} #{short_fingerprint}]", kind.name())
+    let tag = match kind.class() {
+        Class::Secret => "secret",
+        Class::PersonalDetail => "detail",
+    };
+    format!("[{tag}: {} #{short_fingerprint}]", kind.name())
+}
+
+/// Whether `text` is a complete DISTILL detail placeholder (`[detail: <kind> #<8-hex>]`).
+pub(super) fn is_detail_placeholder(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[detail: [a-z_]+ #[0-9a-f]{8}\]$").expect("valid regex"))
+        .is_match(text)
 }
 
 /// Where `text` holds placeholders. A session that read DISTILL's own output holds them, and
@@ -358,13 +371,62 @@ pub fn placeholder(kind: Kind, short_fingerprint: &str) -> String {
 /// a secret.
 fn placeholders(text: &str) -> Vec<Range<usize>> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[secret: [a-z_]+ #[0-9a-f]{8}\]").expect("valid regex"))
-        .find_iter(text)
-        .map(|m| m.range())
-        .collect()
+    RE.get_or_init(|| {
+        Regex::new(r"\[(?:secret|detail): [a-z_]+ #[0-9a-f]{8}\]").expect("valid regex")
+    })
+    .find_iter(text)
+    .map(|m| m.range())
+    .collect()
 }
 
 impl Detector {
+    /// Personal-detail hits in `text`, resolved among themselves without dropping hits that
+    /// partially overlap a secret (decoding JSON strings just like [`detect`](Self::detect)).
+    /// Used on read in `PlaceholderMode::All` when secrets are present so any uncovered bytes of
+    /// an overlapping personal detail still receive its placeholder (ADR 0011).
+    pub(crate) fn detect_personal(&self, text: &str) -> Vec<Hit> {
+        self.detect_personal_at(text, 0)
+    }
+
+    pub(super) fn detect_personal_at(&self, text: &str, depth: u32) -> Vec<Hit> {
+        if depth < MAX_JSON_DEPTH
+            && let Some(hits) = json::detect_personal_json(self, text, depth)
+        {
+            return hits;
+        }
+        self.detect_personal_text(text)
+    }
+
+    fn detect_personal_text(&self, text: &str) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        let personal_rules = rules()
+            .iter()
+            .filter(|r| r.kind.class() == Class::PersonalDetail)
+            .chain(&self.owner_rules);
+        for (rank, rule) in personal_rules.enumerate() {
+            for c in rule.re.captures_iter(text) {
+                if !rule.check.is_none_or(|check| check(text, &c)) {
+                    continue;
+                }
+                let whole = c.get(0).expect("whole match");
+                let range = match (c.name("v"), c.name("keep")) {
+                    (Some(v), _) => v.range(),
+                    (None, Some(keep)) => keep.end()..whole.end(),
+                    (None, None) => whole.range(),
+                };
+                hits.push((rank, rule.kind, range));
+            }
+        }
+        resolve_class(hits)
+            .into_iter()
+            .map(|(kind, range)| Hit {
+                kind,
+                value: text[range.clone()].to_string(),
+                range,
+            })
+            .collect()
+    }
+
     fn detect_at(&self, text: &str, depth: u32) -> Vec<Hit> {
         if depth < MAX_JSON_DEPTH
             && let Some(hits) = json::detect_json(self, text, depth)

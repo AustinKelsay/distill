@@ -271,6 +271,7 @@ fn is_env_read(lower: &str) -> bool {
 /// `mySyntheticHorse42`), a finding kind's name.
 fn is_distill_text(t: &str) -> bool {
     t.starts_with("[secret:")
+        || super::is_detail_placeholder(t)
         || t.split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| part.eq_ignore_ascii_case("synthetic"))
         || Kind::ALL.iter().any(|k| k.name() == t)
