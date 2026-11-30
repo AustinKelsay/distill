@@ -102,6 +102,9 @@ pub struct FilterArgs {
     /// Only sessions whose card has this outcome: done, partly_done, failed or unknown
     #[arg(long)]
     pub outcome: Option<String>,
+    /// Only top-level sessions (leave out subagent sessions whose parent is in the archive)
+    #[arg(long = "top-level")]
+    pub top_level: bool,
 }
 
 impl FilterArgs {
@@ -149,6 +152,7 @@ impl FilterArgs {
                 })
                 .transpose()?,
             require_detail_scan: false,
+            top_level_only: self.top_level,
             session: None,
         })
     }

@@ -629,3 +629,202 @@ fn list_keys_pipes_into_structured_jsonl_read_and_preserves_legacy_text_and_json
         "{reads_log}"
     );
 }
+
+#[test]
+fn list_top_level_and_read_with_children_stream_session_trees() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let user = tmp.path().join("user");
+    fs::create_dir_all(user.join("bin")).unwrap();
+    let home = tmp.path().join("home");
+    let claude = tmp.path().join("claude");
+    fs::create_dir_all(claude.join("proj")).unwrap();
+
+    let secret = format!("{}{}", "sk-ant-", "api03-tree111122223333444455556666");
+    let email = "cli.tree@example.org";
+    let root = format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "cwd": "/work/tree",
+            "timestamp": "2026-11-10T10:00:00Z",
+            "message": { "role": "user", "content": format!("root task for {email}") }
+        })
+    );
+    let sub1 = format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "cwd": "/work/tree",
+            "isSidechain": true,
+            "sessionId": "root",
+            "timestamp": "2026-11-10T10:01:00Z",
+            "message": { "role": "user", "content": format!("child one token {secret}") }
+        })
+    );
+    let sub2 = format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "cwd": "/work/tree",
+            "isSidechain": true,
+            "sessionId": "sub1",
+            "timestamp": "2026-11-10T10:02:00Z",
+            "message": { "role": "user", "content": format!("nested child email {email}") }
+        })
+    );
+    let orphan = format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "cwd": "/work/tree",
+            "isSidechain": true,
+            "sessionId": "deleted-parent",
+            "timestamp": "2026-11-10T10:03:00Z",
+            "message": { "role": "user", "content": "orphan child stays visible" }
+        })
+    );
+    fs::write(claude.join("proj/root.jsonl"), &root).unwrap();
+    fs::write(claude.join("proj/sub1.jsonl"), &sub1).unwrap();
+    fs::write(claude.join("proj/sub2.jsonl"), &sub2).unwrap();
+    fs::write(claude.join("proj/orphan.jsonl"), &orphan).unwrap();
+
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let m = Machine {
+        user,
+        home,
+        no_runtime: closed.to_string(),
+        _tmp: tmp,
+    };
+    m.ok(&["init"], &[]);
+    let config = format!(
+        "[[harnesses]]\nkind = \"claude-code\"\nenabled = true\nroots = [\"{}\"]\n",
+        claude.display()
+    );
+    fs::write(m.home.join("config.toml"), config).unwrap();
+    m.ok(&["sweep"], &[]);
+    m.ok(&["parse"], &[]);
+    m.ok(&["scan"], &[]);
+
+    // Reject `--with-children` with `--format text` and with `--from`.
+    let (ok_txt, _, err_txt) = m.run(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--with-children",
+            "claude-code/root",
+        ],
+        &[],
+    );
+    assert!(!ok_txt && err_txt.contains("--format jsonl"), "{err_txt}");
+
+    let (ok_range, _, err_range) = m.run(
+        &[
+            "read",
+            "--provider",
+            "ollama",
+            "--format",
+            "jsonl",
+            "--with-children",
+            "--from",
+            "0",
+            "claude-code/root",
+        ],
+        &[],
+    );
+    assert!(
+        !ok_range && err_range.contains("--with-children"),
+        "{err_range}"
+    );
+
+    // `distill list --top-level --keys` returns only top-level sessions (root + orphan).
+    let keys_out = m.ok(
+        &[
+            "list",
+            "--provider",
+            "ollama",
+            "--top-level",
+            "--all",
+            "--keys",
+        ],
+        &[],
+    );
+    let keys: Vec<&str> = keys_out.lines().collect();
+    assert_eq!(keys, ["claude-code/orphan", "claude-code/root"]);
+
+    // Pipe `--top-level --keys` into `distill read --format jsonl --stdin --with-children --placeholders all`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_distill"))
+        .env("HOME", &m.user)
+        .env("PATH", m.user.join("bin"))
+        .env("OLLAMA_HOST", &m.no_runtime)
+        .env_remove("OLLAMA_MODELS")
+        .env_remove("DISTILL_HOME")
+        .env_remove("DISTILL_PROVIDER")
+        .env_remove("DISTILL_MODEL")
+        .args([
+            "--home",
+            m.home.to_str().unwrap(),
+            "read",
+            "--provider",
+            "ollama",
+            "--format",
+            "jsonl",
+            "--stdin",
+            "--with-children",
+            "--placeholders",
+            "all",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(keys_out.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "tree stream failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains(&secret), "{stdout}");
+    assert!(!stdout.contains(email), "{stdout}");
+    let records: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["session"], "claude-code/orphan");
+    assert_eq!(records[0]["children"].as_array().unwrap().len(), 0);
+    assert_eq!(records[1]["session"], "claude-code/root");
+    assert_eq!(records[1]["facts"]["child_count"], 2);
+    let children = records[1]["children"].as_array().unwrap();
+    let child_keys: Vec<&str> = children
+        .iter()
+        .map(|c| c["session"].as_str().unwrap())
+        .collect();
+    assert_eq!(child_keys, ["claude-code/sub1", "claude-code/sub2"]);
+    assert!(
+        children[0]["events"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[secret:")
+    );
+    assert!(
+        children[1]["events"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[detail: email #")
+    );
+}

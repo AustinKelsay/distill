@@ -57,6 +57,9 @@ pub struct Args {
     /// Withhold sessions whose model personal-detail scan is not current (requires `--format jsonl`)
     #[arg(long)]
     require_detail_scan: bool,
+    /// Embed descendant subagent sessions under `children` (requires `--format jsonl`)
+    #[arg(long)]
+    with_children: bool,
     /// Read one session key per line from standard input (requires `--format jsonl`)
     #[arg(long)]
     stdin: bool,
@@ -87,6 +90,9 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             }
             if a.require_detail_scan {
                 bail!("--require-detail-scan requires --format jsonl");
+            }
+            if a.with_children {
+                bail!("--with-children requires --format jsonl");
             }
             if a.sessions.len() != 1 {
                 bail!("provide one session key (or use --format jsonl for multiple sessions)");
@@ -124,6 +130,9 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             if has_range && keys.len() != 1 {
                 bail!("--from and --to apply to a single session only");
             }
+            if has_range && a.with_children {
+                bail!("--from and --to cannot be combined with --with-children");
+            }
             let stdout = std::io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
             let streamed = read::stream(
@@ -136,6 +145,7 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
                     placeholders,
                     normalize_paths: a.normalize_paths,
                     require_detail_scan: a.require_detail_scan,
+                    with_children: a.with_children,
                 },
                 |rec| {
                     serde_json::to_writer(&mut writer, rec)?;

@@ -12,7 +12,7 @@ use crate::detect::Detector;
 use crate::findings::{self, Finding, Findings, FingerprintKey};
 use crate::harness::Harness;
 use crate::home::Home;
-use crate::model::{Counts, Event, EventKind, SessionMeta};
+use crate::model::{Counts, Event, EventKind, Originals, Roots, SessionMeta};
 use crate::normalize;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
@@ -519,6 +519,12 @@ pub struct StructuredFacts {
     pub duration_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
+    /// Top-most ancestor session key in the archive when an agent started this session (#219).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_from: Option<String>,
+    /// Total descendant sessions in the archive under this session across all levels (#219).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_count: u64,
     pub counts: Counts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
@@ -576,6 +582,13 @@ pub struct StreamOptions {
     pub normalize_paths: bool,
     /// Withhold sessions whose model personal-detail pass is missing or out of date.
     pub require_detail_scan: bool,
+    /// Resolve all descendant subagent sessions (DFS chronological by `started_at`, cycle-guarded)
+    /// and attach them under [`StructuredSession::children`] (#219).
+    pub with_children: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Summary of a structured read call once delivery finishes or stops early.
@@ -618,10 +631,12 @@ fn append_log(
 /// Stream structured session records (`schema_version: 1`) for `sessions` through the read path
 /// (ADR 0011). Checks trust once up front, refuses untrusted providers and spokes before emitting
 /// anything, replaces findings with placeholders according to `options.placeholders` across events,
-/// cards, and free-text facts, optionally normalizes project and home paths, withholds sessions
-/// whose stored pattern scan is missing or out of date or whose findings do not fit their events,
-/// and writes read-log entries before delivery (`Served` for a single-session call; paired
-/// `StreamStarted` / `StreamCompleted` with a unique `batch_id` for multi-session calls).
+/// cards, and free-text facts, optionally normalizes project and home paths, optionally attaches
+/// descendant subagent sessions under `children` (`options.with_children`, #219), withholds
+/// sessions whose stored pattern scan is missing or out of date or whose findings do not fit
+/// their events, and writes read-log entries before delivery (`Served` for a single-session call
+/// without `with_children`; paired `StreamStarted` / `StreamCompleted` with a unique `batch_id`
+/// for multi-session calls and tree reads).
 ///
 /// `emit` returns `Ok(ControlFlow::Continue(()))` to keep streaming after consuming a record,
 /// `Ok(ControlFlow::Break(()))` to stop cleanly after consuming the current record, or `Err` if
@@ -640,6 +655,9 @@ where
     let has_range = options.range.from.is_some() || options.range.to.is_some();
     if has_range && sessions.len() != 1 {
         bail!("an event range applies to a single session only");
+    }
+    if has_range && options.with_children {
+        bail!("an event range cannot be combined with --with-children");
     }
     let (config, trust) = Trust::of(home);
     if let Access::Refused(why) = trust.check(reader, runtime) {
@@ -660,11 +678,13 @@ where
         .then(|| transform::TagTermMatcher::of(&config.privacy.personal_terms));
     let placeholders = options.placeholders.as_str();
 
-    // Single-session structured read: write the `Served` (or `Refused`) entry before returning
-    // or emitting the record, matching existing single-session reads (ADR 0011).
+    // Single-session structured read: resolve and prepare the requested session before logging
+    // `Served` (plain read) or paired `StreamStarted` / `StreamCompleted` (`with_children`, so
+    // the read log counts every served parent and child session and their total events).
     if sessions.len() == 1 {
         let req = &sessions[0];
-        let Some(facts) = find(home, req)? else {
+        let index = SessionIndex::load(home)?;
+        let Some(facts) = index.resolve(req) else {
             let reason = format!("no session {req:?}");
             append_log(
                 home,
@@ -712,10 +732,10 @@ where
                 return Ok(Streamed::Refused(reason));
             }
         };
-        let record = match prepare_structured_locked(
+        let mut record = match prepare_structured_locked(
             home,
             &config,
-            &facts,
+            facts,
             options,
             &detector,
             tag_terms.as_ref(),
@@ -747,25 +767,93 @@ where
                 return Err(e);
             }
         };
-        let ev_count = record.events.len() as u64;
+        index.attach_tree_facts(&mut record, facts);
+        if !options.with_children {
+            let ev_count = record.events.len() as u64;
+            append_log(
+                home,
+                runtime,
+                reader,
+                Some(facts.key()),
+                ReadResult::Served {
+                    events: ev_count,
+                    placeholders: (options.placeholders != PlaceholderMode::SecretsOnly)
+                        .then(|| placeholders.into()),
+                },
+            )?;
+            let stopped_early = emit(&record)?.is_break();
+            return Ok(Streamed::Done(StreamReport {
+                served: 1,
+                events: ev_count,
+                skipped: Vec::new(),
+                stopped_early,
+            }));
+        }
+
+        let (children, skipped) = prepare_children(
+            home,
+            &config,
+            facts,
+            &index,
+            options,
+            &detector,
+            tag_terms.as_ref(),
+            &key,
+        );
+        let child_sessions = children.len() as u64;
+        let child_events: u64 = children.iter().map(|c| c.events.len() as u64).sum();
+        record.children = Some(children);
+        let total_sessions = 1 + child_sessions;
+        let total_events = record.events.len() as u64 + child_events;
+
+        let batch_id = new_batch_id()?;
         append_log(
             home,
             runtime,
             reader,
-            Some(facts.key()),
-            ReadResult::Served {
-                events: ev_count,
-                placeholders: (options.placeholders != PlaceholderMode::SecretsOnly)
-                    .then(|| placeholders.into()),
+            None,
+            ReadResult::StreamStarted {
+                batch_id: batch_id.clone(),
+                placeholders: placeholders.into(),
+                requested: 1,
             },
         )?;
-        let stopped_early = emit(&record)?.is_break();
-        return Ok(Streamed::Done(StreamReport {
-            served: 1,
-            events: ev_count,
-            skipped: Vec::new(),
-            stopped_early,
-        }));
+        let mut report = StreamReport {
+            skipped,
+            ..StreamReport::default()
+        };
+        let emit_result = match emit(&record) {
+            Ok(ControlFlow::Continue(())) => {
+                report.served = total_sessions;
+                report.events = total_events;
+                Ok(())
+            }
+            Ok(ControlFlow::Break(())) => {
+                report.served = total_sessions;
+                report.events = total_events;
+                report.stopped_early = true;
+                Ok(())
+            }
+            Err(e) => {
+                report.stopped_early = true;
+                Err(e)
+            }
+        };
+        append_log(
+            home,
+            runtime,
+            reader,
+            None,
+            ReadResult::StreamCompleted {
+                batch_id,
+                placeholders: placeholders.into(),
+                sessions: report.served,
+                events: report.events,
+                stopped_early: report.stopped_early,
+            },
+        )?;
+        emit_result?;
+        return Ok(Streamed::Done(report));
     }
 
     // Multi-session stream: append durable `StreamStarted` BEFORE emitting anything (ADR 0011).
@@ -787,29 +875,15 @@ where
         if sessions.is_empty() {
             return Ok(());
         }
-        let all = normalize::read_session_list(home)?;
-        let mut by_key: HashMap<String, usize> = HashMap::with_capacity(all.len());
-        let mut by_id: HashMap<&str, Option<usize>> = HashMap::with_capacity(all.len());
-        for (i, m) in all.iter().enumerate() {
-            by_key.insert(m.key(), i);
-            by_id
-                .entry(m.session_id.as_str())
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(i));
-        }
+        let index = SessionIndex::load(home)?;
         let key = FingerprintKey::existing(home);
         for req in sessions {
-            let resolved = by_key
-                .get(req.as_str())
-                .copied()
-                .or_else(|| by_id.get(req.as_str()).copied().flatten());
-            let Some(idx) = resolved else {
+            let Some(facts) = index.resolve(req) else {
                 report
                     .skipped
                     .push((req.clone(), format!("no session {req:?}")));
                 continue;
             };
-            let facts = &all[idx];
             let fp_key = match &key {
                 Ok(Some(k)) => k,
                 Ok(None) => {
@@ -833,7 +907,7 @@ where
                     continue;
                 }
             };
-            let record = match prepare_structured_locked(
+            let mut record = match prepare_structured_locked(
                 home,
                 &config,
                 facts,
@@ -855,15 +929,33 @@ where
                     continue;
                 }
             };
-            let ev_count = record.events.len() as u64;
+            index.attach_tree_facts(&mut record, facts);
+            let mut tree_sessions = 1u64;
+            let mut tree_events = record.events.len() as u64;
+            if options.with_children {
+                let (children, child_skipped) = prepare_children(
+                    home,
+                    &config,
+                    facts,
+                    &index,
+                    options,
+                    &detector,
+                    tag_terms.as_ref(),
+                    fp_key,
+                );
+                tree_sessions += children.len() as u64;
+                tree_events += children.iter().map(|c| c.events.len() as u64).sum::<u64>();
+                report.skipped.extend(child_skipped);
+                record.children = Some(children);
+            }
             match emit(&record) {
                 Ok(ControlFlow::Continue(())) => {
-                    report.served += 1;
-                    report.events += ev_count;
+                    report.served += tree_sessions;
+                    report.events += tree_events;
                 }
                 Ok(ControlFlow::Break(())) => {
-                    report.served += 1;
-                    report.events += ev_count;
+                    report.served += tree_sessions;
+                    report.events += tree_events;
                     report.stopped_early = true;
                     break;
                 }
@@ -894,6 +986,119 @@ where
     )?;
     run_result?;
     Ok(Streamed::Done(report))
+}
+
+struct SessionIndex {
+    all: Vec<SessionMeta>,
+    by_key: HashMap<String, usize>,
+    by_id: HashMap<String, Option<usize>>,
+    originals: Originals,
+    roots: Roots,
+}
+
+impl SessionIndex {
+    fn load(home: &Home) -> Result<Self> {
+        let all = normalize::read_session_list(home)?;
+        let mut by_key: HashMap<String, usize> = HashMap::with_capacity(all.len());
+        let mut by_id: HashMap<String, Option<usize>> = HashMap::with_capacity(all.len());
+        for (i, m) in all.iter().enumerate() {
+            by_key.insert(m.key(), i);
+            by_id
+                .entry(m.session_id.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        let originals = Originals::of(&all);
+        let roots = Roots::of(&all);
+        Ok(Self {
+            all,
+            by_key,
+            by_id,
+            originals,
+            roots,
+        })
+    }
+
+    fn resolve(&self, req: &str) -> Option<&SessionMeta> {
+        let idx = self
+            .by_key
+            .get(req)
+            .copied()
+            .or_else(|| self.by_id.get(req).copied().flatten())?;
+        Some(&self.all[idx])
+    }
+
+    fn child_visible(&self, parent: &SessionMeta, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(|&i| {
+            let m = &self.all[i];
+            !m.is_duplicate(&self.originals) && (parent.steward || !m.steward)
+        })
+    }
+
+    fn attach_tree_facts(&self, record: &mut StructuredSession, facts: &SessionMeta) {
+        let key = facts.key();
+        record.facts.started_from = self
+            .roots
+            .of_session(&key)
+            .filter(|r| {
+                self.by_key
+                    .get(*r)
+                    .is_some_and(|&i| facts.steward || !self.all[i].steward)
+            })
+            .map(str::to_string);
+        record.facts.child_count = self
+            .roots
+            .child_count(&key, |k| self.child_visible(facts, k));
+    }
+
+    fn descendants(&self, facts: &SessionMeta) -> Vec<&SessionMeta> {
+        self.roots
+            .descendants_matching(&facts.key(), |k| self.child_visible(facts, k))
+            .into_iter()
+            .filter_map(|k| self.by_key.get(k).map(|&i| &self.all[i]))
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_children(
+    home: &Home,
+    config: &Config,
+    parent_facts: &SessionMeta,
+    index: &SessionIndex,
+    options: &StreamOptions,
+    detector: &Detector,
+    tag_terms: Option<&transform::TagTermMatcher>,
+    key: &FingerprintKey,
+) -> (Vec<StructuredSession>, Vec<(String, String)>) {
+    let mut children = Vec::new();
+    let mut skipped = Vec::new();
+    for child_facts in index.descendants(parent_facts) {
+        match prepare_structured_locked(
+            home,
+            config,
+            child_facts,
+            options,
+            detector,
+            tag_terms,
+            key,
+        ) {
+            Ok(Ok(mut rec)) => {
+                index.attach_tree_facts(&mut rec, child_facts);
+                children.push(rec);
+            }
+            Ok(Err(why)) => {
+                skipped.push((child_facts.key(), why));
+            }
+            Err(e) => {
+                skipped.push((
+                    child_facts.key(),
+                    format!("{} could not be read: {e:#}", child_facts.key()),
+                ));
+            }
+        }
+    }
+    (children, skipped)
 }
 
 fn new_batch_id() -> Result<String> {
@@ -1160,6 +1365,8 @@ fn prepare_structured_locked(
         ended_at: facts.ended_at.clone(),
         duration_secs: facts.duration_secs,
         parent_session: facts.parent_session.clone(),
+        started_from: None,
+        child_count: 0,
         counts: facts.counts.clone(),
         tools: facts.tools.clone(),
         steward: facts.steward,
@@ -2832,5 +3039,417 @@ mod tests {
         assert!(!ro_txt.contains(&secret) && !ro_txt.contains(email));
         assert!(s1_card_path.exists());
         assert!(!s1_findings_path.exists());
+    }
+
+    #[test]
+    fn session_trees_filter_embed_mask_and_log_across_hub_spoke_cycles_and_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::new(tmp.path().join("home"));
+        home.ensure().unwrap();
+        let cfg = Config::default();
+        cfg.save(&home.config_path()).unwrap();
+
+        let secret = format!("{}{}", "sk-ant-", "api03-aaaa1111bbbb2222cccc3333dddd");
+        let email = "tree.person@example.org";
+        let cwd = "/Users/alice/work/tree-app";
+
+        let claude_line = |ts: &str, text: &str, parent: Option<&str>| {
+            let mut obj = serde_json::json!({
+                "type": "user",
+                "cwd": cwd,
+                "timestamp": ts,
+                "message": { "role": "user", "content": text }
+            });
+            if let Some(p) = parent {
+                obj["isSidechain"] = serde_json::json!(true);
+                obj["sessionId"] = serde_json::json!(p);
+            }
+            format!("{obj}\n")
+        };
+
+        // 3-level hub tree (root -> sub1 -> sub2), plus orphan and cycle (cyc-a <-> cyc-b).
+        let mut hub_archive = Archive::open(&home).unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/root.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:00:00Z",
+                    &format!("Hub root with {email} in {cwd}"),
+                    None,
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub1.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:01:00Z",
+                    &format!("Hub subagent token {secret} for Ada Roe"),
+                    Some("root"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub2.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:02:00Z",
+                    &format!("Hub nested subagent email {email} at {cwd}/lib.rs"),
+                    Some("sub1"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/orphan.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:03:00Z",
+                    "Orphan subagent whose parent is missing",
+                    Some("missing-parent"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/cyc-a.jsonl",
+                "1",
+                claude_line("2026-11-10T10:04:00Z", "Cycle node A", Some("cyc-b")).as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/cyc-b.jsonl",
+                "1",
+                claude_line("2026-11-10T10:05:00Z", "Cycle node B", Some("cyc-a")).as_bytes(),
+            )
+            .unwrap();
+        drop(hub_archive);
+
+        // Matching 3-level tree on a spoke (`laptop`) with the exact same bare session IDs.
+        let mut spoke_archive = Archive::open_of(&home, Some("laptop")).unwrap();
+        spoke_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/root.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T11:00:00Z",
+                    &format!("Spoke root with {email}"),
+                    None,
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        spoke_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub1.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T11:01:00Z",
+                    &format!("Spoke subagent token {secret}"),
+                    Some("root"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        spoke_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub2.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T11:02:00Z",
+                    &format!("Spoke nested subagent email {email}"),
+                    Some("sub1"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        drop(spoke_archive);
+
+        crate::normalize::normalize(&home, false).unwrap();
+        findings::scan_all(&home, &cfg).unwrap();
+        crate::index::build(&home).unwrap();
+
+        // Add a model detail finding on hub `sub1` (`Ada Roe`) to verify model-detail placeholders
+        // apply inside embedded children too.
+        let sub1_meta = find(&home, "claude-code/sub1").unwrap().unwrap();
+        let sub1_digest = findings::load(&home, &sub1_meta)
+            .unwrap()
+            .events_sha256
+            .unwrap();
+        findings::set_model(
+            &home,
+            &cfg,
+            &sub1_meta,
+            "ollama/gemma4:e4b",
+            &[(crate::detect::Kind::PersonName, "Ada Roe".into())],
+            &sub1_digest,
+        )
+        .unwrap();
+
+        let trusted = Reader::model(Some("ollama"), Some("small:8b"));
+
+        // 1. `--top-level` (`top_level_only: true`) returns only top-level sessions (plus orphan)
+        // with accurate `child_count` on both hub and spoke.
+        let Listed::Rows(rows) = list(
+            &home,
+            &local(),
+            &Reader::Owner,
+            &Filter {
+                top_level_only: true,
+                ..Default::default()
+            },
+            Page::default(),
+        )
+        .unwrap() else {
+            panic!("expected Rows");
+        };
+        let keys: Vec<String> = rows.rows.iter().map(|r| r.facts.key()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "laptop:claude-code/root",
+                "claude-code/orphan",
+                "claude-code/root"
+            ]
+        );
+        assert_eq!(rows.rows[0].child_count, 2);
+        assert_eq!(rows.rows[0].started_from, None);
+        assert_eq!(rows.rows[1].child_count, 0);
+        assert_eq!(rows.rows[1].started_from, None);
+        assert_eq!(rows.rows[2].child_count, 2);
+        assert_eq!(rows.rows[2].started_from, None);
+
+        // Model-facing text list shows child count on top-level rows.
+        let Listed::Text(list_txt) = list(
+            &home,
+            &local(),
+            &trusted,
+            &Filter {
+                top_level_only: true,
+                ..Default::default()
+            },
+            Page::default(),
+        )
+        .unwrap() else {
+            panic!("expected Text");
+        };
+        assert!(list_txt.contains("2 child sessions"), "{list_txt}");
+
+        // Search with `top_level_only` excludes subagents while keeping top-level roots.
+        let Searched::Hits(hits) = search(
+            &home,
+            &local(),
+            &Reader::Owner,
+            "subagent",
+            &Filter {
+                top_level_only: true,
+                ..Default::default()
+            },
+            Page::default(),
+        )
+        .unwrap() else {
+            panic!("expected Hits");
+        };
+        let hit_keys: Vec<String> = hits.hits.iter().map(|h| h.facts.key()).collect();
+        assert_eq!(hit_keys, vec!["claude-code/orphan"]);
+
+        // 2. Single-session `--with-children --placeholders all --normalize-paths` on hub root:
+        // embeds `sub1` then `sub2` in deterministic DFS chronological order, masks secrets and
+        // personal details across every child, and logs total served sessions + events.
+        let mut hub_out = Vec::new();
+        let Streamed::Done(hub_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/root".into()],
+            &StreamOptions {
+                placeholders: PlaceholderMode::All,
+                normalize_paths: true,
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                hub_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(hub_out.len(), 1);
+        assert_eq!(hub_report.served, 3);
+        assert_eq!(hub_report.events, 3);
+        assert!(hub_report.skipped.is_empty());
+        assert_eq!(hub_out[0].facts.child_count, 2);
+        assert_eq!(hub_out[0].facts.started_from, None);
+        let kids = hub_out[0].children.as_ref().unwrap();
+        let kid_keys: Vec<&str> = kids.iter().map(|c| c.session.as_str()).collect();
+        assert_eq!(kid_keys, vec!["claude-code/sub1", "claude-code/sub2"]);
+        assert_eq!(
+            kids[0].facts.started_from.as_deref(),
+            Some("claude-code/root")
+        );
+        assert_eq!(kids[0].facts.child_count, 1);
+        assert_eq!(
+            kids[1].facts.started_from.as_deref(),
+            Some("claude-code/root")
+        );
+        assert_eq!(kids[1].facts.child_count, 0);
+        let hub_json = serde_json::to_string(&hub_out[0]).unwrap();
+        assert!(!hub_json.contains(&secret), "{hub_json}");
+        assert!(!hub_json.contains(email), "{hub_json}");
+        assert!(!hub_json.contains("Ada Roe"), "{hub_json}");
+        assert!(!hub_json.contains("/Users/alice"), "{hub_json}");
+        assert!(hub_json.contains("[secret: anthropic_key #"), "{hub_json}");
+        assert!(hub_json.contains("[detail: person_name #"), "{hub_json}");
+        assert!(hub_json.contains("[detail: email #"), "{hub_json}");
+        assert!(hub_json.contains("<project>/lib.rs"), "{hub_json}");
+
+        // Verify batched read-log entry recorded 3 served sessions and 3 events.
+        let log_entries = readlog::list(&home, None, 100).unwrap();
+        assert!(log_entries.iter().any(|e| matches!(
+            &e.result,
+            ReadResult::StreamCompleted {
+                sessions: 3,
+                events: 3,
+                stopped_early: false,
+                ..
+            }
+        )));
+
+        // 3. Multi-session stream with `--with-children` over hub + spoke + orphan + cycle:
+        // hub root (3) + spoke root (3) + orphan (1) + cyc-a (2, cycle terminates cleanly) = 9.
+        let mut multi_out = Vec::new();
+        let Streamed::Done(multi_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &[
+                "claude-code/root".into(),
+                "laptop:claude-code/root".into(),
+                "claude-code/orphan".into(),
+                "claude-code/cyc-a".into(),
+            ],
+            &StreamOptions {
+                placeholders: PlaceholderMode::SecretsOnly,
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                multi_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(multi_out.len(), 4);
+        assert_eq!(multi_report.served, 9);
+        assert_eq!(multi_report.events, 9);
+        assert_eq!(
+            multi_out[1]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| c.session.as_str())
+                .collect::<Vec<_>>(),
+            vec!["laptop:claude-code/sub1", "laptop:claude-code/sub2"]
+        );
+        assert!(multi_out[2].children.as_ref().unwrap().is_empty());
+        assert_eq!(
+            multi_out[3]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| c.session.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-code/cyc-b"]
+        );
+
+        // 4. Child failing `--require-detail-scan` is withheld and reported in `skipped`, never
+        // emitted unmasked.
+        let root_meta = find(&home, "claude-code/root").unwrap().unwrap();
+        let root_digest = findings::load(&home, &root_meta)
+            .unwrap()
+            .events_sha256
+            .unwrap();
+        findings::set_model(
+            &home,
+            &cfg,
+            &root_meta,
+            "ollama/gemma4:e4b",
+            &[],
+            &root_digest,
+        )
+        .unwrap();
+        let mut gated_out = Vec::new();
+        let Streamed::Done(gated_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/root".into()],
+            &StreamOptions {
+                require_detail_scan: true,
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                gated_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(gated_report.served, 2); // root + sub1 (both scanned); sub2 withheld
+        assert_eq!(gated_report.skipped.len(), 1);
+        assert_eq!(gated_report.skipped[0].0, "claude-code/sub2");
+        assert_eq!(
+            gated_out[0]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| c.session.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-code/sub1"]
+        );
+
+        // 5. Reject combining `--from`/`--to` with `with_children`.
+        let range_err = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/root".into()],
+            &StreamOptions {
+                range: Range {
+                    from: Some(0),
+                    to: None,
+                },
+                with_children: true,
+                ..Default::default()
+            },
+            |_| Ok(ControlFlow::Continue(())),
+        );
+        assert!(range_err.is_err());
     }
 }

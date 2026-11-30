@@ -379,20 +379,30 @@ impl Originals {
     }
 }
 
-/// Each session an agent started, with the session it was started from: the one at the top of
-/// its chain of parents, which the owner started. A delegated task's mirror passes its parent on
-/// to the native sessions it names. Sessions with no parent are not in it.
+/// Session tree relationships derived from a session list (`sessions/index.jsonl`):
+///
+/// - Each session's direct resolved parent in the archive (`parent_of`), scoped to the same
+///   machine and carrying delegated mirror links to their native sessions.
+/// - Each session's `started_from` root (`of_session`): the top-most archived ancestor the owner
+///   started, or `None` for top-level sessions, orphans whose parent is missing, and cycles.
+/// - Each session's ordered direct children and DFS-chronological descendants (`descendants_of`,
+///   `descendants_matching`, `child_count`), cycle-guarded.
 #[derive(Debug, Default)]
-pub struct Roots(std::collections::HashMap<String, String>);
+pub struct Roots {
+    parent: std::collections::HashMap<String, String>,
+    roots: std::collections::HashMap<String, String>,
+    children: std::collections::HashMap<String, Vec<String>>,
+}
 
 impl Roots {
     pub fn of(metas: &[SessionMeta]) -> Self {
         use std::collections::HashMap;
         let mut by_id: HashMap<&str, Vec<&SessionMeta>> = HashMap::new();
+        let mut by_key: HashMap<String, &SessionMeta> = HashMap::with_capacity(metas.len());
         for m in metas {
             by_id.entry(m.session_id.as_str()).or_default().push(m);
+            by_key.insert(m.key(), m);
         }
-        let keys: std::collections::HashSet<String> = metas.iter().map(|m| m.key()).collect();
         // A parent is named by its key, or by its id: one of the same harness wins. Hermes keeps
         // its database's sessions as `db-<id>`, while their parents name the bare id; the
         // database's record wins over a file's.
@@ -400,7 +410,7 @@ impl Roots {
         let resolve = |named: &str, harness: Harness, machine: &Option<String>| -> Option<String> {
             if let Some((front, _)) = named.split_once('/') {
                 let on = front.rsplit_once(':').map(|(m, _)| m);
-                return (on == machine.as_deref() && keys.contains(named))
+                return (on == machine.as_deref() && by_key.contains_key(named))
                     .then(|| named.to_string());
             }
             let db = format!("db-{named}");
@@ -426,12 +436,14 @@ impl Roots {
         };
         let mut parent: HashMap<String, String> = HashMap::new();
         for m in metas {
+            let key = m.key();
             if let Some(p) = m
                 .parent_session
                 .as_deref()
                 .and_then(|p| resolve(p, m.harness, &m.machine))
+                .filter(|p| *p != key)
             {
-                parent.insert(m.key(), p);
+                parent.insert(key, p);
             }
         }
         for m in metas.iter().filter(|m| m.mirror) {
@@ -439,7 +451,7 @@ impl Roots {
                 continue;
             };
             for r in &m.mirror_refs {
-                if r != &p {
+                if r != &p && by_key.contains_key(r) {
                     parent.entry(r.clone()).or_insert_with(|| p.clone());
                 }
             }
@@ -485,12 +497,93 @@ impl Roots {
                 roots.insert(k.clone(), at.clone());
             }
         }
-        Roots(roots)
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for (child, p) in &parent {
+            children.entry(p.clone()).or_default().push(child.clone());
+        }
+        for kids in children.values_mut() {
+            kids.sort_by(|a, b| {
+                let ta = by_key.get(a).and_then(|m| m.started_at.as_deref());
+                let tb = by_key.get(b).and_then(|m| m.started_at.as_deref());
+                ta.is_none()
+                    .cmp(&tb.is_none())
+                    .then_with(|| ta.cmp(&tb))
+                    .then_with(|| a.cmp(b))
+            });
+        }
+        Roots {
+            parent,
+            roots,
+            children,
+        }
     }
 
     /// The key of the session `key` was started from, when an agent started it.
     pub fn of_session(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(String::as_str)
+        self.roots.get(key).map(String::as_str)
+    }
+
+    /// The direct resolved parent key in the archive for `key`, when present.
+    pub fn parent_of(&self, key: &str) -> Option<&str> {
+        self.parent.get(key).map(String::as_str)
+    }
+
+    /// Whether `key` has no resolved parent in the archive. Orphaned children whose parent is
+    /// missing from the archive count as top-level so `--top-level` never drops them silently.
+    pub fn is_top_level(&self, key: &str) -> bool {
+        !self.parent.contains_key(key)
+    }
+
+    /// Every descendant session key under `key` in deterministic DFS chronological order
+    /// (ordered by `started_at` ascending, tie-broken by session key), guarded against cycles.
+    pub fn descendants_of(&self, key: &str) -> Vec<&str> {
+        self.descendants_matching(key, |_| true)
+    }
+
+    /// Like [`Roots::descendants_of`], traversing every archived edge (so non-included
+    /// intermediate nodes such as duplicate mirrors do not hide their descendants) and collecting
+    /// only descendant keys for which `include` returns `true`.
+    pub fn descendants_matching<'a>(
+        &'a self,
+        key: &str,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<&'a str> {
+        let Some((root, _)) = self.children.get_key_value(key) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut visited: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+        visited.insert(root.as_str());
+        self.walk_descendants(root.as_str(), &include, &mut visited, &mut out);
+        out
+    }
+
+    /// Total descendant sessions in the archive under `key` (across all levels) for which
+    /// `include` returns `true`, guarded against cycles.
+    pub fn child_count(&self, key: &str, include: impl Fn(&str) -> bool) -> u64 {
+        self.descendants_matching(key, include).len() as u64
+    }
+
+    fn walk_descendants<'a>(
+        &'a self,
+        at: &str,
+        include: &impl Fn(&str) -> bool,
+        visited: &mut std::collections::HashSet<&'a str>,
+        out: &mut Vec<&'a str>,
+    ) {
+        let Some(kids) = self.children.get(at) else {
+            return;
+        };
+        for kid in kids {
+            let k = kid.as_str();
+            if !visited.insert(k) {
+                continue;
+            }
+            if include(k) {
+                out.push(k);
+            }
+            self.walk_descendants(k, include, visited, out);
+        }
     }
 }
 
@@ -904,5 +997,146 @@ mod tests {
         assert!(v["usage"].get("cache_write").is_none());
         assert_eq!(serde_json::from_value::<Event>(v).unwrap(), rich);
         assert_eq!(TokenUsage::default().non_empty(), None);
+    }
+
+    #[test]
+    fn session_trees_order_descendants_scope_machines_and_guard_cycles_and_orphans() {
+        let with_start = |mut m: SessionMeta, ts: Option<&str>| {
+            m.started_at = ts.map(str::to_string);
+            m
+        };
+        // 3-level hub tree: root -> sub_late -> nested, plus earlier sibling sub_early.
+        let root = with_start(
+            session("claude-code", "root", ""),
+            Some("2026-11-10T10:00:00Z"),
+        );
+        let sub_late = with_start(
+            session("claude-code", "sub-late", r#","parent_session":"root""#),
+            Some("2026-11-10T10:05:00Z"),
+        );
+        let nested = with_start(
+            session("claude-code", "nested", r#","parent_session":"sub-late""#),
+            Some("2026-11-10T10:06:00Z"),
+        );
+        let sub_early = with_start(
+            session("claude-code", "sub-early", r#","parent_session":"root""#),
+            Some("2026-11-10T10:01:00Z"),
+        );
+        let sub_no_ts = with_start(
+            session("claude-code", "sub-no-ts", r#","parent_session":"root""#),
+            None,
+        );
+
+        // Matching IDs on a spoke stay isolated to that spoke.
+        let spoke_root = with_start(
+            session("claude-code", "root", r#","machine":"laptop""#),
+            Some("2026-11-10T11:00:00Z"),
+        );
+        let spoke_sub = with_start(
+            session(
+                "claude-code",
+                "sub-late",
+                r#","machine":"laptop","parent_session":"root""#,
+            ),
+            Some("2026-11-10T11:01:00Z"),
+        );
+        let spoke_nested = with_start(
+            session(
+                "claude-code",
+                "nested",
+                r#","machine":"laptop","parent_session":"sub-late""#,
+            ),
+            Some("2026-11-10T11:02:00Z"),
+        );
+
+        // Orphaned child (missing parent) and its own child.
+        let orphan = with_start(
+            session("claude-code", "orphan", r#","parent_session":"missing""#),
+            Some("2026-11-10T12:00:00Z"),
+        );
+        let under_orphan = with_start(
+            session(
+                "claude-code",
+                "under-orphan",
+                r#","parent_session":"orphan""#,
+            ),
+            Some("2026-11-10T12:01:00Z"),
+        );
+
+        // Cycle (A -> B -> A) and self-parent (self -> self).
+        let cyc_a = session("claude-code", "cyc-a", r#","parent_session":"cyc-b""#);
+        let cyc_b = session("claude-code", "cyc-b", r#","parent_session":"cyc-a""#);
+        let self_ref = session("claude-code", "self", r#","parent_session":"self""#);
+
+        // Mirror with missing mirror_ref must not invent nonexistent children.
+        let mirror_missing_ref = session(
+            "t3code",
+            "t-task",
+            r#","parent_session":"claude-code/root","mirror":true,"mirror_of":["codex"],"mirror_refs":["codex/not-archived"]"#,
+        );
+
+        let metas = vec![
+            root,
+            sub_late,
+            nested,
+            sub_early,
+            sub_no_ts,
+            spoke_root,
+            spoke_sub,
+            spoke_nested,
+            orphan,
+            under_orphan,
+            cyc_a,
+            cyc_b,
+            self_ref,
+            mirror_missing_ref,
+        ];
+        let roots = Roots::of(&metas);
+
+        // Top-level classification.
+        assert!(roots.is_top_level("claude-code/root"));
+        assert!(!roots.is_top_level("claude-code/sub-late"));
+        assert!(!roots.is_top_level("claude-code/nested"));
+        assert!(roots.is_top_level("laptop:claude-code/root"));
+        assert!(!roots.is_top_level("laptop:claude-code/sub-late"));
+        assert!(roots.is_top_level("claude-code/orphan"));
+        assert!(!roots.is_top_level("claude-code/under-orphan"));
+        assert!(roots.is_top_level("claude-code/self"));
+        assert!(!roots.is_top_level("claude-code/cyc-a"));
+        assert!(!roots.is_top_level("claude-code/cyc-b"));
+
+        // DFS chronological ordering (timestamped ascending, timestamp-less last, no missing ref).
+        assert_eq!(
+            roots.descendants_of("claude-code/root"),
+            vec![
+                "claude-code/sub-early",
+                "claude-code/sub-late",
+                "claude-code/nested",
+                "claude-code/sub-no-ts",
+                "t3code/t-task",
+            ]
+        );
+        assert_eq!(
+            roots.descendants_of("laptop:claude-code/root"),
+            vec!["laptop:claude-code/sub-late", "laptop:claude-code/nested"]
+        );
+        assert_eq!(roots.child_count("laptop:claude-code/root", |_| true), 2);
+        assert_eq!(
+            roots.descendants_of("claude-code/orphan"),
+            vec!["claude-code/under-orphan"]
+        );
+
+        // Cycles terminate cleanly without infinite recursion or self-inclusion.
+        assert_eq!(roots.of_session("claude-code/cyc-a"), None);
+        assert_eq!(roots.of_session("claude-code/cyc-b"), None);
+        assert_eq!(
+            roots.descendants_of("claude-code/cyc-a"),
+            vec!["claude-code/cyc-b"]
+        );
+        assert_eq!(
+            roots.descendants_of("claude-code/cyc-b"),
+            vec!["claude-code/cyc-a"]
+        );
+        assert!(roots.descendants_of("claude-code/self").is_empty());
     }
 }

@@ -88,6 +88,9 @@ pub struct Hit {
     /// When an agent started the session (a sub-agent, a delegated task): the session the owner
     /// started it from.
     pub started_from: Option<SessionMeta>,
+    /// Total descendant sessions in the archive under this session across all levels, respecting
+    /// the filter's mirror and steward visibility (#219).
+    pub child_count: u64,
 }
 
 /// A source of search results.
@@ -277,6 +280,12 @@ fn serve(
     let all = normalize::read_session_list(home)?;
     let originals = Originals::of(&all);
     let roots = Roots::of(&all);
+    let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
+    let visible_child = |k: &str| {
+        by_key.get(k).is_some_and(|m| {
+            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
+        })
+    };
     let key = crate::findings::FingerprintKey::existing(home)
         .ok()
         .flatten();
@@ -284,6 +293,7 @@ fn serve(
     let candidates: HashMap<String, &SessionMeta> = all
         .iter()
         .filter(|m| filter.matches(m, &originals))
+        .filter(|m| filter.tree_matches(m, &roots))
         .filter(|m| filter.card_matches(home, &config, key.as_ref(), m, &finds))
         .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
         .map(|m| (m.key(), m))
@@ -298,12 +308,14 @@ fn serve(
         .take(limit)
         .map(|m| {
             let mut h = hit(home, &config, reader, candidates[&m.key], m, &words);
+            let h_key = h.facts.key();
             h.started_from = roots
-                .of_session(&h.facts.key())
-                .and_then(|r| all.iter().find(|m| m.key() == r))
+                .of_session(&h_key)
+                .and_then(|r| by_key.get(r).copied())
                 // The previous steward's sessions stay out of search unless asked for.
                 .filter(|r| !r.steward || filter.steward)
                 .cloned();
+            h.child_count = roots.child_count(&h_key, visible_child);
             h
         })
         .collect();
@@ -345,6 +357,7 @@ fn hit(
         passage: None,
         found_by: m.found_by.clone(),
         started_from: None,
+        child_count: 0,
     };
     let (events, scan) = match scanned(home, config, facts) {
         Ok(Ok(scanned)) => scanned,
@@ -373,6 +386,7 @@ fn hit(
         passage: passage(&events, owner_findings, words, &m.events),
         found_by: m.found_by,
         started_from: None,
+        child_count: 0,
     }
 }
 
@@ -600,13 +614,15 @@ fn render(
     }
     let mut body = String::new();
     for h in &hits.hits {
+        let mut facts_line = facts_line_for_model(&h.facts, detector, key);
+        if h.child_count > 0 {
+            facts_line += &format!(" · {}", count(h.child_count, "child session"));
+        }
+        if let Some(r) = &h.started_from {
+            facts_line += &format!(" · started from {}", r.key());
+        }
         body += &format!(
-            "\n{}{}\n{}",
-            facts_line_for_model(&h.facts, detector, key),
-            h.started_from
-                .as_ref()
-                .map(|r| format!(" · started from {}", r.key()))
-                .unwrap_or_default(),
+            "\n{facts_line}\n{}",
             card_or_opening(h.card.as_ref(), &h.opening)
         );
         if let Some(p) = &h.passage {

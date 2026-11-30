@@ -2,6 +2,7 @@
 //! one, and the opening of what the owner first wrote, prepared for the reader like any other
 //! session text, and logged as one line with a count (issue #72, "The read path").
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Result;
@@ -14,7 +15,7 @@ use crate::detect::Detector;
 use crate::findings::{self, Field, Finding, Findings, FingerprintKey};
 use crate::harness::Harness;
 use crate::home::Home;
-use crate::model::{Event, EventKind, Originals, SessionMeta};
+use crate::model::{Event, EventKind, Originals, Roots, SessionMeta};
 use crate::normalize;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
@@ -69,6 +70,10 @@ pub struct Filter {
     /// findings metadata without opening event files (#217; `distill read --require-detail-scan`
     /// additionally verifies against the events file).
     pub require_detail_scan: bool,
+    /// Only top-level sessions: sessions with no resolved parent in the archive (#219).
+    /// Orphaned children whose parent is missing from the archive remain top-level so they are
+    /// not dropped silently.
+    pub top_level_only: bool,
     /// Only the session with this key (`harness/id`): the window reads one session's row with
     /// it, after the owner tags it.
     pub session: Option<String>,
@@ -123,6 +128,12 @@ pub struct Row {
     /// For the owner, the findings inside the opening's text, their ranges counted from its
     /// start, for the GUI to blur. Empty for everyone else, whose opening holds placeholders.
     pub opening_findings: Vec<Finding>,
+    /// When an agent started this session, the top-most ancestor key in the archive (`None` for
+    /// top-level sessions, orphans, and cycles; #219).
+    pub started_from: Option<String>,
+    /// Total descendant sessions in the archive under this session across all levels, respecting
+    /// the filter's mirror and steward visibility (#219).
+    pub child_count: u64,
 }
 
 /// The opening of what the owner first wrote in a session.
@@ -266,18 +277,33 @@ pub fn list_keys(
     listed
 }
 
-fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<Vec<SessionMeta>> {
+struct MatchedSessions {
+    all: Vec<SessionMeta>,
+    originals: Originals,
+    roots: Roots,
+    matching: Vec<SessionMeta>,
+}
+
+fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<MatchedSessions> {
     let all = normalize::read_session_list(home)?;
     let originals = Originals::of(&all);
+    let roots = Roots::of(&all);
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(config);
-    Ok(all
+    let matching = all
         .iter()
         .filter(|m| filter.matches(m, &originals))
+        .filter(|m| filter.tree_matches(m, &roots))
         .filter(|m| filter.card_matches(home, config, key.as_ref(), m, &finds))
         .filter(|m| filter.detail_scan_matches(home, config, key.as_ref(), m))
         .cloned()
-        .collect())
+        .collect();
+    Ok(MatchedSessions {
+        all,
+        originals,
+        roots,
+        matching,
+    })
 }
 
 fn serve_keys(
@@ -293,7 +319,7 @@ fn serve_keys(
     if let Access::Refused(why) = trust.check(reader, runtime) {
         return Ok(ListedKeys::Refused(why));
     }
-    let matching = matching_sessions(home, &config, filter)?;
+    let matching = matching_sessions(home, &config, filter)?.matching;
     let total = matching.len() as u64;
     let capped = limit.map(|n| n.min(PAGE_MAX));
     let iter = matching.into_iter().skip(offset);
@@ -324,7 +350,18 @@ fn serve(
     if let Access::Refused(why) = trust.check(reader, runtime) {
         return Ok(Listed::Refused(why));
     }
-    let matching = matching_sessions(home, &config, filter)?;
+    let MatchedSessions {
+        all,
+        originals,
+        roots,
+        matching,
+    } = matching_sessions(home, &config, filter)?;
+    let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
+    let visible_child = |k: &str| {
+        by_key.get(k).is_some_and(|m| {
+            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
+        })
+    };
     let total = matching.len() as u64;
     let (start, limit) = match page {
         Some(p) => (p.offset, Some(p.limit.min(PAGE_MAX))),
@@ -338,11 +375,19 @@ fn serve(
     let rows: Vec<Row> = selected
         .into_iter()
         .map(|facts| {
+            let key = facts.key();
+            let started_from = roots
+                .of_session(&key)
+                .filter(|r| by_key.get(*r).is_some_and(|m| filter.steward || !m.steward))
+                .map(str::to_string);
+            let child_count = roots.child_count(&key, visible_child);
             let (card, (opening, opening_findings)) = opening(home, &config, reader, &facts);
             Row {
                 card,
                 opening,
                 opening_findings,
+                started_from,
+                child_count,
                 facts,
             }
         })
@@ -523,6 +568,11 @@ impl Filter {
             && (self.steward || !m.steward)
     }
 
+    /// Whether `m` passes the session-tree filter (`top_level_only`).
+    pub(super) fn tree_matches(&self, m: &SessionMeta, roots: &Roots) -> bool {
+        !self.top_level_only || roots.is_top_level(&m.key())
+    }
+
     /// Whether the filter asks about cards: by tag, excluded tag, or outcome.
     pub(super) fn wants_card(&self) -> bool {
         !self.tags.is_empty() || !self.exclude_tags.is_empty() || self.outcome.is_some()
@@ -622,9 +672,15 @@ fn render(rows: &Rows, offset: usize, detector: &Detector, key: Option<&Fingerpr
     }
     let mut body = String::new();
     for r in &rows.rows {
+        let mut facts_line = facts_line_for_model(&r.facts, detector, key);
+        if r.child_count > 0 {
+            facts_line += &format!(" · {}", count(r.child_count, "child session"));
+        }
+        if let Some(from) = &r.started_from {
+            facts_line += &format!(" · started from {from}");
+        }
         body += &format!(
-            "\n{}\n{}",
-            facts_line_for_model(&r.facts, detector, key),
+            "\n{facts_line}\n{}",
             card_or_opening(r.card.as_ref(), &r.opening)
         );
     }

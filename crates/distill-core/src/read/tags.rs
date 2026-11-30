@@ -85,6 +85,7 @@ fn serve(
     }
     let all = normalize::read_session_list(home)?;
     let originals = Originals::of(&all);
+    let roots = filter.top_level_only.then(|| crate::model::Roots::of(&all));
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(&config);
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -92,6 +93,7 @@ fn serve(
     for m in all
         .iter()
         .filter(|m| filter.matches(m, &originals))
+        .filter(|m| roots.as_ref().is_none_or(|r| filter.tree_matches(m, r)))
         .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
     {
         // The filter's tag and outcome are checked on the card that is counted.

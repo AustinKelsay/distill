@@ -24,8 +24,9 @@ impl Tool for ListSessions {
              outcome, written by a model), or the opening of what the owner first wrote \
              when it has no card yet. Filter by harness, machine, project (a folder; sessions in it and \
              below), model (part of its name), start date, the card's tag and outcome, exclusions \
-             (exclude_tag, exclude_project, exclude_harness), and session shape (has_reasoning, \
-             min_turns, max_turns, min_tool_calls, max_bytes, tool). At \
+             (exclude_tag, exclude_project, exclude_harness), session shape (has_reasoning, \
+             min_turns, max_turns, min_tool_calls, max_bytes, tool), and tree position \
+             (top_level_only). At \
              most {PAGE_MAX} rows per call; the first line says how \
              many match and the offset where the next page starts. Mirrors of sessions already \
              in the archive, and sessions the previous build's steward ran, are left out unless \
@@ -80,7 +81,8 @@ pub(super) fn filter_properties() -> serde_json::Map<String, Value> {
         "min_tool_calls": {"type": "integer", "minimum": 0, "description": "Only sessions with at least this many tool calls."},
         "max_bytes": {"type": "integer", "minimum": 0, "description": "Only sessions whose total content bytes are at most this many."},
         "tool": {"type": "array", "items": {"type": "string"}, "description": "Only sessions that called every one of these tools, ignoring case."},
-        "outcome": {"type": "string", "enum": outcomes, "description": "Only sessions whose card has this outcome."}
+        "outcome": {"type": "string", "enum": outcomes, "description": "Only sessions whose card has this outcome."},
+        "top_level_only": {"type": "boolean", "description": "Only top-level sessions (leave out subagent sessions whose parent is in the archive)."}
     }) else {
         unreachable!("an object literal")
     };
@@ -143,6 +145,7 @@ pub(super) fn filter(args: &Value) -> Result<Filter, String> {
             None => None,
         },
         require_detail_scan: false,
+        top_level_only: flag(args, "top_level_only")?,
         session: None,
     })
 }
