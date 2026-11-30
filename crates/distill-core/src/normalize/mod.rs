@@ -305,6 +305,33 @@ fn normalize_archive(
         let winner = g.iter().max_by_key(|(at, _)| *at)?.1;
         Some((winner, g.len() > 1))
     };
+    // Remember unsuffixed session ids owned by superseded Codex origins (e.g. a rollout moved into
+    // `archived_sessions/` before a parser-version upgrade) so the winning origin can release that
+    // stale folder once it succeeds under a new id or becomes empty.
+    let mut superseded_sessions: std::collections::HashMap<&str, Vec<(String, String)>> =
+        Default::default();
+    for g in groups.values() {
+        if g.len() < 2 {
+            continue;
+        }
+        let Some(&(_, winner)) = g.iter().max_by_key(|(at, _)| *at) else {
+            continue;
+        };
+        for &(_, origin) in g {
+            if origin == winner {
+                continue;
+            }
+            if let Some(id) = state.get(origin).and_then(|s| s.session.as_ref()) {
+                let suffix = format!("-{}", &crate::util::sha256_hex(origin.as_bytes())[..8]);
+                if !id.ends_with(&suffix) {
+                    superseded_sessions
+                        .entry(winner)
+                        .or_default()
+                        .push((id.clone(), origin.to_string()));
+                }
+            }
+        }
+    }
 
     let mut deferred: Vec<(&String, &CaptureRecord, u32, Option<String>)> = Vec::new();
     let apply = |origin: &String,
@@ -347,15 +374,24 @@ fn normalize_archive(
             Ok(NormalizedOne::Written(session_id, unknown)) => {
                 entry.unknown = unknown;
                 report.normalized += 1;
-                // This capture now lives under another id: its old folder leaves the list.
-                if let Some(old) = previous
-                    && old != session_id
-                    && find(home, machine, rec.harness, &old)
-                        .ok()
+                // This capture now lives under another id: its old folder leaves the list, along
+                // with any unsuffixed folder left behind by a superseded Codex origin it replaced.
+                for (old, owner) in previous.into_iter().map(|id| (id, origin.as_str())).chain(
+                    superseded_sessions
+                        .get(origin.as_str())
+                        .into_iter()
                         .flatten()
-                        .is_some_and(|m| m.raw.origin == *origin)
-                {
-                    let _ = std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
+                        .map(|(id, o)| (id.clone(), o.as_str())),
+                ) {
+                    if old != session_id
+                        && find(home, machine, rec.harness, &old)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.raw.origin == owner)
+                    {
+                        let _ =
+                            std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
+                    }
                 }
                 entry.session = Some(session_id);
             }
@@ -378,13 +414,21 @@ fn normalize_archive(
                 entry.empty = true;
                 // It held a session before (an earlier parser read more into it): that session
                 // leaves the list now.
-                if let Some(old) = previous
-                    && find(home, machine, rec.harness, &old)
+                for (old, owner) in previous.into_iter().map(|id| (id, origin.as_str())).chain(
+                    superseded_sessions
+                        .get(origin.as_str())
+                        .into_iter()
+                        .flatten()
+                        .map(|(id, o)| (id.clone(), o.as_str())),
+                ) {
+                    if find(home, machine, rec.harness, &old)
                         .ok()
                         .flatten()
-                        .is_some_and(|m| m.raw.origin == *origin)
-                {
-                    let _ = std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
+                        .is_some_and(|m| m.raw.origin == owner)
+                    {
+                        let _ =
+                            std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
+                    }
                 }
             }
             Err(e) => {

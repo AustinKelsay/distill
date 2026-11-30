@@ -3582,19 +3582,26 @@ mod tests {
         // (a) 3-level Codex tree where origins sort as `1-root < 2-worker < 3-grand` (worker
         //     normalized BEFORE grandchild) and v3 left `2-worker` at `u-root-<hash>` and
         //     `3-grand` at `u-worker`: deferral releases `u-worker` cleanly so all 3 land on
-        //     their canonical unsuffixed keys.
-        // (b) Contested duplicate IDs (`zz/dup.jsonl` incumbent owns `codex/dup`, `aa/dup.jsonl`
-        //     owns `codex/dup-<hash>`): deferral lets the incumbent keep `codex/dup` without
-        //     swapping keys or moving owner tags.
-        // (c) Corrupt/missing incumbent blob (`zz/fail.jsonl` owns `codex/fail`, blob removed;
-        //     `aa/fail.jsonl` claims `fail`): deferral preserves the incumbent's folder and gives
-        //     the duplicate a collision suffix so neither session is lost.
+        //     their canonical unsuffixed keys with intact parent links.
+        // (b) Contested duplicate IDs (`zz/dup-z.jsonl` incumbent owns `codex/dup`,
+        //     `aa/dup-a.jsonl` owns `codex/dup-<hash>`): deferral lets the incumbent keep
+        //     `codex/dup` without swapping keys or moving owner tags.
+        // (c) Corrupt/missing incumbent blob (`zz/fail-z.jsonl` owns `codex/fail-id`, blob
+        //     removed; `aa/fail-a.jsonl` claims `fail-id`): deferral preserves the incumbent's
+        //     folder and gives the duplicate a collision suffix so neither session is lost.
+        // (d) Moved Codex rollout (`sessions/rollout-mv-worker.jsonl` held `codex/mv-root` at v3,
+        //     then moved to `archived_sessions/rollout-mv-worker.jsonl` before v4): the winning
+        //     origin releases the superseded origin's stale `codex/mv-root` folder so the real
+        //     parent reclaims `codex/mv-root`.
         let up_tmp = tempfile::tempdir().unwrap();
         let up_home = Home::new(up_tmp.path().join("home"));
         up_home.ensure().unwrap();
         let u_root_origin = "/s/sessions/rollout-1-root.jsonl";
         let u_worker_origin = "/s/sessions/rollout-2-worker.jsonl";
         let u_grand_origin = "/s/sessions/rollout-3-grand.jsonl";
+        let mv_root_origin = "/s/sessions/rollout-mv-root.jsonl";
+        let mv_worker_old = "/s/sessions/rollout-mv-worker.jsonl";
+        let mv_worker_new = "/s/archived_sessions/rollout-mv-worker.jsonl";
         let u_root = r#"{"timestamp":"2026-11-10T14:00:00Z","type":"session_meta","payload":{"id":"u-root","cwd":"/work/u","cli_version":"0.170.0"}}
 {"timestamp":"2026-11-10T14:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u root"}]}}
 "#;
@@ -3605,6 +3612,13 @@ mod tests {
         let u_grand = r#"{"timestamp":"2026-11-10T14:00:10Z","type":"session_meta","payload":{"id":"u-grand","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-worker"}}}}}
 {"timestamp":"2026-11-10T14:00:10Z","type":"session_meta","payload":{"id":"u-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-root"}}}}}
 {"timestamp":"2026-11-10T14:00:11Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u grand"}]}}
+"#;
+        let mv_root = r#"{"timestamp":"2026-11-10T14:03:00Z","type":"session_meta","payload":{"id":"mv-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:03:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"mv root"}]}}
+"#;
+        let mv_worker = r#"{"timestamp":"2026-11-10T14:03:05Z","type":"session_meta","payload":{"id":"mv-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"mv-root"}}}}}
+{"timestamp":"2026-11-10T14:03:05Z","type":"session_meta","payload":{"id":"mv-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:03:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"mv worker"}]}}
 "#;
         let dup_z = r#"{"timestamp":"2026-11-10T14:01:00Z","type":"session_meta","payload":{"id":"dup","cwd":"/work/u","cli_version":"0.170.0"}}
 {"timestamp":"2026-11-10T14:01:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"incumbent z"}]}}
@@ -3618,13 +3632,17 @@ mod tests {
         let fail_a = r#"{"timestamp":"2026-11-10T14:02:05Z","type":"session_meta","payload":{"id":"fail-id","cwd":"/work/u","cli_version":"0.170.0"}}
 {"timestamp":"2026-11-10T14:02:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"copy fail a"}]}}
 "#;
-        // First capture incumbents (`zz/dup`, `zz/fail`) and parse so they own `dup` and `fail-id`.
+        // First capture incumbents (`zz/dup-z`, `zz/fail-z`) and parse so they own `dup` and `fail-id`.
         let mut ua = Archive::open(&up_home).unwrap();
         ua.put(Harness::Codex, u_root_origin, "1", u_root.as_bytes())
             .unwrap();
         ua.put(Harness::Codex, u_worker_origin, "1", u_worker.as_bytes())
             .unwrap();
         ua.put(Harness::Codex, u_grand_origin, "1", u_grand.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, mv_root_origin, "1", mv_root.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, mv_worker_old, "1", mv_worker.as_bytes())
             .unwrap();
         ua.put(Harness::Codex, "/zz/dup-z.jsonl", "1", dup_z.as_bytes())
             .unwrap();
@@ -3643,8 +3661,10 @@ mod tests {
         drop(ua);
         crate::normalize::normalize(&up_home, false).unwrap();
 
-        // Simulate v3 state: `3-grand` occupies `u-worker`, `2-worker` is at `u-root-<hash>`, all
-        // metas and normalize.json entries are at version 3, and `zz/fail-z.jsonl`'s blob is lost.
+        // Simulate v3 state: `3-grand` occupies `u-worker`, `2-worker` is at `u-root-<hash>`,
+        // `mv-worker` (old origin) occupies `mv-root` while `mv-root` is at `mv-root-<hash>`,
+        // all metas and normalize.json entries are at version 3, and `zz/fail-z.jsonl`'s blob is
+        // lost. Then Codex moves `mv-worker` to `archived_sessions/` right before the v4 parse.
         let worker_hash = &crate::util::sha256_hex(u_worker_origin.as_bytes())[..8];
         let v3_worker_id = format!("u-root-{worker_hash}");
         std::fs::remove_dir_all(up_home.session_dir(None, Harness::Codex, "u-grand")).unwrap();
@@ -3669,6 +3689,30 @@ mod tests {
             &g_as_w,
         )
         .unwrap();
+        let mv_root_hash = &crate::util::sha256_hex(mv_root_origin.as_bytes())[..8];
+        let v3_mv_root_id = format!("mv-root-{mv_root_hash}");
+        std::fs::remove_dir_all(up_home.session_dir(None, Harness::Codex, "mv-worker")).unwrap();
+        let mut mv_r_meta = find(&up_home, "codex/mv-root").unwrap().unwrap();
+        mv_r_meta.session_id = v3_mv_root_id.clone();
+        mv_r_meta.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, &v3_mv_root_id),
+            &mv_r_meta,
+        )
+        .unwrap();
+        std::fs::copy(
+            up_home.events_path(None, Harness::Codex, "mv-root"),
+            up_home.events_path(None, Harness::Codex, &v3_mv_root_id),
+        )
+        .unwrap();
+        let mut mv_w_as_r = find(&up_home, "codex/mv-root").unwrap().unwrap();
+        mv_w_as_r.raw.origin = mv_worker_old.into();
+        mv_w_as_r.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, "mv-root"),
+            &mv_w_as_r,
+        )
+        .unwrap();
         for sid in [
             "u-root".to_string(),
             "dup".to_string(),
@@ -3691,6 +3735,8 @@ mod tests {
             u_root_origin,
             u_worker_origin,
             u_grand_origin,
+            mv_root_origin,
+            mv_worker_old,
             "/zz/dup-z.jsonl",
             "/aa/dup-a.jsonl",
             "/zz/fail-z.jsonl",
@@ -3700,11 +3746,19 @@ mod tests {
         }
         up_state[u_worker_origin]["session"] = serde_json::json!(v3_worker_id);
         up_state[u_grand_origin]["session"] = serde_json::json!("u-worker");
+        up_state[mv_root_origin]["session"] = serde_json::json!(v3_mv_root_id);
+        up_state[mv_worker_old]["session"] = serde_json::json!("mv-root");
         crate::util::write_json_pretty(&up_state_path, &up_state).unwrap();
         let fail_z_blob = Archive::open(&up_home)
             .unwrap()
             .blob_path(&fail_z_rec.unwrap().capture_hash);
         std::fs::remove_file(fail_z_blob).unwrap();
+
+        // Capture the moved worker rollout in `archived_sessions/` before running v4 normalize.
+        let mut ua = Archive::open(&up_home).unwrap();
+        ua.put(Harness::Codex, mv_worker_new, "2", mv_worker.as_bytes())
+            .unwrap();
+        drop(ua);
 
         // Run v4 upgrade normalize.
         crate::normalize::normalize(&up_home, false).unwrap();
@@ -3714,18 +3768,12 @@ mod tests {
             find(&up_home, "codex/u-root").unwrap().unwrap().raw.origin,
             u_root_origin
         );
-        assert_eq!(
-            find(&up_home, "codex/u-worker")
-                .unwrap()
-                .unwrap()
-                .raw
-                .origin,
-            u_worker_origin
-        );
-        assert_eq!(
-            find(&up_home, "codex/u-grand").unwrap().unwrap().raw.origin,
-            u_grand_origin
-        );
+        let u_worker_meta = find(&up_home, "codex/u-worker").unwrap().unwrap();
+        assert_eq!(u_worker_meta.raw.origin, u_worker_origin);
+        assert_eq!(u_worker_meta.parent_session.as_deref(), Some("u-root"));
+        let u_grand_meta = find(&up_home, "codex/u-grand").unwrap().unwrap();
+        assert_eq!(u_grand_meta.raw.origin, u_grand_origin);
+        assert_eq!(u_grand_meta.parent_session.as_deref(), Some("u-worker"));
         assert!(
             find(&up_home, &format!("codex/{v3_worker_id}"))
                 .unwrap()
@@ -3759,6 +3807,21 @@ mod tests {
         assert_eq!(
             find(&up_home, &fail_a_key).unwrap().unwrap().raw.origin,
             "/aa/fail-a.jsonl"
+        );
+
+        // (d) Moved Codex rollout releases its superseded origin's stale `codex/mv-root` folder
+        // so the real root reclaims `codex/mv-root` and no suffixed ghost remains.
+        assert_eq!(
+            find(&up_home, "codex/mv-root").unwrap().unwrap().raw.origin,
+            mv_root_origin
+        );
+        let mv_worker_meta = find(&up_home, "codex/mv-worker").unwrap().unwrap();
+        assert_eq!(mv_worker_meta.raw.origin, mv_worker_new);
+        assert_eq!(mv_worker_meta.parent_session.as_deref(), Some("mv-root"));
+        assert!(
+            find(&up_home, &format!("codex/{v3_mv_root_id}"))
+                .unwrap()
+                .is_none()
         );
     }
 }
