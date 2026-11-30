@@ -12,7 +12,7 @@ use crate::detect::Detector;
 use crate::findings::{self, Finding, Findings, FingerprintKey};
 use crate::harness::Harness;
 use crate::home::Home;
-use crate::model::{Counts, Event, EventKind, SessionMeta};
+use crate::model::{Counts, Event, EventKind, Originals, Roots, SessionMeta};
 use crate::normalize;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
@@ -519,6 +519,19 @@ pub struct StructuredFacts {
     pub duration_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
+    /// Direct resolved visible parent session key in the archive (`<harness>/<id>` or
+    /// `<machine>:<harness>/<id>`) when this session has one (#219).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Top-most ancestor session key in the archive when an agent started this session (#219).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_from: Option<String>,
+    /// Total visible descendant sessions in the archive under this session across all levels
+    /// (#219). Excludes hidden steward descendants for a non-steward root, while including
+    /// visible descendants that may later be withheld on `--with-children` when scans are not
+    /// current.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_count: u64,
     pub counts: Counts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
@@ -562,6 +575,10 @@ pub struct StructuredSession {
     pub scan_coverage: ScanCoverage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<StructuredSession>>,
+    /// Number of descendant sessions withheld from `children` (for example, lacking a current
+    /// pattern or detail scan); omitted when zero (#219).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withheld_children: u64,
 }
 
 /// Options for structured reads through the read path (ADR 0011).
@@ -576,6 +593,13 @@ pub struct StreamOptions {
     pub normalize_paths: bool,
     /// Withhold sessions whose model personal-detail pass is missing or out of date.
     pub require_detail_scan: bool,
+    /// Resolve all descendant subagent sessions (DFS chronological by `started_at`, cycle-guarded)
+    /// and attach them under [`StructuredSession::children`] (#219).
+    pub with_children: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Summary of a structured read call once delivery finishes or stops early.
@@ -618,10 +642,12 @@ fn append_log(
 /// Stream structured session records (`schema_version: 1`) for `sessions` through the read path
 /// (ADR 0011). Checks trust once up front, refuses untrusted providers and spokes before emitting
 /// anything, replaces findings with placeholders according to `options.placeholders` across events,
-/// cards, and free-text facts, optionally normalizes project and home paths, withholds sessions
-/// whose stored pattern scan is missing or out of date or whose findings do not fit their events,
-/// and writes read-log entries before delivery (`Served` for a single-session call; paired
-/// `StreamStarted` / `StreamCompleted` with a unique `batch_id` for multi-session calls).
+/// cards, and free-text facts, optionally normalizes project and home paths, optionally attaches
+/// descendant subagent sessions under `children` (`options.with_children`, #219), withholds
+/// sessions whose stored pattern scan is missing or out of date or whose findings do not fit
+/// their events, and writes read-log entries before delivery (`Served` for a single-session call
+/// without `with_children`; paired `StreamStarted` / `StreamCompleted` with a unique `batch_id`
+/// for multi-session calls and tree reads).
 ///
 /// `emit` returns `Ok(ControlFlow::Continue(()))` to keep streaming after consuming a record,
 /// `Ok(ControlFlow::Break(()))` to stop cleanly after consuming the current record, or `Err` if
@@ -640,6 +666,9 @@ where
     let has_range = options.range.from.is_some() || options.range.to.is_some();
     if has_range && sessions.len() != 1 {
         bail!("an event range applies to a single session only");
+    }
+    if has_range && options.with_children {
+        bail!("an event range cannot be combined with --with-children");
     }
     let (config, trust) = Trust::of(home);
     if let Access::Refused(why) = trust.check(reader, runtime) {
@@ -660,11 +689,13 @@ where
         .then(|| transform::TagTermMatcher::of(&config.privacy.personal_terms));
     let placeholders = options.placeholders.as_str();
 
-    // Single-session structured read: write the `Served` (or `Refused`) entry before returning
-    // or emitting the record, matching existing single-session reads (ADR 0011).
+    // Single-session structured read: resolve and prepare the requested session before logging
+    // `Served` (plain read) or paired `StreamStarted` / `StreamCompleted` (`with_children`, so
+    // the read log counts every served parent and child session and their total events).
     if sessions.len() == 1 {
         let req = &sessions[0];
-        let Some(facts) = find(home, req)? else {
+        let index = SessionIndex::load(home)?;
+        let Some(facts) = index.resolve(req) else {
             let reason = format!("no session {req:?}");
             append_log(
                 home,
@@ -712,10 +743,10 @@ where
                 return Ok(Streamed::Refused(reason));
             }
         };
-        let record = match prepare_structured_locked(
+        let mut record = match prepare_structured_locked(
             home,
             &config,
-            &facts,
+            facts,
             options,
             &detector,
             tag_terms.as_ref(),
@@ -747,25 +778,95 @@ where
                 return Err(e);
             }
         };
-        let ev_count = record.events.len() as u64;
+        index.attach_tree_facts(&mut record, facts, facts.steward);
+        if !options.with_children {
+            let ev_count = record.events.len() as u64;
+            append_log(
+                home,
+                runtime,
+                reader,
+                Some(facts.key()),
+                ReadResult::Served {
+                    events: ev_count,
+                    placeholders: (options.placeholders != PlaceholderMode::SecretsOnly)
+                        .then(|| placeholders.into()),
+                },
+            )?;
+            let stopped_early = emit(&record)?.is_break();
+            return Ok(Streamed::Done(StreamReport {
+                served: 1,
+                events: ev_count,
+                skipped: Vec::new(),
+                stopped_early,
+            }));
+        }
+
+        let (children, skipped) = prepare_children(
+            home,
+            &config,
+            facts,
+            &index,
+            options,
+            &detector,
+            tag_terms.as_ref(),
+            &key,
+        );
+        let child_sessions = children.len() as u64;
+        let child_events: u64 = children.iter().map(|c| c.events.len() as u64).sum();
+        record.withheld_children = skipped.len() as u64;
+        record.children = Some(children);
+        let total_sessions = 1 + child_sessions;
+        let total_events = record.events.len() as u64 + child_events;
+
+        let batch_id = new_batch_id()?;
+        let root_key = Some(facts.key());
         append_log(
             home,
             runtime,
             reader,
-            Some(facts.key()),
-            ReadResult::Served {
-                events: ev_count,
-                placeholders: (options.placeholders != PlaceholderMode::SecretsOnly)
-                    .then(|| placeholders.into()),
+            root_key.clone(),
+            ReadResult::StreamStarted {
+                batch_id: batch_id.clone(),
+                placeholders: placeholders.into(),
+                requested: 1,
             },
         )?;
-        let stopped_early = emit(&record)?.is_break();
-        return Ok(Streamed::Done(StreamReport {
-            served: 1,
-            events: ev_count,
-            skipped: Vec::new(),
-            stopped_early,
-        }));
+        let mut report = StreamReport {
+            skipped,
+            ..StreamReport::default()
+        };
+        let emit_result = match emit(&record) {
+            Ok(ControlFlow::Continue(())) => {
+                report.served = total_sessions;
+                report.events = total_events;
+                Ok(())
+            }
+            Ok(ControlFlow::Break(())) => {
+                report.served = total_sessions;
+                report.events = total_events;
+                report.stopped_early = true;
+                Ok(())
+            }
+            Err(e) => {
+                report.stopped_early = true;
+                Err(e)
+            }
+        };
+        append_log(
+            home,
+            runtime,
+            reader,
+            root_key,
+            ReadResult::StreamCompleted {
+                batch_id,
+                placeholders: placeholders.into(),
+                sessions: report.served,
+                events: report.events,
+                stopped_early: report.stopped_early,
+            },
+        )?;
+        emit_result?;
+        return Ok(Streamed::Done(report));
     }
 
     // Multi-session stream: append durable `StreamStarted` BEFORE emitting anything (ADR 0011).
@@ -787,29 +888,15 @@ where
         if sessions.is_empty() {
             return Ok(());
         }
-        let all = normalize::read_session_list(home)?;
-        let mut by_key: HashMap<String, usize> = HashMap::with_capacity(all.len());
-        let mut by_id: HashMap<&str, Option<usize>> = HashMap::with_capacity(all.len());
-        for (i, m) in all.iter().enumerate() {
-            by_key.insert(m.key(), i);
-            by_id
-                .entry(m.session_id.as_str())
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(i));
-        }
+        let index = SessionIndex::load(home)?;
         let key = FingerprintKey::existing(home);
         for req in sessions {
-            let resolved = by_key
-                .get(req.as_str())
-                .copied()
-                .or_else(|| by_id.get(req.as_str()).copied().flatten());
-            let Some(idx) = resolved else {
+            let Some(facts) = index.resolve(req) else {
                 report
                     .skipped
                     .push((req.clone(), format!("no session {req:?}")));
                 continue;
             };
-            let facts = &all[idx];
             let fp_key = match &key {
                 Ok(Some(k)) => k,
                 Ok(None) => {
@@ -833,7 +920,7 @@ where
                     continue;
                 }
             };
-            let record = match prepare_structured_locked(
+            let mut record = match prepare_structured_locked(
                 home,
                 &config,
                 facts,
@@ -855,15 +942,34 @@ where
                     continue;
                 }
             };
-            let ev_count = record.events.len() as u64;
+            index.attach_tree_facts(&mut record, facts, facts.steward);
+            let mut tree_sessions = 1u64;
+            let mut tree_events = record.events.len() as u64;
+            if options.with_children {
+                let (children, child_skipped) = prepare_children(
+                    home,
+                    &config,
+                    facts,
+                    &index,
+                    options,
+                    &detector,
+                    tag_terms.as_ref(),
+                    fp_key,
+                );
+                tree_sessions += children.len() as u64;
+                tree_events += children.iter().map(|c| c.events.len() as u64).sum::<u64>();
+                record.withheld_children = child_skipped.len() as u64;
+                report.skipped.extend(child_skipped);
+                record.children = Some(children);
+            }
             match emit(&record) {
                 Ok(ControlFlow::Continue(())) => {
-                    report.served += 1;
-                    report.events += ev_count;
+                    report.served += tree_sessions;
+                    report.events += tree_events;
                 }
                 Ok(ControlFlow::Break(())) => {
-                    report.served += 1;
-                    report.events += ev_count;
+                    report.served += tree_sessions;
+                    report.events += tree_events;
                     report.stopped_early = true;
                     break;
                 }
@@ -894,6 +1000,122 @@ where
     )?;
     run_result?;
     Ok(Streamed::Done(report))
+}
+
+struct SessionIndex {
+    all: Vec<SessionMeta>,
+    by_key: HashMap<String, usize>,
+    by_id: HashMap<String, Option<usize>>,
+    originals: Originals,
+    roots: Roots,
+}
+
+impl SessionIndex {
+    fn load(home: &Home) -> Result<Self> {
+        let all = normalize::read_session_list(home)?;
+        let mut by_key: HashMap<String, usize> = HashMap::with_capacity(all.len());
+        let mut by_id: HashMap<String, Option<usize>> = HashMap::with_capacity(all.len());
+        for (i, m) in all.iter().enumerate() {
+            by_key.insert(m.key(), i);
+            by_id
+                .entry(m.session_id.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        let originals = Originals::of(&all);
+        let roots = Roots::of(&all);
+        Ok(Self {
+            all,
+            by_key,
+            by_id,
+            originals,
+            roots,
+        })
+    }
+
+    fn resolve(&self, req: &str) -> Option<&SessionMeta> {
+        let idx = self
+            .by_key
+            .get(req)
+            .copied()
+            .or_else(|| self.by_id.get(req).copied().flatten())?;
+        Some(&self.all[idx])
+    }
+
+    fn node_visible(&self, include_steward: bool, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(|&i| {
+            let m = &self.all[i];
+            !m.is_duplicate(&self.originals) && (include_steward || !m.steward)
+        })
+    }
+
+    fn attach_tree_facts(
+        &self,
+        record: &mut StructuredSession,
+        facts: &SessionMeta,
+        include_steward: bool,
+    ) {
+        let key = facts.key();
+        let visible = |k: &str| self.node_visible(include_steward, k);
+        record.facts.parent = self
+            .roots
+            .parent_of_visible(&key, visible)
+            .map(str::to_string);
+        record.facts.started_from = self
+            .roots
+            .started_from_visible(&key, visible)
+            .map(str::to_string);
+        record.facts.child_count = self.roots.child_count(&key, visible);
+    }
+
+    fn descendants(&self, facts: &SessionMeta) -> Vec<&SessionMeta> {
+        self.roots
+            .descendants_matching(&facts.key(), |k| self.node_visible(facts.steward, k))
+            .into_iter()
+            .filter_map(|k| self.by_key.get(k).map(|&i| &self.all[i]))
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_children(
+    home: &Home,
+    config: &Config,
+    parent_facts: &SessionMeta,
+    index: &SessionIndex,
+    options: &StreamOptions,
+    detector: &Detector,
+    tag_terms: Option<&transform::TagTermMatcher>,
+    key: &FingerprintKey,
+) -> (Vec<StructuredSession>, Vec<(String, String)>) {
+    let mut children = Vec::new();
+    let mut skipped = Vec::new();
+    for child_facts in index.descendants(parent_facts) {
+        match prepare_structured_locked(
+            home,
+            config,
+            child_facts,
+            options,
+            detector,
+            tag_terms,
+            key,
+        ) {
+            Ok(Ok(mut rec)) => {
+                index.attach_tree_facts(&mut rec, child_facts, parent_facts.steward);
+                children.push(rec);
+            }
+            Ok(Err(why)) => {
+                skipped.push((child_facts.key(), why));
+            }
+            Err(e) => {
+                skipped.push((
+                    child_facts.key(),
+                    format!("{} could not be read: {e:#}", child_facts.key()),
+                ));
+            }
+        }
+    }
+    (children, skipped)
 }
 
 fn new_batch_id() -> Result<String> {
@@ -1160,6 +1382,9 @@ fn prepare_structured_locked(
         ended_at: facts.ended_at.clone(),
         duration_secs: facts.duration_secs,
         parent_session: facts.parent_session.clone(),
+        parent: None,
+        started_from: None,
+        child_count: 0,
         counts: facts.counts.clone(),
         tools: facts.tools.clone(),
         steward: facts.steward,
@@ -1177,6 +1402,7 @@ fn prepare_structured_locked(
             model_details_scope: MODEL_DETAILS_SCOPE_WRITTEN_ONLY.into(),
         },
         children: None,
+        withheld_children: 0,
     }))
 }
 
@@ -2832,5 +3058,837 @@ mod tests {
         assert!(!ro_txt.contains(&secret) && !ro_txt.contains(email));
         assert!(s1_card_path.exists());
         assert!(!s1_findings_path.exists());
+    }
+
+    #[test]
+    fn session_trees_filter_embed_mask_and_log_across_hub_spoke_cycles_and_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::new(tmp.path().join("home"));
+        home.ensure().unwrap();
+        let cfg = Config::default();
+        cfg.save(&home.config_path()).unwrap();
+
+        let secret = format!("{}{}", "sk-ant-", "api03-aaaa1111bbbb2222cccc3333dddd");
+        let email = "tree.person@example.org";
+        let cwd = "/Users/alice/work/tree-app";
+
+        let claude_line = |ts: &str, text: &str, parent: Option<&str>| {
+            let mut obj = serde_json::json!({
+                "type": "user",
+                "cwd": cwd,
+                "timestamp": ts,
+                "message": { "role": "user", "content": text }
+            });
+            if let Some(p) = parent {
+                obj["isSidechain"] = serde_json::json!(true);
+                obj["sessionId"] = serde_json::json!(p);
+            }
+            format!("{obj}\n")
+        };
+
+        // 3-level hub tree (root -> sub1 -> sub2), plus orphan and cycle (cyc-a <-> cyc-b).
+        let mut hub_archive = Archive::open(&home).unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/root.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:00:00Z",
+                    &format!("Hub root with {email} in {cwd}"),
+                    None,
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub1.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:01:00Z",
+                    &format!("Hub subagent token {secret} for Ada Roe"),
+                    Some("root"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub2.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:02:00Z",
+                    &format!("Hub nested subagent email {email} at {cwd}/lib.rs"),
+                    Some("sub1"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/orphan.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T10:03:00Z",
+                    "Orphan subagent whose parent is missing",
+                    Some("missing-parent"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/cyc-a.jsonl",
+                "1",
+                claude_line("2026-11-10T10:04:00Z", "Cycle node A", Some("cyc-b")).as_bytes(),
+            )
+            .unwrap();
+        hub_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/cyc-b.jsonl",
+                "1",
+                claude_line("2026-11-10T10:05:00Z", "Cycle node B", Some("cyc-a")).as_bytes(),
+            )
+            .unwrap();
+        drop(hub_archive);
+
+        // Matching 3-level tree on a spoke (`laptop`) with the exact same bare session IDs.
+        let mut spoke_archive = Archive::open_of(&home, Some("laptop")).unwrap();
+        spoke_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/root.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T11:00:00Z",
+                    &format!("Spoke root with {email}"),
+                    None,
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        spoke_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub1.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T11:01:00Z",
+                    &format!("Spoke subagent token {secret}"),
+                    Some("root"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        spoke_archive
+            .put(
+                Harness::ClaudeCode,
+                "/s/proj/sub2.jsonl",
+                "1",
+                claude_line(
+                    "2026-11-10T11:02:00Z",
+                    &format!("Spoke nested subagent email {email}"),
+                    Some("sub1"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        drop(spoke_archive);
+
+        crate::normalize::normalize(&home, false).unwrap();
+        findings::scan_all(&home, &cfg).unwrap();
+        crate::index::build(&home).unwrap();
+
+        // Add a model detail finding on hub `sub1` (`Ada Roe`) to verify model-detail placeholders
+        // apply inside embedded children too.
+        let sub1_meta = find(&home, "claude-code/sub1").unwrap().unwrap();
+        let sub1_digest = findings::load(&home, &sub1_meta)
+            .unwrap()
+            .events_sha256
+            .unwrap();
+        findings::set_model(
+            &home,
+            &cfg,
+            &sub1_meta,
+            "ollama/gemma4:e4b",
+            &[(crate::detect::Kind::PersonName, "Ada Roe".into())],
+            &sub1_digest,
+        )
+        .unwrap();
+
+        let trusted = Reader::model(Some("ollama"), Some("small:8b"));
+
+        // 1. `--top-level` (`top_level_only: true`) returns top-level sessions (plus orphan and
+        // the deterministic smallest-key root of the broken cycle) with accurate `child_count` on
+        // both hub and spoke.
+        let Listed::Rows(rows) = list(
+            &home,
+            &local(),
+            &Reader::Owner,
+            &Filter {
+                top_level_only: true,
+                ..Default::default()
+            },
+            Page::default(),
+        )
+        .unwrap() else {
+            panic!("expected Rows");
+        };
+        let keys: Vec<String> = rows.rows.iter().map(|r| r.facts.key()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "laptop:claude-code/root",
+                "claude-code/cyc-a",
+                "claude-code/orphan",
+                "claude-code/root"
+            ]
+        );
+        assert_eq!(rows.rows[0].child_count, 2);
+        assert_eq!(rows.rows[0].started_from, None);
+        assert_eq!(rows.rows[1].child_count, 1);
+        assert_eq!(rows.rows[1].started_from, None);
+        assert_eq!(rows.rows[2].child_count, 0);
+        assert_eq!(rows.rows[2].started_from, None);
+        assert_eq!(rows.rows[3].child_count, 2);
+        assert_eq!(rows.rows[3].started_from, None);
+
+        // Model-facing text list shows child count on top-level rows.
+        let Listed::Text(list_txt) = list(
+            &home,
+            &local(),
+            &trusted,
+            &Filter {
+                top_level_only: true,
+                ..Default::default()
+            },
+            Page::default(),
+        )
+        .unwrap() else {
+            panic!("expected Text");
+        };
+        assert!(list_txt.contains("2 child sessions"), "{list_txt}");
+
+        // Search with `top_level_only` excludes subagents while keeping top-level roots.
+        let Searched::Hits(hits) = search(
+            &home,
+            &local(),
+            &Reader::Owner,
+            "subagent",
+            &Filter {
+                top_level_only: true,
+                ..Default::default()
+            },
+            Page::default(),
+        )
+        .unwrap() else {
+            panic!("expected Hits");
+        };
+        let hit_keys: Vec<String> = hits.hits.iter().map(|h| h.facts.key()).collect();
+        assert_eq!(hit_keys, vec!["claude-code/orphan"]);
+
+        // 2. Single-session `--with-children --placeholders all --normalize-paths` on hub root:
+        // embeds `sub1` then `sub2` in deterministic DFS chronological order, masks secrets and
+        // personal details across every child, and logs total served sessions + events.
+        let mut hub_out = Vec::new();
+        let Streamed::Done(hub_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/root".into()],
+            &StreamOptions {
+                placeholders: PlaceholderMode::All,
+                normalize_paths: true,
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                hub_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(hub_out.len(), 1);
+        assert_eq!(hub_report.served, 3);
+        assert_eq!(hub_report.events, 3);
+        assert!(hub_report.skipped.is_empty());
+        assert_eq!(hub_out[0].facts.child_count, 2);
+        assert_eq!(hub_out[0].facts.parent, None);
+        assert_eq!(hub_out[0].facts.started_from, None);
+        assert_eq!(hub_out[0].withheld_children, 0);
+        let kids = hub_out[0].children.as_ref().unwrap();
+        let kid_keys: Vec<&str> = kids.iter().map(|c| c.session.as_str()).collect();
+        assert_eq!(kid_keys, vec!["claude-code/sub1", "claude-code/sub2"]);
+        assert_eq!(kids[0].facts.parent.as_deref(), Some("claude-code/root"));
+        assert_eq!(
+            kids[0].facts.started_from.as_deref(),
+            Some("claude-code/root")
+        );
+        assert_eq!(kids[0].facts.child_count, 1);
+        assert_eq!(kids[1].facts.parent.as_deref(), Some("claude-code/sub1"));
+        assert_eq!(
+            kids[1].facts.started_from.as_deref(),
+            Some("claude-code/root")
+        );
+        assert_eq!(kids[1].facts.child_count, 0);
+        let hub_json = serde_json::to_string(&hub_out[0]).unwrap();
+        assert!(!hub_json.contains(&secret), "{hub_json}");
+        assert!(!hub_json.contains(email), "{hub_json}");
+        assert!(!hub_json.contains("Ada Roe"), "{hub_json}");
+        assert!(!hub_json.contains("/Users/alice"), "{hub_json}");
+        assert!(hub_json.contains("[secret: anthropic_key #"), "{hub_json}");
+        assert!(hub_json.contains("[detail: person_name #"), "{hub_json}");
+        assert!(hub_json.contains("[detail: email #"), "{hub_json}");
+        assert!(hub_json.contains("<project>/lib.rs"), "{hub_json}");
+
+        // Verify batched read-log entries carry the root session key and record 3 served sessions
+        // and 3 events.
+        let log_entries = readlog::list(&home, None, 100).unwrap();
+        assert!(log_entries.iter().any(|e| {
+            e.session.as_deref() == Some("claude-code/root")
+                && matches!(&e.result, ReadResult::StreamStarted { requested: 1, .. })
+        }));
+        assert!(log_entries.iter().any(|e| {
+            e.session.as_deref() == Some("claude-code/root")
+                && matches!(
+                    &e.result,
+                    ReadResult::StreamCompleted {
+                        sessions: 3,
+                        events: 3,
+                        stopped_early: false,
+                        ..
+                    }
+                )
+        }));
+
+        // 3. Multi-session stream with `--with-children` over hub + spoke + orphan + cycle:
+        // hub root (3) + spoke root (3) + orphan (1) + cyc-a (2, cycle terminates cleanly) = 9.
+        let mut multi_out = Vec::new();
+        let Streamed::Done(multi_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &[
+                "claude-code/root".into(),
+                "laptop:claude-code/root".into(),
+                "claude-code/orphan".into(),
+                "claude-code/cyc-a".into(),
+            ],
+            &StreamOptions {
+                placeholders: PlaceholderMode::SecretsOnly,
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                multi_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(multi_out.len(), 4);
+        assert_eq!(multi_report.served, 9);
+        assert_eq!(multi_report.events, 9);
+        assert_eq!(
+            multi_out[1]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| c.session.as_str())
+                .collect::<Vec<_>>(),
+            vec!["laptop:claude-code/sub1", "laptop:claude-code/sub2"]
+        );
+        assert!(multi_out[2].children.as_ref().unwrap().is_empty());
+        assert_eq!(
+            multi_out[3]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| c.session.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-code/cyc-b"]
+        );
+
+        // 4. Child failing `--require-detail-scan` is withheld and reported in `skipped`, never
+        // emitted unmasked.
+        let root_meta = find(&home, "claude-code/root").unwrap().unwrap();
+        let root_digest = findings::load(&home, &root_meta)
+            .unwrap()
+            .events_sha256
+            .unwrap();
+        findings::set_model(
+            &home,
+            &cfg,
+            &root_meta,
+            "ollama/gemma4:e4b",
+            &[],
+            &root_digest,
+        )
+        .unwrap();
+        let mut gated_out = Vec::new();
+        let Streamed::Done(gated_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/root".into()],
+            &StreamOptions {
+                require_detail_scan: true,
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                gated_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(gated_report.served, 2); // root + sub1 (both scanned); sub2 withheld
+        assert_eq!(gated_report.skipped.len(), 1);
+        assert_eq!(gated_report.skipped[0].0, "claude-code/sub2");
+        assert_eq!(gated_out[0].withheld_children, 1);
+        assert_eq!(
+            gated_out[0]
+                .children
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|c| c.session.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-code/sub1"]
+        );
+
+        // 5. Reject combining `--from`/`--to` with `with_children`.
+        let range_err = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/root".into()],
+            &StreamOptions {
+                range: Range {
+                    from: Some(0),
+                    to: None,
+                },
+                with_children: true,
+                ..Default::default()
+            },
+            |_| Ok(ControlFlow::Continue(())),
+        );
+        assert!(range_err.is_err());
+
+        // 6. Native Codex rollouts with `source.subagent.thread_spawn.parent_thread_id` (including
+        // realistic two-`session_meta` forked rollouts where the child's origin sorts before its
+        // parent) link cleanly across 3 levels end-to-end.
+        let codex_parent = r#"{"timestamp":"2026-11-10T13:00:00Z","type":"session_meta","payload":{"id":"cx-root","cwd":"/work/cx","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T13:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"delegate work"}]}}
+"#;
+        let codex_child = r#"{"timestamp":"2026-11-10T13:00:05Z","type":"session_meta","payload":{"id":"cx-worker","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root"}}}}}
+{"timestamp":"2026-11-10T13:00:05Z","type":"session_meta","payload":{"id":"cx-root","cwd":"/work/cx","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T13:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"worker done"}]}}
+"#;
+        let codex_grand = r#"{"timestamp":"2026-11-10T13:00:10Z","type":"session_meta","payload":{"id":"cx-grand","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-worker"}}}}}
+{"timestamp":"2026-11-10T13:00:10Z","type":"session_meta","payload":{"id":"cx-worker","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root"}}}}}
+{"timestamp":"2026-11-10T13:00:11Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"nested worker done"}]}}
+"#;
+        let mut a = Archive::open(&home).unwrap();
+        // Put child & grandchild under `/a/archived_sessions/` so they normalize before `/s/sessions/`.
+        a.put(
+            Harness::Codex,
+            "/a/archived_sessions/rollout-grand.jsonl",
+            "1",
+            codex_grand.as_bytes(),
+        )
+        .unwrap();
+        a.put(
+            Harness::Codex,
+            "/a/archived_sessions/rollout-worker.jsonl",
+            "1",
+            codex_child.as_bytes(),
+        )
+        .unwrap();
+        a.put(
+            Harness::Codex,
+            "/s/sessions/rollout-root.jsonl",
+            "1",
+            codex_parent.as_bytes(),
+        )
+        .unwrap();
+        drop(a);
+        crate::normalize::normalize(&home, false).unwrap();
+        findings::scan_all(&home, &cfg).unwrap();
+
+        let ListedKeys::Keys { keys: cx_keys, .. } = list_keys(
+            &home,
+            &local(),
+            &trusted,
+            &Filter {
+                harness: Some(Harness::Codex),
+                top_level_only: true,
+                ..Default::default()
+            },
+            0,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Keys");
+        };
+        assert_eq!(cx_keys, vec!["codex/cx-root"]);
+
+        let mut cx_out = Vec::new();
+        let Streamed::Done(cx_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["codex/cx-root".into()],
+            &StreamOptions {
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                cx_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(cx_report.served, 3);
+        assert_eq!(cx_out[0].facts.child_count, 2);
+        let cx_kids = cx_out[0].children.as_ref().unwrap();
+        assert_eq!(cx_kids.len(), 2);
+        assert_eq!(cx_kids[0].session, "codex/cx-worker");
+        assert_eq!(cx_kids[0].facts.parent.as_deref(), Some("codex/cx-root"));
+        assert_eq!(
+            cx_kids[0].facts.started_from.as_deref(),
+            Some("codex/cx-root")
+        );
+        assert_eq!(cx_kids[1].session, "codex/cx-grand");
+        assert_eq!(cx_kids[1].facts.parent.as_deref(), Some("codex/cx-worker"));
+        assert_eq!(
+            cx_kids[1].facts.started_from.as_deref(),
+            Some("codex/cx-root")
+        );
+
+        // 7. Non-vacuous v3 -> v4 upgrade reconciliation:
+        // (a) 3-level Codex tree where origins sort as `1-root < 2-worker < 3-grand` (worker
+        //     normalized BEFORE grandchild) and v3 left `2-worker` at `u-root-<hash>` and
+        //     `3-grand` at `u-worker`: deferral releases `u-worker` cleanly so all 3 land on
+        //     their canonical unsuffixed keys with intact parent links.
+        // (b) Contested duplicate IDs (`zz/dup-z.jsonl` incumbent owns `codex/dup`,
+        //     `aa/dup-a.jsonl` owns `codex/dup-<hash>`): deferral lets the incumbent keep
+        //     `codex/dup` without swapping keys or moving owner tags.
+        // (c) Corrupt/missing incumbent blob (`zz/fail-z.jsonl` owns `codex/fail-id`, blob
+        //     removed; `aa/fail-a.jsonl` claims `fail-id`): deferral preserves the incumbent's
+        //     folder and gives the duplicate a collision suffix so neither session is lost.
+        // (d) Moved Codex rollout (`sessions/rollout-mv-worker.jsonl` held `codex/mv-root` at v3,
+        //     then moved to `archived_sessions/rollout-mv-worker.jsonl` before v4): the winning
+        //     origin releases the superseded origin's stale `codex/mv-root` folder so the real
+        //     parent reclaims `codex/mv-root`.
+        let up_tmp = tempfile::tempdir().unwrap();
+        let up_home = Home::new(up_tmp.path().join("home"));
+        up_home.ensure().unwrap();
+        let u_root_origin = "/s/sessions/rollout-1-root.jsonl";
+        let u_worker_origin = "/s/sessions/rollout-2-worker.jsonl";
+        let u_grand_origin = "/s/sessions/rollout-3-grand.jsonl";
+        let mv_root_origin = "/s/sessions/rollout-mv-root.jsonl";
+        let mv_worker_old = "/s/sessions/rollout-mv-worker.jsonl";
+        let mv_worker_new = "/s/archived_sessions/rollout-mv-worker.jsonl";
+        let u_root = r#"{"timestamp":"2026-11-10T14:00:00Z","type":"session_meta","payload":{"id":"u-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u root"}]}}
+"#;
+        let u_worker = r#"{"timestamp":"2026-11-10T14:00:05Z","type":"session_meta","payload":{"id":"u-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-root"}}}}}
+{"timestamp":"2026-11-10T14:00:05Z","type":"session_meta","payload":{"id":"u-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u worker"}]}}
+"#;
+        let u_grand = r#"{"timestamp":"2026-11-10T14:00:10Z","type":"session_meta","payload":{"id":"u-grand","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-worker"}}}}}
+{"timestamp":"2026-11-10T14:00:10Z","type":"session_meta","payload":{"id":"u-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-root"}}}}}
+{"timestamp":"2026-11-10T14:00:11Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u grand"}]}}
+"#;
+        let mv_root = r#"{"timestamp":"2026-11-10T14:03:00Z","type":"session_meta","payload":{"id":"mv-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:03:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"mv root"}]}}
+"#;
+        let mv_worker = r#"{"timestamp":"2026-11-10T14:03:05Z","type":"session_meta","payload":{"id":"mv-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"mv-root"}}}}}
+{"timestamp":"2026-11-10T14:03:05Z","type":"session_meta","payload":{"id":"mv-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:03:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"mv worker"}]}}
+"#;
+        let dup_z = r#"{"timestamp":"2026-11-10T14:01:00Z","type":"session_meta","payload":{"id":"dup","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:01:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"incumbent z"}]}}
+"#;
+        let dup_a = r#"{"timestamp":"2026-11-10T14:01:05Z","type":"session_meta","payload":{"id":"dup","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:01:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"later copy a"}]}}
+"#;
+        let fail_z = r#"{"timestamp":"2026-11-10T14:02:00Z","type":"session_meta","payload":{"id":"fail-id","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:02:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"incumbent fail z"}]}}
+"#;
+        let fail_a = r#"{"timestamp":"2026-11-10T14:02:05Z","type":"session_meta","payload":{"id":"fail-id","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:02:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"copy fail a"}]}}
+"#;
+        // First capture incumbents (`zz/dup-z`, `zz/fail-z`) and parse so they own `dup` and `fail-id`.
+        let mut ua = Archive::open(&up_home).unwrap();
+        ua.put(Harness::Codex, u_root_origin, "1", u_root.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, u_worker_origin, "1", u_worker.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, u_grand_origin, "1", u_grand.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, mv_root_origin, "1", mv_root.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, mv_worker_old, "1", mv_worker.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, "/zz/dup-z.jsonl", "1", dup_z.as_bytes())
+            .unwrap();
+        let fail_z_rec = ua
+            .put(Harness::Codex, "/zz/fail-z.jsonl", "1", fail_z.as_bytes())
+            .unwrap();
+        drop(ua);
+        crate::normalize::normalize(&up_home, false).unwrap();
+
+        // Then capture later duplicates that sort BEFORE the incumbents (`aa/dup-a`, `aa/fail-a`).
+        let mut ua = Archive::open(&up_home).unwrap();
+        ua.put(Harness::Codex, "/aa/dup-a.jsonl", "1", dup_a.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, "/aa/fail-a.jsonl", "1", fail_a.as_bytes())
+            .unwrap();
+        drop(ua);
+        crate::normalize::normalize(&up_home, false).unwrap();
+
+        // Simulate v3 state: `3-grand` occupies `u-worker`, `2-worker` is at `u-root-<hash>`,
+        // `mv-worker` (old origin) occupies `mv-root` while `mv-root` is at `mv-root-<hash>`,
+        // all metas and normalize.json entries are at version 3, and `zz/fail-z.jsonl`'s blob is
+        // lost. Then Codex moves `mv-worker` to `archived_sessions/` right before the v4 parse.
+        let worker_hash = &crate::util::sha256_hex(u_worker_origin.as_bytes())[..8];
+        let v3_worker_id = format!("u-root-{worker_hash}");
+        std::fs::remove_dir_all(up_home.session_dir(None, Harness::Codex, "u-grand")).unwrap();
+        let mut w_meta = find(&up_home, "codex/u-worker").unwrap().unwrap();
+        w_meta.session_id = v3_worker_id.clone();
+        w_meta.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, &v3_worker_id),
+            &w_meta,
+        )
+        .unwrap();
+        std::fs::copy(
+            up_home.events_path(None, Harness::Codex, "u-worker"),
+            up_home.events_path(None, Harness::Codex, &v3_worker_id),
+        )
+        .unwrap();
+        let mut g_as_w = find(&up_home, "codex/u-worker").unwrap().unwrap();
+        g_as_w.raw.origin = u_grand_origin.into();
+        g_as_w.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, "u-worker"),
+            &g_as_w,
+        )
+        .unwrap();
+        let mv_root_hash = &crate::util::sha256_hex(mv_root_origin.as_bytes())[..8];
+        let v3_mv_root_id = format!("mv-root-{mv_root_hash}");
+        std::fs::remove_dir_all(up_home.session_dir(None, Harness::Codex, "mv-worker")).unwrap();
+        let mut mv_r_meta = find(&up_home, "codex/mv-root").unwrap().unwrap();
+        mv_r_meta.session_id = v3_mv_root_id.clone();
+        mv_r_meta.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, &v3_mv_root_id),
+            &mv_r_meta,
+        )
+        .unwrap();
+        std::fs::copy(
+            up_home.events_path(None, Harness::Codex, "mv-root"),
+            up_home.events_path(None, Harness::Codex, &v3_mv_root_id),
+        )
+        .unwrap();
+        let mut mv_w_as_r = find(&up_home, "codex/mv-root").unwrap().unwrap();
+        mv_w_as_r.raw.origin = mv_worker_old.into();
+        mv_w_as_r.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, "mv-root"),
+            &mv_w_as_r,
+        )
+        .unwrap();
+        for sid in [
+            "u-root".to_string(),
+            "dup".to_string(),
+            format!("dup-{}", &crate::util::sha256_hex(b"/aa/dup-a.jsonl")[..8]),
+            "fail-id".to_string(),
+            format!(
+                "fail-id-{}",
+                &crate::util::sha256_hex(b"/aa/fail-a.jsonl")[..8]
+            ),
+        ] {
+            let mut m = find(&up_home, &format!("codex/{sid}")).unwrap().unwrap();
+            m.normalizer.version = 3;
+            crate::util::write_json_pretty(&up_home.meta_path(None, Harness::Codex, &sid), &m)
+                .unwrap();
+        }
+        let up_state_path = up_home.state_dir().join("normalize.json");
+        let mut up_state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&up_state_path).unwrap()).unwrap();
+        for origin in [
+            u_root_origin,
+            u_worker_origin,
+            u_grand_origin,
+            mv_root_origin,
+            mv_worker_old,
+            "/zz/dup-z.jsonl",
+            "/aa/dup-a.jsonl",
+            "/zz/fail-z.jsonl",
+            "/aa/fail-a.jsonl",
+        ] {
+            up_state[origin]["version"] = serde_json::json!(3);
+        }
+        up_state[u_worker_origin]["session"] = serde_json::json!(v3_worker_id);
+        up_state[u_grand_origin]["session"] = serde_json::json!("u-worker");
+        up_state[mv_root_origin]["session"] = serde_json::json!(v3_mv_root_id);
+        up_state[mv_worker_old]["session"] = serde_json::json!("mv-root");
+        crate::util::write_json_pretty(&up_state_path, &up_state).unwrap();
+        let fail_z_blob = Archive::open(&up_home)
+            .unwrap()
+            .blob_path(&fail_z_rec.unwrap().capture_hash);
+        std::fs::remove_file(fail_z_blob).unwrap();
+
+        // Capture the moved worker rollout in `archived_sessions/` before running v4 normalize.
+        let mut ua = Archive::open(&up_home).unwrap();
+        ua.put(Harness::Codex, mv_worker_new, "2", mv_worker.as_bytes())
+            .unwrap();
+        drop(ua);
+
+        // Run v4 upgrade normalize.
+        crate::normalize::normalize(&up_home, false).unwrap();
+
+        // (a) 3-level Codex tree lands on canonical unsuffixed keys with intact lineage.
+        assert_eq!(
+            find(&up_home, "codex/u-root").unwrap().unwrap().raw.origin,
+            u_root_origin
+        );
+        let u_worker_meta = find(&up_home, "codex/u-worker").unwrap().unwrap();
+        assert_eq!(u_worker_meta.raw.origin, u_worker_origin);
+        assert_eq!(u_worker_meta.parent_session.as_deref(), Some("u-root"));
+        let u_grand_meta = find(&up_home, "codex/u-grand").unwrap().unwrap();
+        assert_eq!(u_grand_meta.raw.origin, u_grand_origin);
+        assert_eq!(u_grand_meta.parent_session.as_deref(), Some("u-worker"));
+        assert!(
+            find(&up_home, &format!("codex/{v3_worker_id}"))
+                .unwrap()
+                .is_none()
+        );
+
+        // (b) Incumbent `zz/dup-z.jsonl` keeps `codex/dup`; `aa/dup-a.jsonl` keeps its suffixed key.
+        assert_eq!(
+            find(&up_home, "codex/dup").unwrap().unwrap().raw.origin,
+            "/zz/dup-z.jsonl"
+        );
+        let dup_a_key = format!(
+            "codex/dup-{}",
+            &crate::util::sha256_hex(b"/aa/dup-a.jsonl")[..8]
+        );
+        assert_eq!(
+            find(&up_home, &dup_a_key).unwrap().unwrap().raw.origin,
+            "/aa/dup-a.jsonl"
+        );
+
+        // (c) Failed incumbent `zz/fail-z.jsonl` keeps `codex/fail-id`; `aa/fail-a.jsonl` stays
+        // suffixed so neither session is lost.
+        assert_eq!(
+            find(&up_home, "codex/fail-id").unwrap().unwrap().raw.origin,
+            "/zz/fail-z.jsonl"
+        );
+        let fail_a_key = format!(
+            "codex/fail-id-{}",
+            &crate::util::sha256_hex(b"/aa/fail-a.jsonl")[..8]
+        );
+        assert_eq!(
+            find(&up_home, &fail_a_key).unwrap().unwrap().raw.origin,
+            "/aa/fail-a.jsonl"
+        );
+
+        // (d) Moved Codex rollout releases its superseded origin's stale `codex/mv-root` folder
+        // so the real root reclaims `codex/mv-root` and no suffixed ghost remains.
+        assert_eq!(
+            find(&up_home, "codex/mv-root").unwrap().unwrap().raw.origin,
+            mv_root_origin
+        );
+        let mv_worker_meta = find(&up_home, "codex/mv-worker").unwrap().unwrap();
+        assert_eq!(mv_worker_meta.raw.origin, mv_worker_new);
+        assert_eq!(mv_worker_meta.parent_session.as_deref(), Some("mv-root"));
+        assert!(
+            find(&up_home, &format!("codex/{v3_mv_root_id}"))
+                .unwrap()
+                .is_none()
+        );
+
+        // (e) A moved Codex alias that fails to parse on the first v4 run keeps the superseded
+        // origin's cleanup pending in state until the replacement succeeds on a later run.
+        let rec_tmp = tempfile::tempdir().unwrap();
+        let rec_home = Home::new(rec_tmp.path().join("home"));
+        rec_home.ensure().unwrap();
+        let rec_old = "/s/sessions/rollout-rec-worker.jsonl";
+        let rec_new = "/s/archived_sessions/rollout-rec-worker.jsonl";
+        let rec_worker = r#"{"timestamp":"2026-11-10T14:04:05Z","type":"session_meta","payload":{"id":"rec-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"rec-root"}}}}}
+{"timestamp":"2026-11-10T14:04:05Z","type":"session_meta","payload":{"id":"rec-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"rec worker"}]}}
+"#;
+        let mut ra = Archive::open(&rec_home).unwrap();
+        ra.put(Harness::Codex, rec_old, "1", rec_worker.as_bytes())
+            .unwrap();
+        drop(ra);
+        crate::normalize::normalize(&rec_home, false).unwrap();
+        // Simulate v3 state where `rec_old` wrote `codex/rec-root` (unsuffixed).
+        let mut rec_v3_meta = find(&rec_home, "codex/rec-worker").unwrap().unwrap();
+        rec_v3_meta.session_id = "rec-root".into();
+        rec_v3_meta.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &rec_home.meta_path(None, Harness::Codex, "rec-root"),
+            &rec_v3_meta,
+        )
+        .unwrap();
+        std::fs::copy(
+            rec_home.events_path(None, Harness::Codex, "rec-worker"),
+            rec_home.events_path(None, Harness::Codex, "rec-root"),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(rec_home.session_dir(None, Harness::Codex, "rec-worker")).unwrap();
+        let rec_state_path = rec_home.state_dir().join("normalize.json");
+        let mut rec_state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_state_path).unwrap()).unwrap();
+        rec_state[rec_old]["version"] = serde_json::json!(3);
+        rec_state[rec_old]["session"] = serde_json::json!("rec-root");
+        crate::util::write_json_pretty(&rec_state_path, &rec_state).unwrap();
+        // Capture `rec_new`, then temporarily remove its blob so run 1 fails.
+        let mut ra = Archive::open(&rec_home).unwrap();
+        let rec_new_rec = ra
+            .put(Harness::Codex, rec_new, "2", rec_worker.as_bytes())
+            .unwrap()
+            .unwrap();
+        let rec_new_blob = ra.blob_path(&rec_new_rec.capture_hash);
+        drop(ra);
+        let saved_blob = std::fs::read(&rec_new_blob).unwrap();
+        std::fs::remove_file(&rec_new_blob).unwrap();
+        crate::normalize::normalize(&rec_home, false).unwrap();
+        // Run 1 failed: stale `codex/rec-root` is preserved so the session is not lost.
+        assert!(find(&rec_home, "codex/rec-root").unwrap().is_some());
+        assert!(find(&rec_home, "codex/rec-worker").unwrap().is_none());
+        // Restore the blob and run v4 normalize again: `rec_new` succeeds and releases `rec-root`.
+        std::fs::write(&rec_new_blob, &saved_blob).unwrap();
+        crate::normalize::normalize(&rec_home, false).unwrap();
+        assert!(find(&rec_home, "codex/rec-root").unwrap().is_none());
+        assert_eq!(
+            find(&rec_home, "codex/rec-worker")
+                .unwrap()
+                .unwrap()
+                .raw
+                .origin,
+            rec_new
+        );
     }
 }

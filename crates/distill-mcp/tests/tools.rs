@@ -106,6 +106,7 @@ fn it_offers_list_read_and_search_tools_whose_descriptions_say_session_text_is_d
                 ("min_tool_calls", "integer"),
                 ("max_bytes", "integer"),
                 ("tool", "array"),
+                ("top_level_only", "boolean"),
             ] {
                 assert_eq!(props[k]["type"], ty, "{} missing {k}", t["name"]);
             }
@@ -615,4 +616,64 @@ fn sessions_list_and_search_with_their_cards_filtered_by_tag_and_outcome() {
         err && t.contains("has_reasoning must be true or false"),
         "{t}"
     );
+}
+
+#[test]
+fn top_level_only_filters_subagent_sessions_in_mcp_list_and_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = Home::new(tmp.path().join("home"));
+    home.ensure().unwrap();
+    let child_session = r#"{"type":"user","cwd":"/work/app","isSidechain":true,"sessionId":"s1","timestamp":"2026-11-10T10:05:00Z","message":{"role":"user","content":"subagent widget helper"}}
+"#;
+    let mut a = Archive::open(&home).unwrap();
+    a.put(
+        Harness::ClaudeCode,
+        "/s/proj/s1.jsonl",
+        "1",
+        SESSION.as_bytes(),
+    )
+    .unwrap();
+    a.put(
+        Harness::ClaudeCode,
+        "/s/proj/sub1.jsonl",
+        "1",
+        child_session.as_bytes(),
+    )
+    .unwrap();
+    drop(a);
+    distill_core::normalize::normalize(&home, false).unwrap();
+    distill_core::findings::scan_all(&home, &distill_core::config::Config::default()).unwrap();
+    distill_core::index::build(&home).unwrap();
+
+    let s = Server {
+        home,
+        runtime: FakeRuntime::stopped()
+            .with_model("small:8b", Stored::Here)
+            .runtime(),
+        reader: ollama(),
+    };
+
+    let (err, all_list) = call(&s, "list_sessions", json!({}));
+    assert!(!err && all_list.contains("claude-code/s1"), "{all_list}");
+    assert!(all_list.contains("claude-code/sub1"), "{all_list}");
+    assert!(all_list.contains("1 child session"), "{all_list}");
+    assert!(
+        all_list.contains("started from claude-code/s1"),
+        "{all_list}"
+    );
+
+    let (err, top_list) = call(&s, "list_sessions", json!({"top_level_only": true}));
+    assert!(!err && top_list.contains("claude-code/s1"), "{top_list}");
+    assert!(!top_list.contains("claude-code/sub1"), "{top_list}");
+
+    let (err, top_search) = call(
+        &s,
+        "search_sessions",
+        json!({"query": "widget", "top_level_only": true}),
+    );
+    assert!(
+        !err && top_search.contains("claude-code/s1"),
+        "{top_search}"
+    );
+    assert!(!top_search.contains("claude-code/sub1"), "{top_search}");
 }

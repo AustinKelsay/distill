@@ -76,15 +76,15 @@ pub enum ReadResult {
     },
     /// The tags in use: this many tags, counted on this many sessions' cards.
     Tags { tags: u64, sessions: u64 },
-    /// A multi-session structured read started (ADR 0011); paired with
-    /// [`ReadResult::StreamCompleted`] by `batch_id`.
+    /// A multi-session or tree (`--with-children`) structured read started (ADR 0011); paired
+    /// with [`ReadResult::StreamCompleted`] by `batch_id`.
     StreamStarted {
         batch_id: String,
         placeholders: String,
         requested: u64,
     },
-    /// A multi-session structured read finished or stopped early (ADR 0011); paired with
-    /// [`ReadResult::StreamStarted`] by `batch_id`.
+    /// A multi-session or tree (`--with-children`) structured read finished or stopped early
+    /// (ADR 0011); paired with [`ReadResult::StreamStarted`] by `batch_id`.
     StreamCompleted {
         batch_id: String,
         placeholders: String,

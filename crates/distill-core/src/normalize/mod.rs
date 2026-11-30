@@ -35,7 +35,9 @@ pub fn parser_version(kind: Harness) -> Option<u32> {
         Harness::ClaudeCode => Some(3),
         // 2: agent messages, tool searches and image generations are events.
         // 3: compaction seams, stop reasons and token usage on events.
-        Harness::Codex => Some(3),
+        // 4: first `session_meta` wins (fixes forked rollout ids) and parses native subagent
+        //    `source.subagent.thread_spawn.parent_thread_id`.
+        Harness::Codex => Some(4),
         // 2: a spilled tool output's tool result holds the full output.
         // 3: compaction seams, stop reasons and token usage on events.
         Harness::OpenCode => Some(3),
@@ -303,7 +305,142 @@ fn normalize_archive(
         let winner = g.iter().max_by_key(|(at, _)| *at)?.1;
         Some((winner, g.len() > 1))
     };
+    // Remember unsuffixed session ids owned by superseded Codex origins (e.g. a rollout moved into
+    // `archived_sessions/` before a parser-version upgrade) so the winning origin can release that
+    // stale folder once it succeeds under a new id or becomes empty.
+    let mut superseded_sessions: std::collections::HashMap<&str, Vec<(String, String)>> =
+        Default::default();
+    for g in groups.values() {
+        if g.len() < 2 {
+            continue;
+        }
+        let Some(&(_, winner)) = g.iter().max_by_key(|(at, _)| *at) else {
+            continue;
+        };
+        for &(_, origin) in g {
+            if origin == winner {
+                continue;
+            }
+            if let Some(id) = state.get(origin).and_then(|s| s.session.as_ref()) {
+                let suffix = format!("-{}", &crate::util::sha256_hex(origin.as_bytes())[..8]);
+                if !id.ends_with(&suffix) {
+                    superseded_sessions
+                        .entry(winner)
+                        .or_default()
+                        .push((id.clone(), origin.to_string()));
+                }
+            }
+        }
+    }
 
+    let mut deferred: Vec<(&String, &CaptureRecord, u32, Option<String>)> = Vec::new();
+    let apply = |origin: &String,
+                 rec: &CaptureRecord,
+                 version: u32,
+                 refs: Option<String>,
+                 defer_stale: bool,
+                 state: &mut BTreeMap<String, NormalizeState>,
+                 report: &mut NormalizeReport|
+     -> bool {
+        let previous = state.get(origin).and_then(|s| s.session.clone());
+        let mut missing_spills = Vec::new();
+        let result = normalize_one(
+            home,
+            machine,
+            &archive,
+            rec,
+            version,
+            defer_stale,
+            &mut missing_spills,
+        );
+        if matches!(result, Ok(NormalizedOne::Deferred)) {
+            return true;
+        }
+        let mut entry = NormalizeState {
+            harness: rec.harness,
+            capture_hash: rec.capture_hash.clone(),
+            version,
+            meta_version: META_VERSION,
+            session: None,
+            error: None,
+            drift: false,
+            empty: false,
+            refs,
+            missing_spills,
+            unknown: BTreeMap::new(),
+        };
+        match result {
+            Ok(NormalizedOne::Deferred) => unreachable!("handled above"),
+            Ok(NormalizedOne::Written(session_id, unknown)) => {
+                entry.unknown = unknown;
+                report.normalized += 1;
+                // This capture now lives under another id: its old folder leaves the list, along
+                // with any unsuffixed folder left behind by a superseded Codex origin it replaced.
+                for (old, owner) in previous.into_iter().map(|id| (id, origin.as_str())).chain(
+                    superseded_sessions
+                        .get(origin.as_str())
+                        .into_iter()
+                        .flatten()
+                        .map(|(id, o)| (id.clone(), o.as_str())),
+                ) {
+                    if old != session_id
+                        && find(home, machine, rec.harness, &old)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.raw.origin == owner)
+                    {
+                        let _ =
+                            std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
+                    }
+                }
+                entry.session = Some(session_id);
+            }
+            // A sizable capture that parses to nothing almost always means the harness changed
+            // its format and the parser now skips everything. Report it as a failure, so it
+            // shows in status as format drift, rather than as an empty session.
+            Ok(NormalizedOne::Empty(unknown)) if drift_suspect(rec) => {
+                entry.unknown = unknown;
+                report.failed += 1;
+                report.drift += 1;
+                entry.drift = true;
+                entry.error = Some(format!(
+                    "{} bytes parsed to no events; {DRIFT_MESSAGE}",
+                    rec.size
+                ));
+            }
+            Ok(NormalizedOne::Empty(unknown)) => {
+                entry.unknown = unknown;
+                report.empty += 1;
+                entry.empty = true;
+                // It held a session before (an earlier parser read more into it): that session
+                // leaves the list now.
+                for (old, owner) in previous.into_iter().map(|id| (id, origin.as_str())).chain(
+                    superseded_sessions
+                        .get(origin.as_str())
+                        .into_iter()
+                        .flatten()
+                        .map(|(id, o)| (id.clone(), o.as_str())),
+                ) {
+                    if find(home, machine, rec.harness, &old)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.raw.origin == owner)
+                    {
+                        let _ =
+                            std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
+                    }
+                }
+            }
+            Err(e) => {
+                report.failed += 1;
+                entry.error = Some(format!("{e:#}"));
+            }
+        }
+        state.insert(origin.clone(), entry);
+        false
+    };
+
+    let mut pending_superseded_remove: Vec<(&String, &str)> = Vec::new();
     for (origin, rec) in archive.latest() {
         // Sidecars (tool-result files, attachments, settings, databases) stay in the archive
         // but are not sessions on their own.
@@ -319,16 +456,24 @@ fn normalize_archive(
         if let Some((winner, _)) = alias
             && winner != origin
         {
-            // Forget it, so it is parsed again if it ever becomes the newest. If an earlier run
-            // gave it a copy of its own (an `<id>-<hash>` session), that copy goes too.
-            if let Some(old) = state.remove(origin)
-                && let Some(id) = old.session
-                && id.ends_with(&format!(
-                    "-{}",
-                    &crate::util::sha256_hex(origin.as_bytes())[..8]
-                ))
-            {
-                let _ = std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &id));
+            // Forget it once its replacement succeeds (or immediately if it holds no unsuffixed
+            // session to clean up), so a failed replacement keeps the superseded origin's folder
+            // id in state until a later run succeeds. If an earlier run gave it a suffixed copy
+            // (`<id>-<hash>`), that copy goes right away.
+            let suffix = format!("-{}", &crate::util::sha256_hex(origin.as_bytes())[..8]);
+            match state.get(origin).and_then(|s| s.session.as_deref()) {
+                Some(id) if !id.ends_with(&suffix) => {
+                    pending_superseded_remove.push((origin, winner));
+                }
+                _ => {
+                    if let Some(old) = state.remove(origin)
+                        && let Some(id) = old.session
+                        && id.ends_with(&suffix)
+                    {
+                        let _ =
+                            std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &id));
+                    }
+                }
             }
             report.superseded += 1;
             continue;
@@ -371,79 +516,51 @@ fn normalize_archive(
             report.skipped += 1;
             continue;
         }
-        let previous = state.get(origin).and_then(|s| s.session.clone());
-        let mut missing_spills = Vec::new();
-        let result = normalize_one(home, machine, &archive, rec, version, &mut missing_spills);
-        let mut entry = NormalizeState {
-            harness: rec.harness,
-            capture_hash: rec.capture_hash.clone(),
-            version,
-            meta_version: META_VERSION,
-            session: None,
-            error: None,
-            drift: false,
-            empty: false,
-            refs,
-            missing_spills,
-            unknown: BTreeMap::new(),
-        };
-        let result = result.map(|(meta, unknown)| {
-            entry.unknown = unknown;
-            meta
-        });
-        match result {
-            Ok(Some(meta)) => {
-                report.normalized += 1;
-                // This capture now lives under another id: its old folder leaves the list.
-                if let Some(old) = previous
-                    && old != meta.session_id
-                    && find(home, machine, rec.harness, &old)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.raw.origin == *origin)
-                {
-                    let _ = std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
-                }
-                entry.session = Some(meta.session_id);
-            }
-            // A sizable capture that parses to nothing almost always means the harness changed
-            // its format and the parser now skips everything. Report it as a failure, so it
-            // shows in status as format drift, rather than as an empty session.
-            Ok(None) if drift_suspect(rec) => {
-                report.failed += 1;
-                report.drift += 1;
-                entry.drift = true;
-                entry.error = Some(format!(
-                    "{} bytes parsed to no events; {DRIFT_MESSAGE}",
-                    rec.size
-                ));
-            }
-            Ok(None) => {
-                report.empty += 1;
-                entry.empty = true;
-                // It held a session before (an earlier parser read more into it): that session
-                // leaves the list now.
-                if let Some(old) = previous
-                    && find(home, machine, rec.harness, &old)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.raw.origin == *origin)
-                {
-                    let _ = std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &old));
-                }
-            }
-            Err(e) => {
-                report.failed += 1;
-                entry.error = Some(format!("{e:#}"));
+        if apply(origin, rec, version, refs.clone(), true, &mut state, report) {
+            deferred.push((origin, rec, version, refs));
+        }
+    }
+    // Retry captures deferred behind older-version foreign owners while chains keep freeing ids,
+    // then settle any remaining contested ids with the normal collision-suffix rule.
+    while !deferred.is_empty() {
+        let mut next = Vec::new();
+        for (origin, rec, version, refs) in &deferred {
+            if apply(
+                origin,
+                rec,
+                *version,
+                refs.clone(),
+                true,
+                &mut state,
+                report,
+            ) {
+                next.push((*origin, *rec, *version, refs.clone()));
             }
         }
-        state.insert(origin.clone(), entry);
+        if next.len() == deferred.len() {
+            for (origin, rec, version, refs) in next {
+                apply(origin, rec, version, refs, false, &mut state, report);
+            }
+            break;
+        }
+        deferred = next;
+    }
+    for (origin, winner) in pending_superseded_remove {
+        if state.get(winner).is_some_and(|w| w.error.is_none()) {
+            state.remove(origin);
+        }
     }
     if let Some(dir) = state_path(home, machine).parent() {
         crate::util::create_dir_private(dir)?;
     }
     write_json_pretty(&state_path(home, machine), &state)?;
     Ok(())
+}
+
+enum NormalizedOne {
+    Written(String, BTreeMap<String, Skipped>),
+    Empty(BTreeMap<String, Skipped>),
+    Deferred,
 }
 
 /// Parse one capture into its session. For an OpenCode session, `missing_spills` gets the spilled
@@ -454,8 +571,9 @@ fn normalize_one(
     archive: &Archive,
     rec: &CaptureRecord,
     version: u32,
+    defer_stale: bool,
     missing_spills: &mut Vec<String>,
-) -> Result<(Option<SessionMeta>, BTreeMap<String, Skipped>)> {
+) -> Result<NormalizedOne> {
     let mut attached = Vec::new();
     let mut parsed = if rec.harness == Harness::OpenCode {
         let bytes = archive.read_blob(&rec.capture_hash)?;
@@ -510,19 +628,24 @@ fn normalize_one(
         parsed.mirror_refs = refs.keys;
     }
     if parsed.events.is_empty() {
-        return Ok((None, unknown));
+        return Ok(NormalizedOne::Empty(unknown));
     }
     let mut session_id = parsed
         .session_id
         .clone()
         .or_else(|| fallback_id(&rec.origin))
         .unwrap_or_else(|| rec.capture_hash[..16].to_string());
-    // Two captures can claim one session id (a copied or forked file). Keep both.
+    // Two captures can claim one session id (a copied or forked file). Keep both. When the
+    // incumbent was written by an older parser version, defer once so it can keep or release its
+    // id first without swapping keys or overwriting a failed re-parse.
     if let Ok(Some(existing)) = find(home, machine, rec.harness, &session_id)
         && existing.raw.origin != rec.origin
         && !(rec.harness == Harness::Codex
             && codex_file(&existing.raw.origin) == codex_file(&rec.origin))
     {
+        if defer_stale && existing.normalizer.version < version {
+            return Ok(NormalizedOne::Deferred);
+        }
         session_id = format!(
             "{session_id}-{}",
             &crate::util::sha256_hex(rec.origin.as_bytes())[..8]
@@ -587,7 +710,7 @@ fn normalize_one(
         &home.meta_path(machine, meta.harness, &meta.session_id),
         &meta,
     )?;
-    Ok((Some(meta), unknown))
+    Ok(NormalizedOne::Written(meta.session_id, unknown))
 }
 
 /// A Codex session file's name without the compression suffix: the same file whether it is
