@@ -142,6 +142,7 @@ pub(super) fn filter(args: &Value) -> Result<Filter, String> {
             })?),
             None => None,
         },
+        require_detail_scan: false,
         session: None,
     })
 }

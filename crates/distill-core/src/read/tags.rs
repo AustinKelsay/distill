@@ -89,7 +89,11 @@ fn serve(
     let finds = cards::finder(&config);
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut sessions = 0;
-    for m in all.iter().filter(|m| filter.matches(m, &originals)) {
+    for m in all
+        .iter()
+        .filter(|m| filter.matches(m, &originals))
+        .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
+    {
         // The filter's tag and outcome are checked on the card that is counted.
         let Some((card, found)) = cards::stored_current(home, &config, key.as_ref(), m)
             .filter(|(card, found)| filter.fits(card, found, &config, &finds))

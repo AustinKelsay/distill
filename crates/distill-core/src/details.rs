@@ -174,13 +174,7 @@ fn is_current(
     config: &Config,
     model: &str,
 ) -> bool {
-    findings.is_current(facts, key, config)
-        && findings.model.as_ref().is_some_and(|m| {
-            m.made_from.detector == MODEL_DETECTOR_VERSION
-                && m.made_from.model == model
-                && m.made_from
-                    .fits(&findings.made_from, findings.events_sha256.as_deref())
-        })
+    findings.is_current(facts, key, config) && findings.model_details_current_for(Some(model))
 }
 
 fn stored_current(

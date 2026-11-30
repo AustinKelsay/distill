@@ -236,16 +236,23 @@ pub fn load(home: &Home, facts: &SessionMeta) -> Option<Card> {
         .filter(|c| c.format == CARD_FORMAT && c.session == facts.key())
 }
 
+/// Whether `card` is current with `findings`, the session's current findings: built from the
+/// session's events and secret findings as they are now, scanned, and holding no secret.
+pub fn is_current(card: &Card, facts: &SessionMeta, findings: &Findings) -> bool {
+    let Some(scanned) = findings.card.as_ref() else {
+        return false;
+    };
+    card.made_from == BuiltFrom::of(facts, findings)
+        && scanned.hash == card.hash()
+        && !scanned.findings.iter().any(CardFinding::is_secret)
+}
+
 /// The session's card when it is current with `findings`, the session's current findings: built
 /// from the session's events and secret findings as they are now, scanned, and holding no secret.
 /// Otherwise None: an out-of-date card is not shown.
 pub fn current(home: &Home, facts: &SessionMeta, findings: &Findings) -> Option<Card> {
     let card = load(home, facts)?;
-    let scanned = findings.card.as_ref()?;
-    (card.made_from == BuiltFrom::of(facts, findings)
-        && scanned.hash == card.hash()
-        && !scanned.findings.iter().any(CardFinding::is_secret))
-    .then_some(card)
+    is_current(&card, facts, findings).then_some(card)
 }
 
 /// The session's current card and its findings, from the stored findings when they are current;
@@ -632,6 +639,20 @@ pub(crate) fn viewed(
     config: &TagsConfig,
     finds: impl Fn(&str) -> bool,
 ) -> (Vec<String>, Vec<CardFinding>) {
+    viewed_preserving(key, card_tags, found, config, finds, |_| false)
+}
+
+/// Like [`viewed`], additionally keeping raw tag spellings unstandardized when `keep_raw` matches
+/// (e.g. paths that `--normalize-paths` will rewrite to `<project>` or `<home>`), without
+/// suppressing owner-added tags the way `finds` does for secrets and personal details.
+pub(crate) fn viewed_preserving(
+    key: &str,
+    card_tags: &[String],
+    found: &[CardFinding],
+    config: &TagsConfig,
+    finds: impl Fn(&str) -> bool,
+    keep_raw: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<CardFinding>) {
     // Each shown tag, or None once hidden.
     let mut shown: Vec<Option<String>> = Vec::new();
     let mut to: Vec<usize> = Vec::new();
@@ -642,6 +663,8 @@ pub(crate) fn viewed(
             || found.iter().any(|f| f.field == field)
             || finds(&view)
             || through.iter().any(|to| finds(to))
+            || keep_raw(t)
+            || through.iter().any(|to| keep_raw(to))
         {
             t.clone()
         } else {
@@ -682,8 +705,13 @@ pub(crate) fn viewed(
             Some(f)
         })
         .collect();
-    for a in config.owner.of(key).into_iter().flat_map(|e| &e.add) {
-        let (a, through) = tags::view_through(a, config);
+    for raw_add in config.owner.of(key).into_iter().flat_map(|e| &e.add) {
+        let (view, through) = tags::view_through(raw_add, config);
+        let a = if keep_raw(raw_add) || through.iter().any(|to| keep_raw(to)) {
+            raw_add.clone()
+        } else {
+            view
+        };
         if !kept
             .iter()
             .any(|k| tags::screened(k, config, &finds) == tags::screened(&a, config, &finds))

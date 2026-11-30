@@ -16,7 +16,7 @@ use anyhow::{Result, bail};
 use regex::Regex;
 use serde_json::Value;
 
-use super::list::{LEFT_OUT, card_or_opening, facts_line, opening_of};
+use super::list::{LEFT_OUT, card_or_opening, facts_line_for_model, opening_of};
 use super::{Filter, NOTICE_END, NOTICE_START, Opening, PAGE_MAX, Page, defuse, mask, scanned};
 use crate::cards::Shown;
 use crate::config::Config;
@@ -285,6 +285,7 @@ fn serve(
         .iter()
         .filter(|m| filter.matches(m, &originals))
         .filter(|m| filter.card_matches(home, &config, key.as_ref(), m, &finds))
+        .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
         .map(|m| (m.key(), m))
         .collect();
     let (lists, indexed, meaning) = found(home, &config, runtime, query, &words, &candidates)?;
@@ -316,7 +317,13 @@ fn serve(
         meaning,
     };
     Ok(match reader {
-        Reader::Model { .. } => Searched::Text(render(&hits, page.offset)),
+        Reader::Model { .. } => {
+            let detector = crate::detect::Detector::new(&crate::findings::owner(&config));
+            let key = crate::findings::FingerprintKey::existing(home)
+                .ok()
+                .flatten();
+            Searched::Text(render(&hits, page.offset, &detector, key.as_ref()))
+        }
         Reader::Owner | Reader::Distill => Searched::Hits(Box::new(hits)),
     })
 }
@@ -534,7 +541,12 @@ fn ceil(s: &str, mut i: usize) -> usize {
 
 /// A page of hits as text for a model: a line about the page, then the hits between the two
 /// notices.
-fn render(hits: &Hits, offset: usize) -> String {
+fn render(
+    hits: &Hits,
+    offset: usize,
+    detector: &crate::detect::Detector,
+    key: Option<&crate::findings::FingerprintKey>,
+) -> String {
     let mut head = if hits.hits.is_empty() {
         if hits.total == 0 {
             format!("No sessions match. {LEFT_OUT}")
@@ -590,7 +602,7 @@ fn render(hits: &Hits, offset: usize) -> String {
     for h in &hits.hits {
         body += &format!(
             "\n{}{}\n{}",
-            facts_line(&h.facts),
+            facts_line_for_model(&h.facts, detector, key),
             h.started_from
                 .as_ref()
                 .map(|r| format!(" · started from {}", r.key()))

@@ -148,6 +148,7 @@ impl FilterArgs {
                     })
                 })
                 .transpose()?,
+            require_detail_scan: false,
             session: None,
         })
     }

@@ -5,12 +5,11 @@ use std::ops::ControlFlow;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::cards::{Outcome, Shown};
+use crate::cards::Outcome;
 use crate::config::Config;
-use crate::detect::{Class, Detector};
-use crate::findings::{self, Field, Finding, Findings, FingerprintKey};
+use crate::detect::Detector;
+use crate::findings::{self, Finding, Findings, FingerprintKey};
 use crate::harness::Harness;
 use crate::home::Home;
 use crate::model::{Counts, Event, EventKind, SessionMeta};
@@ -25,6 +24,7 @@ mod fingerprints;
 mod list;
 mod search;
 mod tags;
+mod transform;
 pub use fingerprints::{
     Answer, Appearance, Appearances, FindingFilter, Fingerprints, Kinds, Lookup, Order, Spread,
     fingerprints, where_found,
@@ -34,6 +34,7 @@ pub use list::{
 };
 pub use search::{Hit, Hits, Meaning, Passage, SEARCH_DEFAULT, Searched, Source, search};
 pub use tags::{TagCount, Tagged, tags};
+pub use transform::PlaceholderMode;
 
 /// Wire schema version for [`StructuredSession`] JSONL records (ADR 0011).
 pub const STRUCTURED_SCHEMA_VERSION: u32 = 1;
@@ -83,8 +84,10 @@ pub struct Excerpt {
 }
 
 /// Read `session` (its key, `harness/id`, or its id alone when only one harness has it) as
-/// `reader`: the events in `range`, prepared for that reader, or a refusal. Every call appends a
-/// line to the read log, and nothing is served that could not be logged.
+/// `reader`: the events in `range`, or a refusal. Non-owner readers get secrets replaced by
+/// placeholders; `Reader::Owner` receives the stored events unmasked along with their findings so
+/// the GUI can apply its own blur. Every call appends a line to the read log, and nothing is
+/// served that could not be logged.
 pub fn read(
     home: &Home,
     runtime: &LocalRuntime,
@@ -92,7 +95,35 @@ pub fn read(
     session: &str,
     range: Range,
 ) -> Result<Read> {
-    read_events(home, runtime, reader, session, range, Events::All)
+    read_with(
+        home,
+        runtime,
+        reader,
+        session,
+        range,
+        PlaceholderMode::SecretsOnly,
+    )
+}
+
+/// Like [`read`], selecting which findings are replaced by placeholders ([`PlaceholderMode`],
+/// ADR 0011).
+pub fn read_with(
+    home: &Home,
+    runtime: &LocalRuntime,
+    reader: &Reader,
+    session: &str,
+    range: Range,
+    placeholders: PlaceholderMode,
+) -> Result<Read> {
+    read_events(
+        home,
+        runtime,
+        reader,
+        session,
+        range,
+        Events::All,
+        placeholders,
+    )
 }
 
 /// Like [`read`] of the whole session, but serving only what the owner and the agent wrote:
@@ -111,6 +142,7 @@ pub(crate) fn read_written(
         session,
         Range::default(),
         Events::Written,
+        PlaceholderMode::SecretsOnly,
     )
 }
 
@@ -129,8 +161,10 @@ fn read_events(
     session: &str,
     range: Range,
     which: Events,
+    placeholders: PlaceholderMode,
 ) -> Result<Read> {
-    read_events_with_digest(home, runtime, reader, session, range, which).map(|(r, _)| r)
+    read_events_with_digest(home, runtime, reader, session, range, which, placeholders)
+        .map(|(r, _)| r)
 }
 
 fn read_events_with_digest(
@@ -140,16 +174,29 @@ fn read_events_with_digest(
     session: &str,
     range: Range,
     which: Events,
+    placeholders: PlaceholderMode,
 ) -> Result<(Read, Option<String>)> {
     let mut seen = Seen {
         key: session.to_string(),
         events: 0,
         events_sha256: None,
     };
-    let read = serve(home, runtime, reader, session, range, which, &mut seen);
+    let read = serve(
+        home,
+        runtime,
+        reader,
+        session,
+        range,
+        which,
+        placeholders,
+        &mut seen,
+    );
     let result = match &read {
         Ok(Read::Text(_) | Read::Events(_)) => ReadResult::Served {
             events: seen.events,
+            placeholders: (placeholders != PlaceholderMode::SecretsOnly
+                && !matches!(reader, Reader::Owner))
+            .then(|| placeholders.as_str().into()),
         },
         Ok(Read::Refused(reason)) => ReadResult::Refused {
             reason: reason.clone(),
@@ -177,11 +224,12 @@ struct Seen {
     key: String,
     /// How many events were served.
     events: u64,
-    /// Event-snapshot digest for the events served, when scanned.
+    /// Events digest for the events served, when scanned.
     events_sha256: Option<String>,
 }
 
 /// What `reader` gets of `session`.
+#[allow(clippy::too_many_arguments)]
 fn serve(
     home: &Home,
     runtime: &LocalRuntime,
@@ -189,29 +237,53 @@ fn serve(
     session: &str,
     range: Range,
     which: Events,
+    placeholders: PlaceholderMode,
     seen: &mut Seen,
 ) -> Result<Read> {
     let (config, trust) = Trust::of(home);
     if let Access::Refused(why) = trust.check(reader, runtime) {
         return Ok(Read::Refused(why));
     }
+    if matches!(reader, Reader::Owner) && placeholders != PlaceholderMode::SecretsOnly {
+        return Ok(Read::Refused(
+            "the owner reads stored events with findings; use structured reads for personal-detail placeholders"
+                .into(),
+        ));
+    }
     let Some(facts) = find(home, session)? else {
         return Ok(Read::Refused(format!("no session {session:?}")));
     };
     seen.key = facts.key();
-    let (events, scan) = match scanned(home, &config, &facts)? {
+    let (all_events, scan) = match if placeholders == PlaceholderMode::All {
+        scanned_readonly(home, &config, &facts)?
+    } else {
+        scanned(home, &config, &facts)?
+    } {
         Ok(scanned) => scanned,
         Err(why) => return Ok(Read::Refused(why)),
     };
     seen.events_sha256 = scan.events_sha256.clone();
-    let total = events.len() as u64;
+    let total = all_events.len() as u64;
+    let model_details = if placeholders == PlaceholderMode::All {
+        match transform::ModelDetailMatcher::from_session(&all_events, &scan) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                return Ok(Read::Refused(format!(
+                    "{}'s findings do not fit its events ({e:#}), so it is not served.",
+                    facts.key()
+                )));
+            }
+        }
+    } else {
+        None
+    };
     let in_range =
         |seq: u64| range.from.is_none_or(|f| seq >= f) && range.to.is_none_or(|t| seq <= t);
     let written = |e: &Event| {
         which == Events::All
             || (matches!(e.kind, EventKind::User | EventKind::Assistant) && e.text.is_some())
     };
-    let events: Vec<Event> = events
+    let events: Vec<Event> = all_events
         .into_iter()
         .filter(|e| in_range(e.seq) && written(e))
         .collect();
@@ -235,7 +307,23 @@ fn serve(
             }))
         }
         Reader::Distill | Reader::Model { .. } => {
-            let mut masked = match mask(events, &scan) {
+            let need_detector =
+                matches!(reader, Reader::Model { .. }) || placeholders == PlaceholderMode::All;
+            let detector = need_detector.then(|| Detector::new(&findings::owner(&config)));
+            let key = if need_detector {
+                FingerprintKey::existing(home).ok().flatten()
+            } else {
+                None
+            };
+            let detector_key = detector.as_ref().map(|d| (d, key.as_ref()));
+            let mut masked = match transform::transform_events(
+                events,
+                &scan,
+                placeholders,
+                None,
+                detector_key,
+                model_details.as_ref(),
+            ) {
                 Ok(m) => m,
                 Err(e) => {
                     return Ok(Read::Refused(format!(
@@ -256,7 +344,18 @@ fn serve(
                     findings: Vec::new(),
                 }))
             } else {
-                Read::Text(render(&facts, &masked, total))
+                let det = detector.as_ref().expect("built for Model reader");
+                let project = facts.cwd.as_deref().map(|p| {
+                    transform::transform_free_text(
+                        p,
+                        det,
+                        key.as_ref(),
+                        placeholders,
+                        model_details.as_ref(),
+                        None,
+                    )
+                });
+                Read::Text(render(&facts, project.as_deref(), &masked, total))
             }
         }
     })
@@ -465,11 +564,18 @@ pub struct StructuredSession {
     pub children: Option<Vec<StructuredSession>>,
 }
 
-/// Options for structured reads through the read path.
+/// Options for structured reads through the read path (ADR 0011).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamOptions {
     /// Optional event range, valid only for single-session reads.
     pub range: Range,
+    /// Which detected values are replaced by placeholders (default: secrets only).
+    pub placeholders: PlaceholderMode,
+    /// Rewrite the session's project root to `<project>` and owner home prefixes to `<home>` on
+    /// read without modifying stored files.
+    pub normalize_paths: bool,
+    /// Withhold sessions whose model personal-detail pass is missing or out of date.
+    pub require_detail_scan: bool,
 }
 
 /// Summary of a structured read call once delivery finishes or stops early.
@@ -511,9 +617,10 @@ fn append_log(
 
 /// Stream structured session records (`schema_version: 1`) for `sessions` through the read path
 /// (ADR 0011). Checks trust once up front, refuses untrusted providers and spokes before emitting
-/// anything, replaces secrets with placeholders across events and free-text facts, withholds
-/// sessions whose stored pattern scan is missing or stale or whose findings do not fit their
-/// events, and writes read-log entries before delivery (`Served` for a single-session call; paired
+/// anything, replaces findings with placeholders according to `options.placeholders` across events,
+/// cards, and free-text facts, optionally normalizes project and home paths, withholds sessions
+/// whose stored pattern scan is missing or out of date or whose findings do not fit their events,
+/// and writes read-log entries before delivery (`Served` for a single-session call; paired
 /// `StreamStarted` / `StreamCompleted` with a unique `batch_id` for multi-session calls).
 ///
 /// `emit` returns `Ok(ControlFlow::Continue(()))` to keep streaming after consuming a record,
@@ -549,7 +656,9 @@ where
     }
 
     let detector = Detector::new(&findings::owner(&config));
-    let placeholders = "secrets";
+    let tag_terms = (options.placeholders == PlaceholderMode::All)
+        .then(|| transform::TagTermMatcher::of(&config.privacy.personal_terms));
+    let placeholders = options.placeholders.as_str();
 
     // Single-session structured read: write the `Served` (or `Refused`) entry before returning
     // or emitting the record, matching existing single-session reads (ADR 0011).
@@ -607,8 +716,9 @@ where
             home,
             &config,
             &facts,
-            options.range,
+            options,
             &detector,
+            tag_terms.as_ref(),
             &key,
         ) {
             Ok(Ok(rec)) => rec,
@@ -643,7 +753,11 @@ where
             runtime,
             reader,
             Some(facts.key()),
-            ReadResult::Served { events: ev_count },
+            ReadResult::Served {
+                events: ev_count,
+                placeholders: (options.placeholders != PlaceholderMode::SecretsOnly)
+                    .then(|| placeholders.into()),
+            },
         )?;
         let stopped_early = emit(&record)?.is_break();
         return Ok(Streamed::Done(StreamReport {
@@ -723,8 +837,9 @@ where
                 home,
                 &config,
                 facts,
-                Range::default(),
+                options,
                 &detector,
+                tag_terms.as_ref(),
                 fp_key,
             ) {
                 Ok(Ok(rec)) => rec,
@@ -818,50 +933,46 @@ fn read_events_strict(home: &Home, facts: &SessionMeta) -> Result<Vec<Event>> {
     Ok(out)
 }
 
-/// Validate that stored secret findings match every secret span detected in `events`, verify no
-/// stored secret finding targets an absent event, and replace secrets across the complete session
-/// before any range slice is applied.
-fn mask_complete(
+/// Validate that stored pattern findings match every detected span in `events` (both secrets
+/// and personal details, so `pattern_current: true` is always accurate), verify no finding
+/// targets an absent event, and apply placeholders and optional path normalization across the
+/// complete session before any range slice is applied.
+fn transform_complete(
     events: Vec<Event>,
     scan: &Findings,
     detector: &Detector,
     key: &FingerprintKey,
+    mode: PlaceholderMode,
+    paths: Option<&transform::PathNormalizer>,
+    model_details: Option<&transform::ModelDetailMatcher>,
 ) -> Result<Vec<Event>> {
     if scan.model_findings().iter().any(|f| f.is_secret()) {
         bail!("model findings cannot contain secret entries");
     }
-    let expected_secrets: Vec<Finding> = findings::find(&events, key, detector)
-        .into_iter()
-        .filter(|f| f.is_secret())
-        .collect();
-    let stored_secrets: Vec<Finding> = scan
-        .findings
-        .iter()
-        .filter(|f| f.is_secret())
-        .cloned()
-        .collect();
-    if expected_secrets != stored_secrets {
-        bail!("stored secret findings do not match the session's events");
+    let expected = findings::find(&events, key, detector);
+    if expected != scan.findings {
+        bail!("stored pattern findings do not match the session's events");
     }
-    let seqs: std::collections::HashSet<u64> = events.iter().map(|e| e.seq).collect();
-    if scan
-        .all()
-        .any(|f| f.is_secret() && !seqs.contains(&f.event))
-    {
-        bail!("a secret finding points to an event the session lacks");
-    }
-    mask(events, scan)
+    transform::transform_events(
+        events,
+        scan,
+        mode,
+        paths,
+        Some((detector, Some(key))),
+        model_details,
+    )
 }
 
 /// Load a session's current `meta.json`, `events.jsonl`, stored `findings.json`, and card
 /// atomically under the normalization lock so a concurrent `parse` cannot swap events beneath an
-/// older scan. Releases the lock before returning so slow downstream consumers never block parse.
+/// older scan. Releases the lock before returning so slow readers never block parse.
 fn prepare_structured_locked(
     home: &Home,
     config: &Config,
     initial_facts: &SessionMeta,
-    range: Range,
+    options: &StreamOptions,
     detector: &Detector,
+    tag_terms: Option<&transform::TagTermMatcher>,
     key: &FingerprintKey,
 ) -> Result<std::result::Result<StructuredSession, String>> {
     let _norm = home.lock("normalize")?;
@@ -894,18 +1005,74 @@ fn prepare_structured_locked(
             facts.counts.events
         )));
     }
-    let Some(scan) = findings::load(home, &facts)
-        .filter(|f| f.is_current(&facts, key, config) && f.matches_events(&events))
+    let Some(scan) = findings::load(home, &facts).filter(|f| f.is_current(&facts, key, config))
     else {
         return Ok(Err(format!(
             "{} has no current pattern scan matching its events and is withheld from structured reads.",
             facts.key()
         )));
     };
-    // Validate and replace secrets across the full session BEFORE slicing to `range` so corrupt
-    // or mismatched findings (including findings pointing to missing events) still cause the
-    // session to be withheld.
-    let masked = match mask_complete(events, &scan, detector, key) {
+    let loaded_card = crate::cards::load(home, &facts);
+    // All four on-disk files (`meta.json`, `events.jsonl`, `findings.json`, `card.json`) are now
+    // loaded atomically into memory; release the normalization lock before CPU-bound digest
+    // verification, card validation, and transformation so large reads never block concurrent
+    // parsing.
+    drop(_norm);
+    if !scan.matches_events(&events) {
+        return Ok(Err(format!(
+            "{} has no current pattern scan matching its events and is withheld from structured reads.",
+            facts.key()
+        )));
+    }
+    let raw_card = loaded_card.filter(|c| crate::cards::is_current(c, &facts, &scan));
+    let model_details_current = scan.model_details_current(config);
+    if options.require_detail_scan && !model_details_current {
+        return Ok(Err(format!(
+            "{} has no current model personal-detail scan and is withheld.",
+            facts.key()
+        )));
+    }
+    let owner_username = findings::owner(config).username;
+    let owner_home = if facts.machine.is_none() {
+        crate::home::user_home()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+    } else {
+        None
+    };
+    let path_norm = options.normalize_paths.then(|| {
+        transform::PathNormalizer::of(
+            &facts,
+            &events,
+            &scan,
+            owner_username.as_deref(),
+            owner_home.as_deref(),
+        )
+    });
+    let model_details = if options.placeholders == PlaceholderMode::All {
+        match transform::ModelDetailMatcher::from_session(&events, &scan) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                return Ok(Err(format!(
+                    "{}'s findings do not fit its events ({e:#}), so it is not served.",
+                    facts.key()
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    // Validate and replace across the full session BEFORE slicing to `options.range` so corrupt
+    // or mismatched findings outside the requested slice still cause the session to be withheld.
+    let masked = match transform_complete(
+        events,
+        &scan,
+        detector,
+        key,
+        options.placeholders,
+        path_norm.as_ref(),
+        model_details.as_ref(),
+    ) {
         Ok(m) => m,
         Err(e) => {
             return Ok(Err(format!(
@@ -914,37 +1081,79 @@ fn prepare_structured_locked(
             )));
         }
     };
-    let in_range =
-        |seq: u64| range.from.is_none_or(|f| seq >= f) && range.to.is_none_or(|t| seq <= t);
+    let in_range = |seq: u64| {
+        options.range.from.is_none_or(|f| seq >= f) && options.range.to.is_none_or(|t| seq <= t)
+    };
     let masked: Vec<Event> = masked.into_iter().filter(|e| in_range(e.seq)).collect();
-    let card = Shown::of(home, &facts, &scan, false, config).map(|s| StructuredCard {
-        title: s.card.title,
-        summary: s.card.summary,
-        tags: s.card.tags,
-        outcome: s.card.outcome,
-        model: s.card.model,
-        written_at: s.card.written_at,
-    });
-    let model_details_current = scan.model.as_ref().is_some_and(|m| {
-        m.made_from.detector == crate::details::MODEL_DETECTOR_VERSION
-            && m.made_from
-                .fits(&scan.made_from, scan.events_sha256.as_deref())
-            && config
-                .steward
-                .detail_model()
-                .is_none_or(|want| m.made_from.model == want)
+    let transform_card_text = |s: &str| {
+        transform::transform_free_text(
+            s,
+            detector,
+            Some(key),
+            options.placeholders,
+            model_details.as_ref(),
+            path_norm.as_ref(),
+        )
+    };
+    let transform_card_tag = |s: &str| {
+        transform::transform_card_tag(
+            s,
+            detector,
+            Some(key),
+            options.placeholders,
+            model_details.as_ref(),
+            path_norm.as_ref(),
+            tag_terms,
+        )
+    };
+    let card = raw_card.map(|c| {
+        let card_findings = scan
+            .card
+            .as_ref()
+            .map_or(&[][..], |cf| cf.findings.as_slice());
+        let (shown_tags, _) = crate::cards::viewed_preserving(
+            &c.session,
+            &c.tags,
+            card_findings,
+            &config.tags,
+            |s| !detector.detect(s).is_empty(),
+            |s| {
+                path_norm.as_ref().is_some_and(|p| p.matches(s))
+                    || model_details.as_ref().is_some_and(|m| m.matches(s))
+            },
+        );
+        StructuredCard {
+            title: transform_card_text(&c.title),
+            summary: transform_card_text(&c.summary),
+            tags: shown_tags.iter().map(|t| transform_card_tag(t)).collect(),
+            outcome: c.outcome,
+            model: c.model,
+            written_at: c.written_at,
+        }
     });
     let wire_facts = StructuredFacts {
         harness: facts.harness,
         machine: facts.machine.clone(),
-        project: facts
-            .cwd
-            .as_deref()
-            .map(|p| replace_fact_secrets(p, detector, Some(key))),
-        git_branch: facts
-            .git_branch
-            .as_deref()
-            .map(|b| replace_fact_secrets(b, detector, Some(key))),
+        project: facts.cwd.as_deref().map(|p| {
+            transform::transform_free_text(
+                p,
+                detector,
+                Some(key),
+                options.placeholders,
+                model_details.as_ref(),
+                path_norm.as_ref(),
+            )
+        }),
+        git_branch: facts.git_branch.as_deref().map(|b| {
+            transform::transform_free_text(
+                b,
+                detector,
+                Some(key),
+                options.placeholders,
+                model_details.as_ref(),
+                path_norm.as_ref(),
+            )
+        }),
         models: facts.models.clone(),
         harness_version: facts.harness_version.clone(),
         started_at: facts.started_at.clone(),
@@ -979,33 +1188,14 @@ pub(super) fn replace_fact_secrets(
     detector: &Detector,
     key: Option<&FingerprintKey>,
 ) -> String {
-    let mut hits: Vec<_> = detector
-        .detect(text)
-        .into_iter()
-        .filter(|h| h.kind.class() == Class::Secret)
-        .collect();
-    if hits.is_empty() {
-        return text.to_string();
-    }
-    hits.sort_by_key(|h| (h.range.start, h.range.end));
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    for h in hits {
-        if h.range.start < pos || h.range.end > text.len() {
-            continue;
-        }
-        out.push_str(&text[pos..h.range.start]);
-        match key {
-            Some(k) => {
-                let fp = k.fingerprint(&h.value);
-                out.push_str(&crate::detect::placeholder(h.kind, fp.short()));
-            }
-            None => out.push_str(&format!("[secret: {}]", h.kind.name())),
-        }
-        pos = h.range.end;
-    }
-    out.push_str(&text[pos..]);
-    out
+    transform::transform_free_text(
+        text,
+        detector,
+        key,
+        PlaceholderMode::SecretsOnly,
+        None,
+        None,
+    )
 }
 
 /// For a reveal request (`crate::reveal`): the session `session` names and its secret
@@ -1062,6 +1252,52 @@ fn scanned(
     })
 }
 
+/// Non-mutating scan fallback for opt-in `--placeholders all` text reads: loads stored current
+/// findings when valid, or computes pattern findings in memory (preserving matching model findings
+/// for [`transform::transform_events`]'s single-pass overlap resolver) without writing
+/// `findings.json` or touching `card.json` on disk. Opens the home's fingerprint key (creating
+/// `keys/fingerprint.key` if the home has none yet).
+fn scanned_readonly(
+    home: &Home,
+    config: &Config,
+    facts: &SessionMeta,
+) -> Result<Result<(Vec<Event>, Findings), String>> {
+    let events = normalize::read_events(home, facts)?;
+    let key = match FingerprintKey::open(home) {
+        Ok(k) => k,
+        Err(e) => {
+            return Ok(Err(format!(
+                "{} could not be scanned for secrets ({e:#}), and no session is served before it is.",
+                facts.key()
+            )));
+        }
+    };
+    let existing = match findings::load(home, facts) {
+        Some(f) if f.is_current(facts, &key, config) && f.matches_events(&events) => {
+            return Ok(Ok((events, f)));
+        }
+        other => other,
+    };
+    let detector = Detector::new(&findings::owner(config));
+    let digest = findings::events_digest(&events);
+    let made_from = findings::MadeFrom::current(facts, &key, config);
+    let found = findings::find(&events, &key, &detector);
+    let model = existing
+        .and_then(|old| old.model)
+        .filter(|m| m.made_from.fits(&made_from, Some(digest.as_str())));
+    Ok(Ok((
+        events,
+        Findings {
+            session: facts.key(),
+            made_from,
+            events_sha256: Some(digest),
+            findings: found,
+            card: None,
+            model,
+        },
+    )))
+}
+
 /// The session's findings, current with the detector: loaded from `findings.json`, or, when
 /// they are missing or out of date, made by running the detector over `events` and stored. A
 /// scan that fails returns an error, which refuses the read.
@@ -1073,154 +1309,8 @@ fn scan(home: &Home, config: &Config, facts: &SessionMeta, events: &[Event]) -> 
 /// `[secret: <kind> #<fingerprint>]`, in the text and inside tool-call input, and personal
 /// details left in place. Findings that don't fit their events are an error: the read is
 /// refused rather than served with a secret left in.
-fn mask(mut events: Vec<Event>, scan: &Findings) -> Result<Vec<Event>> {
-    // By event, once: a long session can have tens of thousands of events and of findings.
-    let mut by_event: HashMap<u64, Vec<&Finding>> = HashMap::new();
-    for f in scan.all().filter(|f| f.is_secret()) {
-        by_event.entry(f.event).or_default().push(f);
-    }
-    for e in &mut events {
-        let mut text: Vec<&Finding> = Vec::new();
-        let mut values: Vec<&Finding> = Vec::new();
-        let mut keys: Vec<&Finding> = Vec::new();
-        for &f in by_event.get(&e.seq).into_iter().flatten() {
-            match &f.field {
-                Field::Text => text.push(f),
-                Field::Input { key: false, .. } => values.push(f),
-                Field::Input { key: true, .. } => keys.push(f),
-            }
-        }
-        if !text.is_empty() {
-            let t = e
-                .text
-                .as_mut()
-                .context("a finding in text an event lacks")?;
-            *t = replace(t, &text)?;
-        }
-        if values.is_empty() && keys.is_empty() {
-            continue;
-        }
-        let input = e
-            .input
-            .as_mut()
-            .context("a finding in input an event lacks")?;
-        let mut places = Places::default();
-        for f in values {
-            places.values.entry(path(f)).or_default().push(f);
-        }
-        for f in keys {
-            places.keys.entry(path(f)).or_default().push(f);
-        }
-        let wanted = places.values.len() + places.keys.len();
-        let mut at = Vec::new();
-        mask_input(input, &mut at, &mut places)?;
-        // Messages name no place: a refusal is logged and goes to the reader.
-        if places.placed != wanted {
-            bail!("a finding in input is at no place the input has");
-        }
-    }
-    Ok(events)
-}
-
-/// The secret findings in one tool call's input, by path, and how many paths were masked.
-#[derive(Default)]
-struct Places<'a> {
-    values: std::collections::BTreeMap<&'a [usize], Vec<&'a Finding>>,
-    keys: std::collections::BTreeMap<&'a [usize], Vec<&'a Finding>>,
-    placed: usize,
-}
-
-/// `v`, at `at` in the input, with each secret in `places` replaced by its placeholder. Every
-/// path is a position in the input as stored and scanned, so an object is rebuilt from its
-/// members in their stored order, and no renamed key moves a place still to come.
-fn mask_input(v: &mut Value, at: &mut Vec<usize>, places: &mut Places) -> Result<()> {
-    if let Some(fs) = places.values.get(at.as_slice()) {
-        *v = match v {
-            Value::String(s) => Value::String(replace(s, fs)?),
-            Value::Number(n) if fs.len() == 1 && fs[0].end == n.to_string().len() => {
-                Value::String(fs[0].placeholder())
-            }
-            _ => bail!("a finding in input is not on what was scanned"),
-        };
-        places.placed += 1;
-        return Ok(());
-    }
-    match v {
-        Value::Array(a) => {
-            for (i, x) in a.iter_mut().enumerate() {
-                at.push(i);
-                mask_input(x, at, places)?;
-                at.pop();
-            }
-        }
-        Value::Object(o) => {
-            let mut members = Vec::with_capacity(o.len());
-            for (i, (k, mut x)) in std::mem::take(o).into_iter().enumerate() {
-                at.push(i);
-                mask_input(&mut x, at, places)?;
-                let masked = match places.keys.get(at.as_slice()) {
-                    Some(fs) => Some(replace(&k, fs)?),
-                    None => None,
-                };
-                places.placed += usize::from(masked.is_some());
-                at.pop();
-                members.push((k, masked, x));
-            }
-            // A masked key never takes the name of another: `<placeholder> #2`, and so on.
-            let mut taken: std::collections::BTreeSet<String> = members
-                .iter()
-                .filter(|(_, masked, _)| masked.is_none())
-                .map(|(k, _, _)| k.clone())
-                .collect();
-            for (k, masked, x) in members {
-                let name = match masked {
-                    None => k,
-                    Some(base) => {
-                        let (mut name, mut n) = (base.clone(), 2);
-                        while taken.contains(&name) {
-                            name = format!("{base} #{n}");
-                            n += 1;
-                        }
-                        taken.insert(name.clone());
-                        name
-                    }
-                };
-                o.insert(name, x);
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn path(f: &Finding) -> &[usize] {
-    match &f.field {
-        Field::Input { path, .. } => path,
-        Field::Text => &[],
-    }
-}
-
-/// `s` with each finding's range replaced by its placeholder.
-fn replace(s: &str, found: &[&Finding]) -> Result<String> {
-    let mut found = found.to_vec();
-    found.sort_by_key(|f| (f.start, f.end));
-    let mut out = String::with_capacity(s.len());
-    let mut pos = 0;
-    for f in found {
-        if f.start < pos
-            || f.end > s.len()
-            || f.start >= f.end
-            || !s.is_char_boundary(f.start)
-            || !s.is_char_boundary(f.end)
-        {
-            bail!("a finding at {}..{} does not fit", f.start, f.end);
-        }
-        out.push_str(&s[pos..f.start]);
-        out.push_str(&f.placeholder());
-        pos = f.end;
-    }
-    out.push_str(&s[pos..]);
-    Ok(out)
+fn mask(events: Vec<Event>, scan: &Findings) -> Result<Vec<Event>> {
+    transform::transform_events(events, scan, PlaceholderMode::SecretsOnly, None, None, None)
 }
 
 /// A session by its key (`harness/id`), or by its id alone when only one harness has it.
@@ -1237,9 +1327,9 @@ pub(crate) fn find(home: &Home, session: &str) -> Result<Option<SessionMeta>> {
 }
 
 /// The events in `range` as text for a model, between the two notices.
-fn render(facts: &SessionMeta, shown: &[Event], total: u64) -> String {
+fn render(facts: &SessionMeta, project: Option<&str>, shown: &[Event], total: u64) -> String {
     let mut body = format!("Session {} ({})", facts.key(), facts.harness.label());
-    if let Some(cwd) = &facts.cwd {
+    if let Some(cwd) = project {
         body += &format!(" · project {cwd}");
     }
     if let Some(at) = &facts.started_at {
@@ -1297,6 +1387,7 @@ fn kind(e: &Event) -> String {
 mod tests {
     use super::*;
     use crate::archive::Archive;
+    use crate::findings::Field;
     use crate::harness::Harness;
     use crate::runtime::{FakeRuntime, Stored};
 
@@ -2253,6 +2344,7 @@ mod tests {
                     from: Some(1),
                     to: Some(1),
                 },
+                ..Default::default()
             },
             |_| panic!("corrupt findings must withhold the whole session"),
         )
@@ -2304,5 +2396,441 @@ mod tests {
         .unwrap();
         assert!(matches!(res3, Streamed::Refused(_)));
         assert!(got3.is_empty());
+    }
+
+    #[test]
+    fn placeholder_mode_all_normalize_paths_and_require_detail_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path().join("home"));
+        home.ensure().unwrap();
+
+        let secret = format!("{}{}", "sk-ant-", "api03-8888777766665555444433332222");
+        let email = "alice@example.com";
+        let tailhost = "devbox.tail1234.ts.net";
+        let cwd = "/Users/alice/app";
+        let branch = "feat/Ada Roe/alice@example.com";
+
+        let s1_body = [
+            serde_json::json!({
+                "type": "user",
+                "cwd": cwd,
+                "gitBranch": branch,
+                "timestamp": "2026-11-10T10:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": format!(
+                        "Ada Roe from Acme Labs emailed {email} with {secret} in {cwd}/src/lib.rs and /Users/alice/notes.txt"
+                    )
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": "2026-11-10T10:00:05Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "m",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": {
+                            "command": format!("git commit --author='Ada Roe <{email}>' && ssh {tailhost}"),
+                            "path": format!("{cwd}/Cargo.toml"),
+                            "sibling": "/Users/alice/app-old/file.rs",
+                            "other": "/Users/alice/docs/readme.md"
+                        }
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "timestamp": "2026-11-10T10:00:09Z",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": format!("Author: Ada Roe <{email}>\nPath: {cwd}/src/main.rs\nHost: {tailhost}")
+                    }]
+                }
+            }),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+
+        // Second session referencing the same email for cross-session coreference,
+        // WITHOUT a model detail scan so we can test `--require-detail-scan`.
+        let s2_body = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "cwd": cwd,
+                "gitBranch": format!("worktree={cwd}"),
+                "timestamp": "2026-11-10T11:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": format!("Follow up with {email} at {cwd}")
+                }
+            })
+        );
+
+        let mut a = Archive::open(&home).unwrap();
+        a.put(
+            Harness::ClaudeCode,
+            "/s/proj/s1.jsonl",
+            "1",
+            s1_body.as_bytes(),
+        )
+        .unwrap();
+        a.put(
+            Harness::ClaudeCode,
+            "/s/proj/s2.jsonl",
+            "1",
+            s2_body.as_bytes(),
+        )
+        .unwrap();
+        crate::normalize::normalize(&home, false).unwrap();
+
+        let s1_meta = find(&home, "claude-code/s1").unwrap().unwrap();
+
+        let mut cfg = Config::default();
+        cfg.privacy.personal_terms = vec!["Users/alice/secret-client".into()];
+        cfg.save(&home.config_path()).unwrap();
+
+        // Run pattern scan over both sessions.
+        findings::scan_all(&home, &cfg).unwrap();
+        let key = FingerprintKey::existing(&home).unwrap().unwrap();
+        let s1_scan = findings::load(&home, &s1_meta).unwrap();
+
+        // Write a current card for s1 containing lowercase kebab tags (as real `cards::PROMPT`
+        // produces), an aliased tag pointing to a model detail, and a path tag.
+        cfg.tags.aliases.insert("client".into(), "Ada Roe".into());
+        cfg.save(&home.config_path()).unwrap();
+
+        let card = crate::cards::Card {
+            format: crate::cards::CARD_FORMAT,
+            session: s1_meta.key(),
+            title: format!("Help Ada Roe in {cwd}"),
+            summary: format!("Worked with Acme Labs ({email}) on /Users/alice/notes.txt"),
+            tags: vec![
+                "ada-roe".into(),
+                "acme-labs".into(),
+                "client".into(),
+                "rust".into(),
+                format!("{cwd}/src"),
+            ],
+            outcome: crate::cards::Outcome::Done,
+            model: "test/m".into(),
+            prompt_version: crate::cards::PROMPT_VERSION,
+            written_at: "2026-11-10T12:00:00Z".into(),
+            made_from: crate::findings::BuiltFrom::of(&s1_meta, &s1_scan),
+        };
+        crate::util::write_json_pretty(&home.card_path(None, Harness::ClaudeCode, "s1"), &card)
+            .unwrap();
+        let det_card = Detector::new(&findings::owner(&cfg));
+        findings::set_card(
+            &home,
+            &s1_meta,
+            crate::findings::CardFindings {
+                hash: card.hash(),
+                findings: findings::find_in_fields(card.fields(), &key, &det_card),
+            },
+        )
+        .unwrap();
+        let s1_scan = findings::load(&home, &s1_meta).unwrap();
+        let s1_digest = s1_scan.events_sha256.clone().unwrap();
+
+        // Record model personal-detail findings ONLY for s1 (leaving s2 unscanned by model).
+        findings::set_model(
+            &home,
+            &cfg,
+            &s1_meta,
+            "ollama/gemma4:e4b",
+            &[
+                (crate::detect::Kind::PersonName, "Ada Roe".into()),
+                (crate::detect::Kind::Organization, "Acme Labs".into()),
+            ],
+            &s1_digest,
+        )
+        .unwrap();
+
+        // Snapshot on-disk files to prove reads never mutate stored files.
+        let raw_events_before =
+            std::fs::read_to_string(home.events_path(None, Harness::ClaudeCode, "s1")).unwrap();
+        let raw_meta_before =
+            std::fs::read_to_string(home.meta_path(None, Harness::ClaudeCode, "s1")).unwrap();
+        let raw_card_before =
+            std::fs::read_to_string(home.card_path(None, Harness::ClaudeCode, "s1")).unwrap();
+
+        let trusted = Reader::model(Some("ollama"), Some("small:8b"));
+
+        // 1. Default (SecretsOnly): secret masked, personal details & paths preserved.
+        let mut def_out = Vec::new();
+        stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/s1".into()],
+            &StreamOptions::default(),
+            |rec| {
+                def_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(def_out.len(), 1);
+        let def_json = serde_json::to_string(&def_out[0]).unwrap();
+        assert!(!def_json.contains(&secret), "{def_json}");
+        assert!(def_json.contains("[secret: anthropic_key #"), "{def_json}");
+        assert!(def_json.contains("Ada Roe"), "{def_json}");
+        assert!(def_json.contains(email), "{def_json}");
+        assert!(def_json.contains(cwd), "{def_json}");
+        assert!(def_out[0].scan_coverage.pattern_current);
+        assert!(def_out[0].scan_coverage.model_details_current);
+        assert_eq!(def_out[0].scan_coverage.model_details_scope, "written_only");
+
+        // 2. PlaceholderMode::All + normalize_paths: secrets, personal details, and paths handled
+        // consistently across events, tool input/output, card, and facts.
+        let mut all_out = Vec::new();
+        let all_opts = StreamOptions {
+            placeholders: PlaceholderMode::All,
+            normalize_paths: true,
+            ..Default::default()
+        };
+        stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/s1".into(), "claude-code/s2".into()],
+            &all_opts,
+            |rec| {
+                all_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(all_out.len(), 2);
+        let s1_rec = &all_out[0];
+        let s2_rec = &all_out[1];
+        let s1_json = serde_json::to_string(s1_rec).unwrap();
+        assert!(!s1_json.contains(&secret), "{s1_json}");
+        assert!(!s1_json.contains(email), "{s1_json}");
+        assert!(!s1_json.contains(tailhost), "{s1_json}");
+        assert!(!s1_json.contains("Ada Roe"), "{s1_json}");
+        assert!(!s1_json.contains("Acme Labs"), "{s1_json}");
+        assert!(!s1_json.contains("/Users/alice"), "{s1_json}");
+
+        let expected_email_ph = format!("[detail: email #{}]", key.fingerprint(email).short());
+        let expected_ada_ph = format!(
+            "[detail: person_name #{}]",
+            key.fingerprint("Ada Roe").short()
+        );
+        let expected_org_ph = format!(
+            "[detail: organization #{}]",
+            key.fingerprint("Acme Labs").short()
+        );
+        assert_eq!(s1_rec.facts.project.as_deref(), Some("<project>"));
+        assert_eq!(
+            s1_rec.facts.git_branch.as_deref(),
+            Some(format!("feat/{expected_ada_ph}/{expected_email_ph}").as_str())
+        );
+        let card_out = s1_rec.card.as_ref().unwrap();
+        assert_eq!(
+            card_out.title,
+            format!("Help {expected_ada_ph} in <project>")
+        );
+        assert_eq!(
+            card_out.summary,
+            format!("Worked with {expected_org_ph} ({expected_email_ph}) on <home>/notes.txt")
+        );
+        assert_eq!(
+            card_out.tags,
+            vec![
+                expected_ada_ph.clone(),
+                expected_org_ph.clone(),
+                "client".into(),
+                "rust".into(),
+                "<project>/src".into()
+            ]
+        );
+        assert_eq!(
+            s1_rec.events[1].input.as_ref().unwrap()["path"],
+            "<project>/Cargo.toml"
+        );
+        assert_eq!(
+            s1_rec.events[1].input.as_ref().unwrap()["sibling"],
+            "<home>/app-old/file.rs"
+        );
+        assert_eq!(
+            s1_rec.events[1].input.as_ref().unwrap()["other"],
+            "<home>/docs/readme.md"
+        );
+        assert_eq!(
+            s2_rec.facts.git_branch.as_deref(),
+            Some("worktree=<project>")
+        );
+        // Cross-session coreference: s2 gets the exact same email placeholder.
+        assert!(
+            s2_rec.events[0]
+                .text
+                .as_deref()
+                .unwrap()
+                .contains(&expected_email_ph)
+        );
+        assert!(!s2_rec.scan_coverage.model_details_current);
+
+        // 3. Single-session text read with PlaceholderMode::All also masks personal details.
+        let Read::Text(txt) = read_with(
+            &home,
+            &local(),
+            &trusted,
+            "claude-code/s1",
+            Range::default(),
+            PlaceholderMode::All,
+        )
+        .unwrap() else {
+            panic!("expected text read");
+        };
+        assert!(!txt.contains("Ada Roe") && !txt.contains(email) && !txt.contains(&secret));
+        assert!(txt.contains(&expected_ada_ph) && txt.contains(&expected_email_ph));
+
+        // Reader::Owner refuses PlaceholderMode::All on non-structured read.
+        let owner_res = read_with(
+            &home,
+            &local(),
+            &Reader::Owner,
+            "claude-code/s1",
+            Range::default(),
+            PlaceholderMode::All,
+        )
+        .unwrap();
+        assert!(matches!(owner_res, Read::Refused(_)));
+
+        // 4. `--require-detail-scan` serves s1 and skips/refuses unscanned s2.
+        let mut req_out = Vec::new();
+        let Streamed::Done(req_rep) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/s1".into(), "claude-code/s2".into()],
+            &StreamOptions {
+                require_detail_scan: true,
+                ..Default::default()
+            },
+            |rec| {
+                req_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(req_rep.served, 1);
+        assert_eq!(req_out[0].session, "claude-code/s1");
+        assert_eq!(req_rep.skipped.len(), 1);
+        assert_eq!(req_rep.skipped[0].0, "claude-code/s2");
+
+        let single_unscanned = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["claude-code/s2".into()],
+            &StreamOptions {
+                require_detail_scan: true,
+                ..Default::default()
+            },
+            |_| panic!("unscanned session must be refused"),
+        )
+        .unwrap();
+        assert!(matches!(single_unscanned, Streamed::Refused(_)));
+
+        // Filter::require_detail_scan filters `list_keys` to s1 only.
+        let ListedKeys::Keys { keys, .. } = list_keys(
+            &home,
+            &local(),
+            &trusted,
+            &Filter {
+                require_detail_scan: true,
+                ..Default::default()
+            },
+            0,
+            Some(10),
+        )
+        .unwrap() else {
+            panic!("expected Keys");
+        };
+        assert_eq!(keys, vec!["claude-code/s1".to_string()]);
+
+        // 5. Read log records placeholder mode `all`.
+        let reads_log = std::fs::read_to_string(home.read_log_path()).unwrap();
+        assert!(
+            reads_log.contains("\"placeholders\":\"all\""),
+            "{reads_log}"
+        );
+
+        // 6. Stored files on disk are completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(home.events_path(None, Harness::ClaudeCode, "s1")).unwrap(),
+            raw_events_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.meta_path(None, Harness::ClaudeCode, "s1")).unwrap(),
+            raw_meta_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.card_path(None, Harness::ClaudeCode, "s1")).unwrap(),
+            raw_card_before
+        );
+
+        // 7. Opt-in `--placeholders all` text read never rewrites `findings.json` or deletes a
+        // secret-holding `card.json` when findings are stale or missing, and preserves overlapping
+        // model findings (`Ada Roe` when `Ada` is added to `personal_terms`).
+        let s1_card_path = home.card_path(None, Harness::ClaudeCode, "s1");
+        let secret_card = crate::cards::Card {
+            title: format!("Unsafe {secret}"),
+            ..card
+        };
+        crate::util::write_json_pretty(&s1_card_path, &secret_card).unwrap();
+        let s1_findings_path = home.findings_path(None, Harness::ClaudeCode, "s1");
+        let stale_findings_before = std::fs::read_to_string(&s1_findings_path).unwrap();
+        cfg.privacy.personal_terms.push("Ada".into());
+        cfg.save(&home.config_path()).unwrap();
+        let Read::Text(stale_txt) = read_with(
+            &home,
+            &local(),
+            &trusted,
+            "claude-code/s1",
+            Range::default(),
+            PlaceholderMode::All,
+        )
+        .unwrap() else {
+            panic!("expected read-only text read with stale findings");
+        };
+        assert!(!stale_txt.contains(&secret) && !stale_txt.contains(email));
+        assert!(!stale_txt.contains("Ada") && !stale_txt.contains("Roe"));
+        assert!(s1_card_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&s1_findings_path).unwrap(),
+            stale_findings_before
+        );
+
+        std::fs::remove_file(&s1_findings_path).unwrap();
+        let Read::Text(ro_txt) = read_with(
+            &home,
+            &local(),
+            &trusted,
+            "claude-code/s1",
+            Range::default(),
+            PlaceholderMode::All,
+        )
+        .unwrap() else {
+            panic!("expected read-only text read");
+        };
+        assert!(!ro_txt.contains(&secret) && !ro_txt.contains(email));
+        assert!(s1_card_path.exists());
+        assert!(!s1_findings_path.exists());
     }
 }

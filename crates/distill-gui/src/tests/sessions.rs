@@ -588,7 +588,7 @@ fn opening_a_result_shows_its_events_in_order_told_apart_and_is_in_the_read_log(
     assert!(
         owner_lines(&core.home)
             .iter()
-            .any(|r| matches!(r, ReadResult::Served { events: 6 })),
+            .any(|r| matches!(r, ReadResult::Served { events: 6, .. })),
         "{:?}",
         owner_lines(&core.home)
     );
