@@ -84,9 +84,10 @@ pub struct Excerpt {
 }
 
 /// Read `session` (its key, `harness/id`, or its id alone when only one harness has it) as
-/// `reader`: the events in `range`, prepared for that reader with secrets replaced by
-/// placeholders, or a refusal. Every call appends a line to the read log, and nothing is served
-/// that could not be logged.
+/// `reader`: the events in `range`, or a refusal. Non-owner readers get secrets replaced by
+/// placeholders; `Reader::Owner` receives the stored events unmasked along with their findings so
+/// the GUI can apply its own blur. Every call appends a line to the read log, and nothing is
+/// served that could not be logged.
 pub fn read(
     home: &Home,
     runtime: &LocalRuntime,
@@ -1150,7 +1151,7 @@ fn prepare_structured_locked(
                 Some(key),
                 options.placeholders,
                 model_details.as_ref(),
-                None,
+                path_norm.as_ref(),
             )
         }),
         models: facts.models.clone(),
@@ -2467,6 +2468,7 @@ mod tests {
             serde_json::json!({
                 "type": "user",
                 "cwd": cwd,
+                "gitBranch": format!("worktree={cwd}"),
                 "timestamp": "2026-11-10T11:00:00Z",
                 "message": {
                     "role": "user",
@@ -2665,6 +2667,10 @@ mod tests {
         assert_eq!(
             s1_rec.events[1].input.as_ref().unwrap()["other"],
             "<home>/docs/readme.md"
+        );
+        assert_eq!(
+            s2_rec.facts.git_branch.as_deref(),
+            Some("worktree=<project>")
         );
         // Cross-session coreference: s2 gets the exact same email placeholder.
         assert!(

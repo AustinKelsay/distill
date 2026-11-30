@@ -264,10 +264,10 @@ impl ModelDetailMatcher {
     }
 
     pub(super) fn matches(&self, text: &str) -> bool {
-        self.entries.iter().any(|(needle, _)| {
-            text.match_indices(needle.as_str())
-                .any(|(start, _)| findings::whole_word(text, start, start + needle.len()))
-        }) || self.matches_tag(text)
+        self.entries
+            .iter()
+            .any(|(needle, _)| next_whole_word_match(text, needle.as_str(), &mut 0).is_some())
+            || self.matches_tag(text)
     }
 
     fn matches_tag(&self, text: &str) -> bool {
@@ -280,14 +280,12 @@ impl ModelDetailMatcher {
     fn find_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = Vec::new();
         for (needle, replacement) in &self.entries {
-            for (start, _) in text.match_indices(needle.as_str()) {
-                let end = start + needle.len();
-                if findings::whole_word(text, start, end) {
-                    spans.push(Span {
-                        range: start..end,
-                        replacement: replacement.clone(),
-                    });
-                }
+            let mut from = 0;
+            while let Some(range) = next_whole_word_match(text, needle.as_str(), &mut from) {
+                spans.push(Span {
+                    range,
+                    replacement: replacement.clone(),
+                });
             }
         }
         spans
@@ -307,6 +305,31 @@ impl ModelDetailMatcher {
         }
         spans
     }
+}
+
+/// Find the next whole-word occurrence of `needle` in `text` at or after `*from`, advancing by one
+/// UTF-8 character after a boundary-rejected match so overlapping candidates (e.g. `Ada Ada`
+/// inside `xAda Ada Ada`) are still inspected.
+fn next_whole_word_match(
+    text: &str,
+    needle: &str,
+    from: &mut usize,
+) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    while *from < text.len() {
+        let rel = text[*from..].find(needle)?;
+        let start = *from + rel;
+        let end = start + needle.len();
+        if findings::whole_word(text, start, end) {
+            *from = end;
+            return Some(start..end);
+        }
+        let step = text[start..].chars().next().map_or(1, char::len_utf8);
+        *from = start + step;
+    }
+    None
 }
 
 /// Precompiled tag-form matchers for owner-configured `personal_terms`, built once per stream so
@@ -812,9 +835,16 @@ fn is_windows_path(path: &str) -> bool {
 }
 
 /// Normalize a project root for prefix matching, returning `None` for empty strings or bare
-/// filesystem roots (`/`, `\`, `C:\`, `C:/`, `C:`).
+/// filesystem roots (`/`, `\`, `C:\`, `C:/`, `C:`). Trailing backslashes are only trimmed for
+/// Windows paths (or bare `\`), so a literal trailing backslash in a POSIX directory name stays
+/// intact.
 fn clean_project_prefix(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let trimmed = raw.trim();
+    let trimmed = if is_windows_path(trimmed) || trimmed.starts_with('\\') {
+        trimmed.trim_end_matches(['/', '\\'])
+    } else {
+        trimmed.trim_end_matches('/')
+    };
     if trimmed.is_empty() {
         return None;
     }
@@ -1315,6 +1345,103 @@ mod tests {
         assert!(
             term_tag.starts_with("[detail: personal_term #"),
             "{term_tag}"
+        );
+    }
+
+    #[test]
+    fn model_detail_matcher_checks_overlapping_candidates_after_rejected_boundary() {
+        let (_dir, key) = test_key();
+        let events = vec![Event {
+            seq: 1,
+            ..Event::text(EventKind::User, "Ada Ada")
+        }];
+        let fp = key.fingerprint("Ada Ada");
+        let mut scan = empty_scan();
+        scan.model = Some(ModelFindings {
+            made_from: ModelMadeFrom {
+                detector: crate::details::MODEL_DETECTOR_VERSION,
+                model: "m".into(),
+                capture_hash: "h".into(),
+                parser: 1,
+                key: "k".into(),
+                events_sha256: Some("d".into()),
+            },
+            findings: vec![Finding {
+                event: 1,
+                field: Field::Text,
+                start: 0,
+                end: "Ada Ada".len(),
+                kind: Kind::PersonName,
+                fingerprint: fp.clone(),
+            }],
+        });
+        let matcher = ModelDetailMatcher::from_session(&events, &scan).unwrap();
+        let det = Detector::default();
+        let expected_ph = format!("[detail: person_name #{}]", fp.short());
+
+        assert!(matcher.matches("xAda Ada Ada"));
+        assert_eq!(
+            transform_free_text(
+                "xAda Ada Ada",
+                &det,
+                Some(&key),
+                PlaceholderMode::All,
+                Some(&matcher),
+                None,
+            ),
+            format!("xAda {expected_ph}")
+        );
+        assert!(!matcher.matches("xAda Ada"));
+        assert_eq!(
+            transform_free_text(
+                "xAda Ada",
+                &det,
+                Some(&key),
+                PlaceholderMode::All,
+                Some(&matcher),
+                None,
+            ),
+            "xAda Ada"
+        );
+    }
+
+    #[test]
+    fn posix_project_root_preserves_literal_trailing_backslash() {
+        assert_eq!(
+            clean_project_prefix(r"/srv/repo\").as_deref(),
+            Some(r"/srv/repo\")
+        );
+        assert_eq!(
+            clean_project_prefix(r"C:\work\repo\").as_deref(),
+            Some(r"C:\work\repo")
+        );
+        assert_eq!(clean_project_prefix(r"\"), None);
+        assert_eq!(clean_project_prefix("/"), None);
+
+        let facts = meta(Some(r"/srv/repo\"));
+        let norm = PathNormalizer::of(&facts, &[], &empty_scan(), None, None);
+        let det = Detector::default();
+        assert_eq!(
+            transform_free_text(
+                "/srv/repo/file",
+                &det,
+                None,
+                PlaceholderMode::SecretsOnly,
+                None,
+                Some(&norm),
+            ),
+            "/srv/repo/file"
+        );
+        assert_eq!(
+            transform_free_text(
+                r"/srv/repo\/file",
+                &det,
+                None,
+                PlaceholderMode::SecretsOnly,
+                None,
+                Some(&norm),
+            ),
+            "<project>/file"
         );
     }
 }
