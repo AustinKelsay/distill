@@ -177,6 +177,13 @@ pub fn parse_reader(reader: impl BufRead) -> Result<Parsed> {
                 if let Some(b) = p.pointer("/git/branch").and_then(Value::as_str) {
                     out.git_branch = Some(b.to_string());
                 }
+                if let Some(parent) = p
+                    .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.parent_session = Some(parent.to_string());
+                }
                 if let Some(instr) = p
                     .get("base_instructions")
                     .and_then(|b| b.get("text").or(Some(b)))
@@ -666,6 +673,20 @@ mod tests {
         assert_eq!(
             p.events[4].stop_reason.as_deref(),
             Some("context_window_exceeded")
+        );
+    }
+
+    #[test]
+    fn parses_subagent_parent_thread_id() {
+        let root = r#"{"timestamp":"2026-11-03T08:30:53Z","type":"session_meta","payload":{"id":"parent-1","cwd":"/r","cli_version":"0.169.0"}}
+{"timestamp":"2026-11-03T08:30:54Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
+        assert_eq!(parse(root.as_bytes()).unwrap().parent_session, None);
+
+        let sub = r#"{"timestamp":"2026-11-03T08:31:00Z","type":"session_meta","payload":{"id":"child-1","cwd":"/r","cli_version":"0.169.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-1"}}}}}
+{"timestamp":"2026-11-03T08:31:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"work"}]}}"#;
+        assert_eq!(
+            parse(sub.as_bytes()).unwrap().parent_session.as_deref(),
+            Some("parent-1")
         );
     }
 }

@@ -293,7 +293,7 @@ fn serve(
     let candidates: HashMap<String, &SessionMeta> = all
         .iter()
         .filter(|m| filter.matches(m, &originals))
-        .filter(|m| filter.tree_matches(m, &roots))
+        .filter(|m| filter.tree_matches(m, &roots, visible_child))
         .filter(|m| filter.card_matches(home, &config, key.as_ref(), m, &finds))
         .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
         .map(|m| (m.key(), m))
@@ -310,10 +310,8 @@ fn serve(
             let mut h = hit(home, &config, reader, candidates[&m.key], m, &words);
             let h_key = h.facts.key();
             h.started_from = roots
-                .of_session(&h_key)
+                .started_from_visible(&h_key, visible_child)
                 .and_then(|r| by_key.get(r).copied())
-                // The previous steward's sessions stay out of search unless asked for.
-                .filter(|r| !r.steward || filter.steward)
                 .cloned();
             h.child_count = roots.child_count(&h_key, visible_child);
             h

@@ -86,6 +86,16 @@ fn serve(
     let all = normalize::read_session_list(home)?;
     let originals = Originals::of(&all);
     let roots = filter.top_level_only.then(|| crate::model::Roots::of(&all));
+    let by_key: std::collections::HashMap<String, &crate::model::SessionMeta> = if roots.is_some() {
+        all.iter().map(|m| (m.key(), m)).collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let visible = |k: &str| {
+        by_key.get(k).is_some_and(|m| {
+            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
+        })
+    };
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(&config);
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -93,7 +103,11 @@ fn serve(
     for m in all
         .iter()
         .filter(|m| filter.matches(m, &originals))
-        .filter(|m| roots.as_ref().is_none_or(|r| filter.tree_matches(m, r)))
+        .filter(|m| {
+            roots
+                .as_ref()
+                .is_none_or(|r| filter.tree_matches(m, r, visible))
+        })
         .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
     {
         // The filter's tag and outcome are checked on the card that is counted.

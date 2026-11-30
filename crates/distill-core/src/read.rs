@@ -519,6 +519,10 @@ pub struct StructuredFacts {
     pub duration_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
+    /// Direct resolved visible parent session key in the archive (`<harness>/<id>` or
+    /// `<machine>:<harness>/<id>`) when this session has one (#219).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// Top-most ancestor session key in the archive when an agent started this session (#219).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_from: Option<String>,
@@ -568,6 +572,10 @@ pub struct StructuredSession {
     pub scan_coverage: ScanCoverage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<StructuredSession>>,
+    /// Number of descendant sessions withheld from `children` (for example, lacking a current
+    /// pattern or detail scan); omitted when zero (#219).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withheld_children: u64,
 }
 
 /// Options for structured reads through the read path (ADR 0011).
@@ -767,7 +775,7 @@ where
                 return Err(e);
             }
         };
-        index.attach_tree_facts(&mut record, facts);
+        index.attach_tree_facts(&mut record, facts, facts.steward);
         if !options.with_children {
             let ev_count = record.events.len() as u64;
             append_log(
@@ -802,16 +810,18 @@ where
         );
         let child_sessions = children.len() as u64;
         let child_events: u64 = children.iter().map(|c| c.events.len() as u64).sum();
+        record.withheld_children = skipped.len() as u64;
         record.children = Some(children);
         let total_sessions = 1 + child_sessions;
         let total_events = record.events.len() as u64 + child_events;
 
         let batch_id = new_batch_id()?;
+        let root_key = Some(facts.key());
         append_log(
             home,
             runtime,
             reader,
-            None,
+            root_key.clone(),
             ReadResult::StreamStarted {
                 batch_id: batch_id.clone(),
                 placeholders: placeholders.into(),
@@ -843,7 +853,7 @@ where
             home,
             runtime,
             reader,
-            None,
+            root_key,
             ReadResult::StreamCompleted {
                 batch_id,
                 placeholders: placeholders.into(),
@@ -929,7 +939,7 @@ where
                     continue;
                 }
             };
-            index.attach_tree_facts(&mut record, facts);
+            index.attach_tree_facts(&mut record, facts, facts.steward);
             let mut tree_sessions = 1u64;
             let mut tree_events = record.events.len() as u64;
             if options.with_children {
@@ -945,6 +955,7 @@ where
                 );
                 tree_sessions += children.len() as u64;
                 tree_events += children.iter().map(|c| c.events.len() as u64).sum::<u64>();
+                record.withheld_children = child_skipped.len() as u64;
                 report.skipped.extend(child_skipped);
                 record.children = Some(children);
             }
@@ -1028,32 +1039,35 @@ impl SessionIndex {
         Some(&self.all[idx])
     }
 
-    fn child_visible(&self, parent: &SessionMeta, key: &str) -> bool {
+    fn node_visible(&self, include_steward: bool, key: &str) -> bool {
         self.by_key.get(key).is_some_and(|&i| {
             let m = &self.all[i];
-            !m.is_duplicate(&self.originals) && (parent.steward || !m.steward)
+            !m.is_duplicate(&self.originals) && (include_steward || !m.steward)
         })
     }
 
-    fn attach_tree_facts(&self, record: &mut StructuredSession, facts: &SessionMeta) {
+    fn attach_tree_facts(
+        &self,
+        record: &mut StructuredSession,
+        facts: &SessionMeta,
+        include_steward: bool,
+    ) {
         let key = facts.key();
+        let visible = |k: &str| self.node_visible(include_steward, k);
+        record.facts.parent = self
+            .roots
+            .parent_of_visible(&key, visible)
+            .map(str::to_string);
         record.facts.started_from = self
             .roots
-            .of_session(&key)
-            .filter(|r| {
-                self.by_key
-                    .get(*r)
-                    .is_some_and(|&i| facts.steward || !self.all[i].steward)
-            })
+            .started_from_visible(&key, visible)
             .map(str::to_string);
-        record.facts.child_count = self
-            .roots
-            .child_count(&key, |k| self.child_visible(facts, k));
+        record.facts.child_count = self.roots.child_count(&key, visible);
     }
 
     fn descendants(&self, facts: &SessionMeta) -> Vec<&SessionMeta> {
         self.roots
-            .descendants_matching(&facts.key(), |k| self.child_visible(facts, k))
+            .descendants_matching(&facts.key(), |k| self.node_visible(facts.steward, k))
             .into_iter()
             .filter_map(|k| self.by_key.get(k).map(|&i| &self.all[i]))
             .collect()
@@ -1084,7 +1098,7 @@ fn prepare_children(
             key,
         ) {
             Ok(Ok(mut rec)) => {
-                index.attach_tree_facts(&mut rec, child_facts);
+                index.attach_tree_facts(&mut rec, child_facts, parent_facts.steward);
                 children.push(rec);
             }
             Ok(Err(why)) => {
@@ -1365,6 +1379,7 @@ fn prepare_structured_locked(
         ended_at: facts.ended_at.clone(),
         duration_secs: facts.duration_secs,
         parent_session: facts.parent_session.clone(),
+        parent: None,
         started_from: None,
         child_count: 0,
         counts: facts.counts.clone(),
@@ -1384,6 +1399,7 @@ fn prepare_structured_locked(
             model_details_scope: MODEL_DETAILS_SCOPE_WRITTEN_ONLY.into(),
         },
         children: None,
+        withheld_children: 0,
     }))
 }
 
@@ -3205,8 +3221,9 @@ mod tests {
 
         let trusted = Reader::model(Some("ollama"), Some("small:8b"));
 
-        // 1. `--top-level` (`top_level_only: true`) returns only top-level sessions (plus orphan)
-        // with accurate `child_count` on both hub and spoke.
+        // 1. `--top-level` (`top_level_only: true`) returns top-level sessions (plus orphan and
+        // the deterministic smallest-key root of the broken cycle) with accurate `child_count` on
+        // both hub and spoke.
         let Listed::Rows(rows) = list(
             &home,
             &local(),
@@ -3225,16 +3242,19 @@ mod tests {
             keys,
             vec![
                 "laptop:claude-code/root",
+                "claude-code/cyc-a",
                 "claude-code/orphan",
                 "claude-code/root"
             ]
         );
         assert_eq!(rows.rows[0].child_count, 2);
         assert_eq!(rows.rows[0].started_from, None);
-        assert_eq!(rows.rows[1].child_count, 0);
+        assert_eq!(rows.rows[1].child_count, 1);
         assert_eq!(rows.rows[1].started_from, None);
-        assert_eq!(rows.rows[2].child_count, 2);
+        assert_eq!(rows.rows[2].child_count, 0);
         assert_eq!(rows.rows[2].started_from, None);
+        assert_eq!(rows.rows[3].child_count, 2);
+        assert_eq!(rows.rows[3].started_from, None);
 
         // Model-facing text list shows child count on top-level rows.
         let Listed::Text(list_txt) = list(
@@ -3298,15 +3318,19 @@ mod tests {
         assert_eq!(hub_report.events, 3);
         assert!(hub_report.skipped.is_empty());
         assert_eq!(hub_out[0].facts.child_count, 2);
+        assert_eq!(hub_out[0].facts.parent, None);
         assert_eq!(hub_out[0].facts.started_from, None);
+        assert_eq!(hub_out[0].withheld_children, 0);
         let kids = hub_out[0].children.as_ref().unwrap();
         let kid_keys: Vec<&str> = kids.iter().map(|c| c.session.as_str()).collect();
         assert_eq!(kid_keys, vec!["claude-code/sub1", "claude-code/sub2"]);
+        assert_eq!(kids[0].facts.parent.as_deref(), Some("claude-code/root"));
         assert_eq!(
             kids[0].facts.started_from.as_deref(),
             Some("claude-code/root")
         );
         assert_eq!(kids[0].facts.child_count, 1);
+        assert_eq!(kids[1].facts.parent.as_deref(), Some("claude-code/sub1"));
         assert_eq!(
             kids[1].facts.started_from.as_deref(),
             Some("claude-code/root")
@@ -3322,17 +3346,25 @@ mod tests {
         assert!(hub_json.contains("[detail: email #"), "{hub_json}");
         assert!(hub_json.contains("<project>/lib.rs"), "{hub_json}");
 
-        // Verify batched read-log entry recorded 3 served sessions and 3 events.
+        // Verify batched read-log entries carry the root session key and record 3 served sessions
+        // and 3 events.
         let log_entries = readlog::list(&home, None, 100).unwrap();
-        assert!(log_entries.iter().any(|e| matches!(
-            &e.result,
-            ReadResult::StreamCompleted {
-                sessions: 3,
-                events: 3,
-                stopped_early: false,
-                ..
-            }
-        )));
+        assert!(log_entries.iter().any(|e| {
+            e.session.as_deref() == Some("claude-code/root")
+                && matches!(&e.result, ReadResult::StreamStarted { requested: 1, .. })
+        }));
+        assert!(log_entries.iter().any(|e| {
+            e.session.as_deref() == Some("claude-code/root")
+                && matches!(
+                    &e.result,
+                    ReadResult::StreamCompleted {
+                        sessions: 3,
+                        events: 3,
+                        stopped_early: false,
+                        ..
+                    }
+                )
+        }));
 
         // 3. Multi-session stream with `--with-children` over hub + spoke + orphan + cycle:
         // hub root (3) + spoke root (3) + orphan (1) + cyc-a (2, cycle terminates cleanly) = 9.
@@ -3423,6 +3455,7 @@ mod tests {
         assert_eq!(gated_report.served, 2); // root + sub1 (both scanned); sub2 withheld
         assert_eq!(gated_report.skipped.len(), 1);
         assert_eq!(gated_report.skipped[0].0, "claude-code/sub2");
+        assert_eq!(gated_out[0].withheld_children, 1);
         assert_eq!(
             gated_out[0]
                 .children
@@ -3451,5 +3484,78 @@ mod tests {
             |_| Ok(ControlFlow::Continue(())),
         );
         assert!(range_err.is_err());
+
+        // 6. Native Codex rollouts with `source.subagent.thread_spawn.parent_thread_id` link into
+        // session trees end-to-end.
+        let codex_parent = r#"{"timestamp":"2026-11-10T13:00:00Z","type":"session_meta","payload":{"id":"cx-root","cwd":"/work/cx","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T13:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"delegate work"}]}}
+"#;
+        let codex_child = r#"{"timestamp":"2026-11-10T13:00:05Z","type":"session_meta","payload":{"id":"cx-worker","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root"}}}}}
+{"timestamp":"2026-11-10T13:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"worker done"}]}}
+"#;
+        let mut a = Archive::open(&home).unwrap();
+        a.put(
+            Harness::Codex,
+            "/s/codex/rollout-root.jsonl",
+            "1",
+            codex_parent.as_bytes(),
+        )
+        .unwrap();
+        a.put(
+            Harness::Codex,
+            "/s/codex/rollout-worker.jsonl",
+            "1",
+            codex_child.as_bytes(),
+        )
+        .unwrap();
+        drop(a);
+        crate::normalize::normalize(&home, false).unwrap();
+        findings::scan_all(&home, &cfg).unwrap();
+
+        let ListedKeys::Keys { keys: cx_keys, .. } = list_keys(
+            &home,
+            &local(),
+            &trusted,
+            &Filter {
+                harness: Some(Harness::Codex),
+                top_level_only: true,
+                ..Default::default()
+            },
+            0,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Keys");
+        };
+        assert_eq!(cx_keys, vec!["codex/cx-root"]);
+
+        let mut cx_out = Vec::new();
+        let Streamed::Done(cx_report) = stream(
+            &home,
+            &local(),
+            &trusted,
+            &["codex/cx-root".into()],
+            &StreamOptions {
+                with_children: true,
+                ..Default::default()
+            },
+            |rec| {
+                cx_out.push(rec.clone());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap() else {
+            panic!("expected Done");
+        };
+        assert_eq!(cx_report.served, 2);
+        assert_eq!(cx_out[0].facts.child_count, 1);
+        let cx_kids = cx_out[0].children.as_ref().unwrap();
+        assert_eq!(cx_kids.len(), 1);
+        assert_eq!(cx_kids[0].session, "codex/cx-worker");
+        assert_eq!(cx_kids[0].facts.parent.as_deref(), Some("codex/cx-root"));
+        assert_eq!(
+            cx_kids[0].facts.started_from.as_deref(),
+            Some("codex/cx-root")
+        );
     }
 }

@@ -288,12 +288,18 @@ fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<Ma
     let all = normalize::read_session_list(home)?;
     let originals = Originals::of(&all);
     let roots = Roots::of(&all);
+    let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
+    let visible = |k: &str| {
+        by_key.get(k).is_some_and(|m| {
+            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
+        })
+    };
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(config);
     let matching = all
         .iter()
         .filter(|m| filter.matches(m, &originals))
-        .filter(|m| filter.tree_matches(m, &roots))
+        .filter(|m| filter.tree_matches(m, &roots, visible))
         .filter(|m| filter.card_matches(home, config, key.as_ref(), m, &finds))
         .filter(|m| filter.detail_scan_matches(home, config, key.as_ref(), m))
         .cloned()
@@ -377,8 +383,7 @@ fn serve(
         .map(|facts| {
             let key = facts.key();
             let started_from = roots
-                .of_session(&key)
-                .filter(|r| by_key.get(*r).is_some_and(|m| filter.steward || !m.steward))
+                .started_from_visible(&key, visible_child)
                 .map(str::to_string);
             let child_count = roots.child_count(&key, visible_child);
             let (card, (opening, opening_findings)) = opening(home, &config, reader, &facts);
@@ -568,9 +573,15 @@ impl Filter {
             && (self.steward || !m.steward)
     }
 
-    /// Whether `m` passes the session-tree filter (`top_level_only`).
-    pub(super) fn tree_matches(&self, m: &SessionMeta, roots: &Roots) -> bool {
-        !self.top_level_only || roots.is_top_level(&m.key())
+    /// Whether `m` passes the session-tree filter (`top_level_only`), checking visibility so a
+    /// session whose parent is hidden (duplicate mirror or steward) is promoted rather than lost.
+    pub(super) fn tree_matches(
+        &self,
+        m: &SessionMeta,
+        roots: &Roots,
+        visible: impl Fn(&str) -> bool,
+    ) -> bool {
+        !self.top_level_only || roots.is_top_level_visible(&m.key(), visible)
     }
 
     /// Whether the filter asks about cards: by tag, excluded tag, or outcome.

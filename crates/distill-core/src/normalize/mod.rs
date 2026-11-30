@@ -35,7 +35,8 @@ pub fn parser_version(kind: Harness) -> Option<u32> {
         Harness::ClaudeCode => Some(3),
         // 2: agent messages, tool searches and image generations are events.
         // 3: compaction seams, stop reasons and token usage on events.
-        Harness::Codex => Some(3),
+        // 4: native subagent parent thread ids (`source.subagent.thread_spawn.parent_thread_id`).
+        Harness::Codex => Some(4),
         // 2: a spilled tool output's tool result holds the full output.
         // 3: compaction seams, stop reasons and token usage on events.
         Harness::OpenCode => Some(3),

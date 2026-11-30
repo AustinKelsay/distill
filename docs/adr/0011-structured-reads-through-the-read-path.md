@@ -10,11 +10,12 @@ The read path offers one versioned JSONL wire shape (`schema_version: 1`), disti
 
 - `schema_version` (`1`)
 - `session` (the session's key, `<harness>/<id>` or `<machine>:<harness>/<id>`)
-- `facts` (a wire-level projection of session facts—harness, machine, project, branch, models, times, parent, counts and shape stats—excluding internal rebuild fields such as raw capture origins and parser versions)
+- `facts` (a wire-level projection of session facts—harness, machine, project, branch, models, times, raw `parent_session`, resolved archive `parent`, `started_from`, `child_count`, counts and shape stats—excluding internal rebuild fields such as raw capture origins and parser versions)
 - `card` (the current card, or `null` when the session has no current card)
 - `events` (the session's events with placeholders applied)
 - `scan_coverage` (pattern-scan currency and whether model personal-detail findings are current, plus the scope the model pass covered)
-- `children` (omitted unless tree reading was requested; when requested, the array of descendant session records)
+- `children` (omitted unless tree reading was requested; when requested, the flat DFS-chronological array of descendant session records)
+- `withheld_children` (omitted when zero; when tree reading was requested and any descendant could not be served safely, the count of omitted descendants)
 
 Current, applicable pattern findings are a precondition for emitting a session record in every placeholder mode. A session whose pattern scan is missing, out of date or whose findings do not fit its events is withheld and never emitted unmasked; `scan_coverage.pattern_current` is therefore `true` on every emitted record, while `scan_coverage.model_details_current` and `scan_coverage.model_details_scope` state what the optional model personal-detail pass has covered.
 
@@ -33,7 +34,7 @@ Optional read-time path normalization is orthogonal and combinable with either `
 
 A structured read is a read, not a fourth way out beside the read path, encrypted backups (ADR 0009) and spoke exports (ADR 0010). It checks trust once up front and refuses untrusted providers and spokes before emitting anything. Rather than adding a second local-only trust tier (rejected in ADR 0003), a local-only program with no remote model names `ollama` (always trusted locally) or names whichever trusted provider will read its output.
 
-For a single-session structured read, the read log entry is written before the record is returned, as with existing reads. For a multi-session stream, each call generates a unique `batch_id` and appends a durable batch-start record to `log/reads.jsonl` (recording `batch_id`, the reader, placeholder level and requested session count) **before** emitting the first line; if that append fails, nothing is emitted. When the stream finishes or stops early, the read path appends a closing summary line carrying the same `batch_id`, the served session count, the served event count and whether delivery completed or stopped early, so overlapping or interrupted streams pair unambiguously. If a stream is interrupted or the closing append fails, the durable batch-start record already stands in the read log and the call returns an error.
+For a single-session structured read without tree expansion, the read log `Served` entry is written before the record is returned, as with existing reads. For a multi-session stream or a single-root tree read (`--with-children`), each call generates a unique `batch_id` and appends a durable batch-start record to `log/reads.jsonl` (recording `batch_id`, the reader, the root's `session` key for a single-root tree read, placeholder level and requested session count) **before** emitting the first line; if that append fails, nothing is emitted. When the stream finishes or stops early, the read path appends a closing summary line carrying the same `batch_id`, the served session count (counting every served parent and embedded child), the served event count and whether delivery completed or stopped early, so overlapping or interrupted streams pair unambiguously. If a stream is interrupted or the closing append fails, the durable batch-start record already stands in the read log and the call returns an error.
 
 ## What stays out
 
