@@ -3578,44 +3578,187 @@ mod tests {
             Some("codex/cx-root")
         );
 
-        // 7. Upgrading from an older parser version (v3 -> v4) where a grandchild previously
-        // occupied `codex/cx-worker` reconciles key ownership cleanly without collision suffixes.
-        let mut stale_meta = find(&home, "codex/cx-worker").unwrap().unwrap();
-        stale_meta.normalizer.version = 3;
-        stale_meta.raw.origin = "/a/archived_sessions/rollout-grand.jsonl".into();
+        // 7. Non-vacuous v3 -> v4 upgrade reconciliation:
+        // (a) 3-level Codex tree where origins sort as `1-root < 2-worker < 3-grand` (worker
+        //     normalized BEFORE grandchild) and v3 left `2-worker` at `u-root-<hash>` and
+        //     `3-grand` at `u-worker`: deferral releases `u-worker` cleanly so all 3 land on
+        //     their canonical unsuffixed keys.
+        // (b) Contested duplicate IDs (`zz/dup.jsonl` incumbent owns `codex/dup`, `aa/dup.jsonl`
+        //     owns `codex/dup-<hash>`): deferral lets the incumbent keep `codex/dup` without
+        //     swapping keys or moving owner tags.
+        // (c) Corrupt/missing incumbent blob (`zz/fail.jsonl` owns `codex/fail`, blob removed;
+        //     `aa/fail.jsonl` claims `fail`): deferral preserves the incumbent's folder and gives
+        //     the duplicate a collision suffix so neither session is lost.
+        let up_tmp = tempfile::tempdir().unwrap();
+        let up_home = Home::new(up_tmp.path().join("home"));
+        up_home.ensure().unwrap();
+        let u_root_origin = "/s/sessions/rollout-1-root.jsonl";
+        let u_worker_origin = "/s/sessions/rollout-2-worker.jsonl";
+        let u_grand_origin = "/s/sessions/rollout-3-grand.jsonl";
+        let u_root = r#"{"timestamp":"2026-11-10T14:00:00Z","type":"session_meta","payload":{"id":"u-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u root"}]}}
+"#;
+        let u_worker = r#"{"timestamp":"2026-11-10T14:00:05Z","type":"session_meta","payload":{"id":"u-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-root"}}}}}
+{"timestamp":"2026-11-10T14:00:05Z","type":"session_meta","payload":{"id":"u-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u worker"}]}}
+"#;
+        let u_grand = r#"{"timestamp":"2026-11-10T14:00:10Z","type":"session_meta","payload":{"id":"u-grand","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-worker"}}}}}
+{"timestamp":"2026-11-10T14:00:10Z","type":"session_meta","payload":{"id":"u-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"u-root"}}}}}
+{"timestamp":"2026-11-10T14:00:11Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u grand"}]}}
+"#;
+        let dup_z = r#"{"timestamp":"2026-11-10T14:01:00Z","type":"session_meta","payload":{"id":"dup","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:01:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"incumbent z"}]}}
+"#;
+        let dup_a = r#"{"timestamp":"2026-11-10T14:01:05Z","type":"session_meta","payload":{"id":"dup","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:01:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"later copy a"}]}}
+"#;
+        let fail_z = r#"{"timestamp":"2026-11-10T14:02:00Z","type":"session_meta","payload":{"id":"fail-id","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:02:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"incumbent fail z"}]}}
+"#;
+        let fail_a = r#"{"timestamp":"2026-11-10T14:02:05Z","type":"session_meta","payload":{"id":"fail-id","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:02:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"copy fail a"}]}}
+"#;
+        // First capture incumbents (`zz/dup`, `zz/fail`) and parse so they own `dup` and `fail-id`.
+        let mut ua = Archive::open(&up_home).unwrap();
+        ua.put(Harness::Codex, u_root_origin, "1", u_root.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, u_worker_origin, "1", u_worker.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, u_grand_origin, "1", u_grand.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, "/zz/dup-z.jsonl", "1", dup_z.as_bytes())
+            .unwrap();
+        let fail_z_rec = ua
+            .put(Harness::Codex, "/zz/fail-z.jsonl", "1", fail_z.as_bytes())
+            .unwrap();
+        drop(ua);
+        crate::normalize::normalize(&up_home, false).unwrap();
+
+        // Then capture later duplicates that sort BEFORE the incumbents (`aa/dup-a`, `aa/fail-a`).
+        let mut ua = Archive::open(&up_home).unwrap();
+        ua.put(Harness::Codex, "/aa/dup-a.jsonl", "1", dup_a.as_bytes())
+            .unwrap();
+        ua.put(Harness::Codex, "/aa/fail-a.jsonl", "1", fail_a.as_bytes())
+            .unwrap();
+        drop(ua);
+        crate::normalize::normalize(&up_home, false).unwrap();
+
+        // Simulate v3 state: `3-grand` occupies `u-worker`, `2-worker` is at `u-root-<hash>`, all
+        // metas and normalize.json entries are at version 3, and `zz/fail-z.jsonl`'s blob is lost.
+        let worker_hash = &crate::util::sha256_hex(u_worker_origin.as_bytes())[..8];
+        let v3_worker_id = format!("u-root-{worker_hash}");
+        std::fs::remove_dir_all(up_home.session_dir(None, Harness::Codex, "u-grand")).unwrap();
+        let mut w_meta = find(&up_home, "codex/u-worker").unwrap().unwrap();
+        w_meta.session_id = v3_worker_id.clone();
+        w_meta.normalizer.version = 3;
         crate::util::write_json_pretty(
-            &home.meta_path(None, Harness::Codex, "cx-worker"),
-            &stale_meta,
+            &up_home.meta_path(None, Harness::Codex, &v3_worker_id),
+            &w_meta,
         )
         .unwrap();
-        let state_path = home.state_dir().join("normalize.json");
-        let mut norm_state: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
-        for origin in [
-            "/a/archived_sessions/rollout-grand.jsonl",
-            "/a/archived_sessions/rollout-worker.jsonl",
-            "/s/sessions/rollout-root.jsonl",
+        std::fs::copy(
+            up_home.events_path(None, Harness::Codex, "u-worker"),
+            up_home.events_path(None, Harness::Codex, &v3_worker_id),
+        )
+        .unwrap();
+        let mut g_as_w = find(&up_home, "codex/u-worker").unwrap().unwrap();
+        g_as_w.raw.origin = u_grand_origin.into();
+        g_as_w.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &up_home.meta_path(None, Harness::Codex, "u-worker"),
+            &g_as_w,
+        )
+        .unwrap();
+        for sid in [
+            "u-root".to_string(),
+            "dup".to_string(),
+            format!("dup-{}", &crate::util::sha256_hex(b"/aa/dup-a.jsonl")[..8]),
+            "fail-id".to_string(),
+            format!(
+                "fail-id-{}",
+                &crate::util::sha256_hex(b"/aa/fail-a.jsonl")[..8]
+            ),
         ] {
-            norm_state[origin]["version"] = serde_json::json!(3);
+            let mut m = find(&up_home, &format!("codex/{sid}")).unwrap().unwrap();
+            m.normalizer.version = 3;
+            crate::util::write_json_pretty(&up_home.meta_path(None, Harness::Codex, &sid), &m)
+                .unwrap();
         }
-        norm_state["/a/archived_sessions/rollout-grand.jsonl"]["session"] =
-            serde_json::json!("cx-worker");
-        crate::util::write_json_pretty(&state_path, &norm_state).unwrap();
-
-        crate::normalize::normalize(&home, false).unwrap();
-        let upgraded_keys = crate::normalize::read_session_list(&home)
+        let up_state_path = up_home.state_dir().join("normalize.json");
+        let mut up_state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&up_state_path).unwrap()).unwrap();
+        for origin in [
+            u_root_origin,
+            u_worker_origin,
+            u_grand_origin,
+            "/zz/dup-z.jsonl",
+            "/aa/dup-a.jsonl",
+            "/zz/fail-z.jsonl",
+            "/aa/fail-a.jsonl",
+        ] {
+            up_state[origin]["version"] = serde_json::json!(3);
+        }
+        up_state[u_worker_origin]["session"] = serde_json::json!(v3_worker_id);
+        up_state[u_grand_origin]["session"] = serde_json::json!("u-worker");
+        crate::util::write_json_pretty(&up_state_path, &up_state).unwrap();
+        let fail_z_blob = Archive::open(&up_home)
             .unwrap()
-            .into_iter()
-            .filter(|m| m.harness == Harness::Codex)
-            .map(|m| m.key())
-            .collect::<std::collections::BTreeSet<_>>();
+            .blob_path(&fail_z_rec.unwrap().capture_hash);
+        std::fs::remove_file(fail_z_blob).unwrap();
+
+        // Run v4 upgrade normalize.
+        crate::normalize::normalize(&up_home, false).unwrap();
+
+        // (a) 3-level Codex tree lands on canonical unsuffixed keys with intact lineage.
         assert_eq!(
-            upgraded_keys,
-            std::collections::BTreeSet::from([
-                "codex/cx-grand".to_string(),
-                "codex/cx-root".to_string(),
-                "codex/cx-worker".to_string(),
-            ])
+            find(&up_home, "codex/u-root").unwrap().unwrap().raw.origin,
+            u_root_origin
+        );
+        assert_eq!(
+            find(&up_home, "codex/u-worker")
+                .unwrap()
+                .unwrap()
+                .raw
+                .origin,
+            u_worker_origin
+        );
+        assert_eq!(
+            find(&up_home, "codex/u-grand").unwrap().unwrap().raw.origin,
+            u_grand_origin
+        );
+        assert!(
+            find(&up_home, &format!("codex/{v3_worker_id}"))
+                .unwrap()
+                .is_none()
+        );
+
+        // (b) Incumbent `zz/dup-z.jsonl` keeps `codex/dup`; `aa/dup-a.jsonl` keeps its suffixed key.
+        assert_eq!(
+            find(&up_home, "codex/dup").unwrap().unwrap().raw.origin,
+            "/zz/dup-z.jsonl"
+        );
+        let dup_a_key = format!(
+            "codex/dup-{}",
+            &crate::util::sha256_hex(b"/aa/dup-a.jsonl")[..8]
+        );
+        assert_eq!(
+            find(&up_home, &dup_a_key).unwrap().unwrap().raw.origin,
+            "/aa/dup-a.jsonl"
+        );
+
+        // (c) Failed incumbent `zz/fail-z.jsonl` keeps `codex/fail-id`; `aa/fail-a.jsonl` stays
+        // suffixed so neither session is lost.
+        assert_eq!(
+            find(&up_home, "codex/fail-id").unwrap().unwrap().raw.origin,
+            "/zz/fail-z.jsonl"
+        );
+        let fail_a_key = format!(
+            "codex/fail-id-{}",
+            &crate::util::sha256_hex(b"/aa/fail-a.jsonl")[..8]
+        );
+        assert_eq!(
+            find(&up_home, &fail_a_key).unwrap().unwrap().raw.origin,
+            "/aa/fail-a.jsonl"
         );
     }
 }
