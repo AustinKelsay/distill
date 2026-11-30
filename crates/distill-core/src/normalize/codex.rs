@@ -168,19 +168,31 @@ pub fn parse_reader(reader: impl BufRead) -> Result<Parsed> {
         let at = ts(&v);
         match ty {
             "session_meta" => {
-                out.session_id = p.get("id").and_then(Value::as_str).map(str::to_string);
-                out.cwd = p.get("cwd").and_then(Value::as_str).map(str::to_string);
-                out.harness_version = p
-                    .get("cli_version")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                if let Some(b) = p.pointer("/git/branch").and_then(Value::as_str) {
+                // Subagent rollouts can emit a second `session_meta` carrying the parent's fork
+                // context; keep the rollout's own (first) metadata rather than letting it be
+                // overwritten.
+                if out.session_id.is_none() {
+                    out.session_id = p.get("id").and_then(Value::as_str).map(str::to_string);
+                }
+                if out.cwd.is_none() {
+                    out.cwd = p.get("cwd").and_then(Value::as_str).map(str::to_string);
+                }
+                if out.harness_version.is_none() {
+                    out.harness_version = p
+                        .get("cli_version")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                if out.git_branch.is_none()
+                    && let Some(b) = p.pointer("/git/branch").and_then(Value::as_str)
+                {
                     out.git_branch = Some(b.to_string());
                 }
-                if let Some(parent) = p
-                    .pointer("/source/subagent/thread_spawn/parent_thread_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                if out.parent_session.is_none()
+                    && let Some(parent) = p
+                        .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                 {
                     out.parent_session = Some(parent.to_string());
                 }
@@ -682,11 +694,20 @@ mod tests {
 {"timestamp":"2026-11-03T08:30:54Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
         assert_eq!(parse(root.as_bytes()).unwrap().parent_session, None);
 
-        let sub = r#"{"timestamp":"2026-11-03T08:31:00Z","type":"session_meta","payload":{"id":"child-1","cwd":"/r","cli_version":"0.169.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-1"}}}}}
+        let sub = r#"{"timestamp":"2026-11-03T08:31:00Z","type":"session_meta","payload":{"id":"child-1","cwd":"/r/child","cli_version":"0.169.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-1"}}}}}
+{"timestamp":"2026-11-03T08:31:00Z","type":"session_meta","payload":{"id":"parent-1","cwd":"/r/parent","cli_version":"0.168.0"}}
 {"timestamp":"2026-11-03T08:31:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"work"}]}}"#;
-        assert_eq!(
-            parse(sub.as_bytes()).unwrap().parent_session.as_deref(),
-            Some("parent-1")
-        );
+        let parsed_sub = parse(sub.as_bytes()).unwrap();
+        assert_eq!(parsed_sub.session_id.as_deref(), Some("child-1"));
+        assert_eq!(parsed_sub.parent_session.as_deref(), Some("parent-1"));
+        assert_eq!(parsed_sub.cwd.as_deref(), Some("/r/child"));
+        assert_eq!(parsed_sub.harness_version.as_deref(), Some("0.169.0"));
+
+        let grandchild = r#"{"timestamp":"2026-11-03T08:32:00Z","type":"session_meta","payload":{"id":"grand-1","cwd":"/r/grand","cli_version":"0.169.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"child-1"}}}}}
+{"timestamp":"2026-11-03T08:32:00Z","type":"session_meta","payload":{"id":"child-1","cwd":"/r/child","cli_version":"0.169.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-1"}}}}}
+{"timestamp":"2026-11-03T08:32:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"deep"}]}}"#;
+        let parsed_grand = parse(grandchild.as_bytes()).unwrap();
+        assert_eq!(parsed_grand.session_id.as_deref(), Some("grand-1"));
+        assert_eq!(parsed_grand.parent_session.as_deref(), Some("child-1"));
     }
 }

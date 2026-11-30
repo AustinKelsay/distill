@@ -92,9 +92,9 @@ fn serve(
         std::collections::HashMap::new()
     };
     let visible = |k: &str| {
-        by_key.get(k).is_some_and(|m| {
-            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
-        })
+        by_key
+            .get(k)
+            .is_some_and(|m| filter.is_visible(m, &originals))
     };
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(&config);

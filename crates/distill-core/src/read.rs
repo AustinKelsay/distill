@@ -3485,27 +3485,41 @@ mod tests {
         );
         assert!(range_err.is_err());
 
-        // 6. Native Codex rollouts with `source.subagent.thread_spawn.parent_thread_id` link into
-        // session trees end-to-end.
+        // 6. Native Codex rollouts with `source.subagent.thread_spawn.parent_thread_id` (including
+        // realistic two-`session_meta` forked rollouts where the child's origin sorts before its
+        // parent) link cleanly across 3 levels end-to-end.
         let codex_parent = r#"{"timestamp":"2026-11-10T13:00:00Z","type":"session_meta","payload":{"id":"cx-root","cwd":"/work/cx","cli_version":"0.170.0"}}
 {"timestamp":"2026-11-10T13:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"delegate work"}]}}
 "#;
         let codex_child = r#"{"timestamp":"2026-11-10T13:00:05Z","type":"session_meta","payload":{"id":"cx-worker","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root"}}}}}
+{"timestamp":"2026-11-10T13:00:05Z","type":"session_meta","payload":{"id":"cx-root","cwd":"/work/cx","cli_version":"0.170.0"}}
 {"timestamp":"2026-11-10T13:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"worker done"}]}}
 "#;
+        let codex_grand = r#"{"timestamp":"2026-11-10T13:00:10Z","type":"session_meta","payload":{"id":"cx-grand","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-worker"}}}}}
+{"timestamp":"2026-11-10T13:00:10Z","type":"session_meta","payload":{"id":"cx-worker","cwd":"/work/cx","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-root"}}}}}
+{"timestamp":"2026-11-10T13:00:11Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"nested worker done"}]}}
+"#;
         let mut a = Archive::open(&home).unwrap();
+        // Put child & grandchild under `/a/archived_sessions/` so they normalize before `/s/sessions/`.
         a.put(
             Harness::Codex,
-            "/s/codex/rollout-root.jsonl",
+            "/a/archived_sessions/rollout-grand.jsonl",
             "1",
-            codex_parent.as_bytes(),
+            codex_grand.as_bytes(),
         )
         .unwrap();
         a.put(
             Harness::Codex,
-            "/s/codex/rollout-worker.jsonl",
+            "/a/archived_sessions/rollout-worker.jsonl",
             "1",
             codex_child.as_bytes(),
+        )
+        .unwrap();
+        a.put(
+            Harness::Codex,
+            "/s/sessions/rollout-root.jsonl",
+            "1",
+            codex_parent.as_bytes(),
         )
         .unwrap();
         drop(a);
@@ -3547,14 +3561,20 @@ mod tests {
         .unwrap() else {
             panic!("expected Done");
         };
-        assert_eq!(cx_report.served, 2);
-        assert_eq!(cx_out[0].facts.child_count, 1);
+        assert_eq!(cx_report.served, 3);
+        assert_eq!(cx_out[0].facts.child_count, 2);
         let cx_kids = cx_out[0].children.as_ref().unwrap();
-        assert_eq!(cx_kids.len(), 1);
+        assert_eq!(cx_kids.len(), 2);
         assert_eq!(cx_kids[0].session, "codex/cx-worker");
         assert_eq!(cx_kids[0].facts.parent.as_deref(), Some("codex/cx-root"));
         assert_eq!(
             cx_kids[0].facts.started_from.as_deref(),
+            Some("codex/cx-root")
+        );
+        assert_eq!(cx_kids[1].session, "codex/cx-grand");
+        assert_eq!(cx_kids[1].facts.parent.as_deref(), Some("codex/cx-worker"));
+        assert_eq!(
+            cx_kids[1].facts.started_from.as_deref(),
             Some("codex/cx-root")
         );
     }

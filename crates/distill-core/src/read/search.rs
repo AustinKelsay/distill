@@ -282,9 +282,9 @@ fn serve(
     let roots = Roots::of(&all);
     let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
     let visible_child = |k: &str| {
-        by_key.get(k).is_some_and(|m| {
-            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
-        })
+        by_key
+            .get(k)
+            .is_some_and(|m| filter.is_visible(m, &originals))
     };
     let key = crate::findings::FingerprintKey::existing(home)
         .ok()

@@ -290,9 +290,9 @@ fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<Ma
     let roots = Roots::of(&all);
     let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
     let visible = |k: &str| {
-        by_key.get(k).is_some_and(|m| {
-            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
-        })
+        by_key
+            .get(k)
+            .is_some_and(|m| filter.is_visible(m, &originals))
     };
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(config);
@@ -364,9 +364,9 @@ fn serve(
     } = matching_sessions(home, &config, filter)?;
     let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
     let visible_child = |k: &str| {
-        by_key.get(k).is_some_and(|m| {
-            (filter.mirrors || !m.is_duplicate(&originals)) && (filter.steward || !m.steward)
-        })
+        by_key
+            .get(k)
+            .is_some_and(|m| filter.is_visible(m, &originals))
     };
     let total = matching.len() as u64;
     let (start, limit) = match page {
@@ -569,8 +569,12 @@ impl Filter {
                 let want = want.trim().to_lowercase();
                 want.is_empty() || m.tools.iter().any(|t| t.to_lowercase() == want)
             })
-            && (self.mirrors || !m.is_duplicate(originals))
-            && (self.steward || !m.steward)
+            && self.is_visible(m, originals)
+    }
+
+    /// Whether `m` is visible under this filter's mirror and steward flags.
+    pub(super) fn is_visible(&self, m: &SessionMeta, originals: &Originals) -> bool {
+        (self.mirrors || !m.is_duplicate(originals)) && (self.steward || !m.steward)
     }
 
     /// Whether `m` passes the session-tree filter (`top_level_only`), checking visibility so a
