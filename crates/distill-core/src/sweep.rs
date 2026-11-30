@@ -22,6 +22,8 @@ pub struct SweepReport {
     pub appended: u64,
     pub rewritten: u64,
     pub excluded: u64,
+    #[serde(default)]
+    pub vanished: u64,
     pub errors: Vec<String>,
     /// How many of the errors each harness had: its capture health for status.
     #[serde(default)]
@@ -35,7 +37,7 @@ impl SweepReport {
     }
     pub fn summary(&self) -> String {
         format!(
-            "Swept {}: {} new, {} grew, {} rewritten, {} unchanged{}{}",
+            "Swept {}: {} new, {} grew, {} rewritten, {} unchanged{}{}{}",
             crate::util::count(self.seen, "file"),
             self.new,
             self.appended,
@@ -43,6 +45,11 @@ impl SweepReport {
             self.unchanged,
             if self.excluded > 0 {
                 format!(", {} excluded", self.excluded)
+            } else {
+                String::new()
+            },
+            if self.vanished > 0 {
+                format!(", {} vanished", self.vanished)
             } else {
                 String::new()
             },
@@ -93,6 +100,15 @@ fn excluded(
 
 /// Sweep every enabled harness (or only `only`). The caller records the run.
 pub fn sweep(home: &Home, config: &Config, only: Option<Harness>) -> Result<SweepReport> {
+    sweep_with(home, config, only, |_| {})
+}
+
+fn sweep_with(
+    home: &Home,
+    config: &Config,
+    only: Option<Harness>,
+    mut after_discover: impl FnMut(&[Candidate]),
+) -> Result<SweepReport> {
     home.ensure()?;
     let _lock = home.lock_archive()?;
     // What a sweep or pull that died left half-written; it is never a capture.
@@ -115,6 +131,7 @@ pub fn sweep(home: &Home, config: &Config, only: Option<Harness>) -> Result<Swee
                 continue;
             }
         };
+        after_discover(&candidates);
         // T3 Code's native references, read once per database.
         let mut refs: HashMap<PathBuf, HashMap<String, Vec<u8>>> = HashMap::new();
         for c in candidates {
@@ -204,6 +221,15 @@ fn capture_native_refs(
     Ok(())
 }
 
+/// Open a discovered file, returning `None` when the harness removed it before open.
+fn open_or_vanished(path: &std::path::Path) -> Result<Option<fs::File>> {
+    match fs::File::open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn capture_one(
     home: &Home,
     config: &Config,
@@ -228,19 +254,22 @@ fn capture_one(
                 return Ok(());
             }
             let _ = home;
-            archive.put(*kind, &origin, &change_signal, fs::File::open(path)?)?
+            let Some(file) = open_or_vanished(path)? else {
+                report.vanished += 1;
+                return Ok(());
+            };
+            archive.put(*kind, &origin, &change_signal, file)?
         }
         Candidate::OpenCodeSpill { db, path, .. } => {
             if spill_excluded(config, db, path)? {
                 report.excluded += 1;
                 return Ok(());
             }
-            archive.put(
-                Harness::OpenCode,
-                &origin,
-                &change_signal,
-                fs::File::open(path)?,
-            )?
+            let Some(file) = open_or_vanished(path)? else {
+                report.vanished += 1;
+                return Ok(());
+            };
+            archive.put(Harness::OpenCode, &origin, &change_signal, file)?
         }
         Candidate::Sqlite { kind, path, .. } => {
             // Databases (Cursor chats, conversation stores, T3 Code's threads) don't say which
@@ -666,5 +695,142 @@ mod tests {
         );
         drop(held);
         t.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_file_removed_between_discovery_and_open_is_skipped_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ag = root.join("ag/brain/c1/.system_generated/logs");
+        std::fs::create_dir_all(&ag).unwrap();
+        let kept = ag.join("transcript_full.jsonl");
+        let gone = ag.join("ephemeral.jsonl");
+        std::fs::write(&kept, r#"{"type":"USER_INPUT","content":"hi"}"#).unwrap();
+        std::fs::write(&gone, r#"{"type":"TEMP","content":"bye"}"#).unwrap();
+
+        let home = Home::new(root.join("home"));
+        let mut config = Config {
+            harnesses: vec![],
+            ..Default::default()
+        };
+        let c = config.harness_mut(Harness::Antigravity);
+        c.enabled = true;
+        c.roots = vec![root.join("ag")];
+
+        let r = sweep_with(&home, &config, None, |candidates| {
+            assert_eq!(candidates.len(), 2, "{candidates:?}");
+            std::fs::remove_file(&gone).unwrap();
+        })
+        .unwrap();
+
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert!(r.errors_by_harness.is_empty(), "{r:?}");
+        assert_eq!((r.seen, r.new, r.vanished), (2, 1, 1), "{r:?}");
+        assert!(r.summary().contains("1 vanished"), "{}", r.summary());
+        assert!(!r.summary().contains("error"), "{}", r.summary());
+
+        let archive = Archive::open(&home).unwrap();
+        let kept_origin = kept.to_string_lossy().into_owned();
+        let gone_origin = gone.to_string_lossy().into_owned();
+        assert!(archive.latest().contains_key(&kept_origin));
+        assert!(!archive.latest().contains_key(&gone_origin));
+    }
+
+    #[test]
+    fn an_opencode_spill_removed_between_discovery_and_open_is_skipped_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("opencode");
+        let spill_dir = data.join(opencode::SPILL_DIR);
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let db = data.join("opencode.db");
+        rusqlite::Connection::open(&db).unwrap();
+        let kept = spill_dir.join("tool_0a1b2c3d4e5fSyntheticKeep");
+        let gone = spill_dir.join("tool_0a1b2c3d4e5fSyntheticGone");
+        std::fs::write(&kept, "kept spill").unwrap();
+        std::fs::write(&gone, "gone spill").unwrap();
+
+        let home = Home::new(dir.path().join("home"));
+        let mut config = Config {
+            harnesses: vec![],
+            ..Default::default()
+        };
+        let c = config.harness_mut(Harness::OpenCode);
+        c.enabled = true;
+        c.roots = vec![db];
+
+        let r = sweep_with(&home, &config, None, |candidates| {
+            assert_eq!(candidates.len(), 2, "{candidates:?}");
+            std::fs::remove_file(&gone).unwrap();
+        })
+        .unwrap();
+
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert!(r.errors_by_harness.is_empty(), "{r:?}");
+        assert_eq!((r.seen, r.new, r.vanished), (2, 1, 1), "{r:?}");
+
+        let archive = Archive::open(&home).unwrap();
+        let kept_origin = kept.to_string_lossy().into_owned();
+        let gone_origin = gone.to_string_lossy().into_owned();
+        assert!(archive.latest().contains_key(&kept_origin));
+        assert!(!archive.latest().contains_key(&gone_origin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_not_found_open_error_still_fails_the_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ag = root.join("ag/brain/c1/.system_generated/logs");
+        std::fs::create_dir_all(&ag).unwrap();
+        let locked = ag.join("transcript_full.jsonl");
+        std::fs::write(&locked, r#"{"type":"USER_INPUT","content":"hi"}"#).unwrap();
+
+        let home = Home::new(root.join("home"));
+        let mut config = Config {
+            harnesses: vec![],
+            ..Default::default()
+        };
+        let c = config.harness_mut(Harness::Antigravity);
+        c.enabled = true;
+        c.roots = vec![root.join("ag")];
+
+        let mut permission_enforced = false;
+        let r = sweep_with(&home, &config, None, |_| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            permission_enforced = std::fs::File::open(&locked).is_err();
+        })
+        .unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if !permission_enforced {
+            // Root / CAP_DAC_OVERRIDE can read mode-000 files regardless of permissions.
+            return;
+        }
+
+        assert_eq!(r.errors.len(), 1, "{r:?}");
+        assert_eq!(r.vanished, 0, "{r:?}");
+        assert_eq!(
+            r.errors_by_harness.get(&Harness::Antigravity),
+            Some(&1),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn older_sweep_reports_without_vanished_still_deserialize() {
+        let json = serde_json::json!({
+            "seen": 3,
+            "unchanged": 2,
+            "new": 1,
+            "appended": 0,
+            "rewritten": 0,
+            "excluded": 0,
+            "errors": [],
+            "bytes_written": 42
+        });
+        let r: SweepReport = serde_json::from_value(json).unwrap();
+        assert_eq!(r.vanished, 0);
+        assert!(!r.summary().contains("vanished"), "{}", r.summary());
     }
 }
