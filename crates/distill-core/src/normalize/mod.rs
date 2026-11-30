@@ -440,6 +440,7 @@ fn normalize_archive(
         false
     };
 
+    let mut pending_superseded_remove: Vec<(&String, &str)> = Vec::new();
     for (origin, rec) in archive.latest() {
         // Sidecars (tool-result files, attachments, settings, databases) stay in the archive
         // but are not sessions on their own.
@@ -455,16 +456,24 @@ fn normalize_archive(
         if let Some((winner, _)) = alias
             && winner != origin
         {
-            // Forget it, so it is parsed again if it ever becomes the newest. If an earlier run
-            // gave it a copy of its own (an `<id>-<hash>` session), that copy goes too.
-            if let Some(old) = state.remove(origin)
-                && let Some(id) = old.session
-                && id.ends_with(&format!(
-                    "-{}",
-                    &crate::util::sha256_hex(origin.as_bytes())[..8]
-                ))
-            {
-                let _ = std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &id));
+            // Forget it once its replacement succeeds (or immediately if it holds no unsuffixed
+            // session to clean up), so a failed replacement keeps the superseded origin's folder
+            // id in state until a later run succeeds. If an earlier run gave it a suffixed copy
+            // (`<id>-<hash>`), that copy goes right away.
+            let suffix = format!("-{}", &crate::util::sha256_hex(origin.as_bytes())[..8]);
+            match state.get(origin).and_then(|s| s.session.as_deref()) {
+                Some(id) if !id.ends_with(&suffix) => {
+                    pending_superseded_remove.push((origin, winner));
+                }
+                _ => {
+                    if let Some(old) = state.remove(origin)
+                        && let Some(id) = old.session
+                        && id.ends_with(&suffix)
+                    {
+                        let _ =
+                            std::fs::remove_dir_all(home.session_dir(machine, rec.harness, &id));
+                    }
+                }
             }
             report.superseded += 1;
             continue;
@@ -535,6 +544,11 @@ fn normalize_archive(
             break;
         }
         deferred = next;
+    }
+    for (origin, winner) in pending_superseded_remove {
+        if state.get(winner).is_some_and(|w| w.error.is_none()) {
+            state.remove(origin);
+        }
     }
     if let Some(dir) = state_path(home, machine).parent() {
         crate::util::create_dir_private(dir)?;

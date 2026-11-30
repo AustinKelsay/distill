@@ -526,7 +526,10 @@ pub struct StructuredFacts {
     /// Top-most ancestor session key in the archive when an agent started this session (#219).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_from: Option<String>,
-    /// Total descendant sessions in the archive under this session across all levels (#219).
+    /// Total visible descendant sessions in the archive under this session across all levels
+    /// (#219). Excludes hidden steward descendants for a non-steward root, while including
+    /// visible descendants that may later be withheld on `--with-children` when scans are not
+    /// current.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub child_count: u64,
     pub counts: Counts,
@@ -3822,6 +3825,70 @@ mod tests {
             find(&up_home, &format!("codex/{v3_mv_root_id}"))
                 .unwrap()
                 .is_none()
+        );
+
+        // (e) A moved Codex alias that fails to parse on the first v4 run keeps the superseded
+        // origin's cleanup pending in state until the replacement succeeds on a later run.
+        let rec_tmp = tempfile::tempdir().unwrap();
+        let rec_home = Home::new(rec_tmp.path().join("home"));
+        rec_home.ensure().unwrap();
+        let rec_old = "/s/sessions/rollout-rec-worker.jsonl";
+        let rec_new = "/s/archived_sessions/rollout-rec-worker.jsonl";
+        let rec_worker = r#"{"timestamp":"2026-11-10T14:04:05Z","type":"session_meta","payload":{"id":"rec-worker","cwd":"/work/u","cli_version":"0.170.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"rec-root"}}}}}
+{"timestamp":"2026-11-10T14:04:05Z","type":"session_meta","payload":{"id":"rec-root","cwd":"/work/u","cli_version":"0.170.0"}}
+{"timestamp":"2026-11-10T14:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"rec worker"}]}}
+"#;
+        let mut ra = Archive::open(&rec_home).unwrap();
+        ra.put(Harness::Codex, rec_old, "1", rec_worker.as_bytes())
+            .unwrap();
+        drop(ra);
+        crate::normalize::normalize(&rec_home, false).unwrap();
+        // Simulate v3 state where `rec_old` wrote `codex/rec-root` (unsuffixed).
+        let mut rec_v3_meta = find(&rec_home, "codex/rec-worker").unwrap().unwrap();
+        rec_v3_meta.session_id = "rec-root".into();
+        rec_v3_meta.normalizer.version = 3;
+        crate::util::write_json_pretty(
+            &rec_home.meta_path(None, Harness::Codex, "rec-root"),
+            &rec_v3_meta,
+        )
+        .unwrap();
+        std::fs::copy(
+            rec_home.events_path(None, Harness::Codex, "rec-worker"),
+            rec_home.events_path(None, Harness::Codex, "rec-root"),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(rec_home.session_dir(None, Harness::Codex, "rec-worker")).unwrap();
+        let rec_state_path = rec_home.state_dir().join("normalize.json");
+        let mut rec_state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_state_path).unwrap()).unwrap();
+        rec_state[rec_old]["version"] = serde_json::json!(3);
+        rec_state[rec_old]["session"] = serde_json::json!("rec-root");
+        crate::util::write_json_pretty(&rec_state_path, &rec_state).unwrap();
+        // Capture `rec_new`, then temporarily remove its blob so run 1 fails.
+        let mut ra = Archive::open(&rec_home).unwrap();
+        let rec_new_rec = ra
+            .put(Harness::Codex, rec_new, "2", rec_worker.as_bytes())
+            .unwrap()
+            .unwrap();
+        let rec_new_blob = ra.blob_path(&rec_new_rec.capture_hash);
+        drop(ra);
+        let saved_blob = std::fs::read(&rec_new_blob).unwrap();
+        std::fs::remove_file(&rec_new_blob).unwrap();
+        crate::normalize::normalize(&rec_home, false).unwrap();
+        // Run 1 failed: stale `codex/rec-root` is preserved so the session is not lost.
+        assert!(find(&rec_home, "codex/rec-root").unwrap().is_some());
+        assert!(find(&rec_home, "codex/rec-worker").unwrap().is_none());
+        // Restore the blob and run v4 normalize again: `rec_new` succeeds and releases `rec-root`.
+        std::fs::write(&rec_new_blob, &saved_blob).unwrap();
+        crate::normalize::normalize(&rec_home, false).unwrap();
+        assert!(find(&rec_home, "codex/rec-root").unwrap().is_none());
+        assert_eq!(
+            find(&rec_home, "codex/rec-worker")
+                .unwrap()
+                .unwrap()
+                .raw
+                .origin,
+            rec_new
         );
     }
 }

@@ -114,6 +114,9 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             }
         }
         Format::Jsonl => {
+            if has_range && a.with_children {
+                bail!("--from and --to cannot be combined with --with-children");
+            }
             let mut keys = a.sessions;
             if a.stdin {
                 let stdin = std::io::stdin();
@@ -129,9 +132,6 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             }
             if has_range && keys.len() != 1 {
                 bail!("--from and --to apply to a single session only");
-            }
-            if has_range && a.with_children {
-                bail!("--from and --to cannot be combined with --with-children");
             }
             let stdout = std::io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
