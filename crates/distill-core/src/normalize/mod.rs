@@ -35,7 +35,8 @@ pub fn parser_version(kind: Harness) -> Option<u32> {
         Harness::ClaudeCode => Some(3),
         // 2: agent messages, tool searches and image generations are events.
         // 3: compaction seams, stop reasons and token usage on events.
-        // 4: native subagent parent thread ids (`source.subagent.thread_spawn.parent_thread_id`).
+        // 4: first `session_meta` wins (fixes forked rollout ids) and parses native subagent
+        //    `source.subagent.thread_spawn.parent_thread_id`.
         Harness::Codex => Some(4),
         // 2: a spilled tool output's tool result holds the full output.
         // 3: compaction seams, stop reasons and token usage on events.
@@ -518,9 +519,12 @@ fn normalize_one(
         .clone()
         .or_else(|| fallback_id(&rec.origin))
         .unwrap_or_else(|| rec.capture_hash[..16].to_string());
-    // Two captures can claim one session id (a copied or forked file). Keep both.
+    // Two captures can claim one session id (a copied or forked file). Keep both — unless the
+    // existing folder was written by an older parser version (it is about to be re-parsed in this
+    // pass and may release the id).
     if let Ok(Some(existing)) = find(home, machine, rec.harness, &session_id)
         && existing.raw.origin != rec.origin
+        && existing.normalizer.version == version
         && !(rec.harness == Harness::Codex
             && codex_file(&existing.raw.origin) == codex_file(&rec.origin))
     {

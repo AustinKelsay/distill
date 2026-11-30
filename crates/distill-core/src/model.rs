@@ -396,9 +396,9 @@ pub struct Roots {
     roots: std::collections::HashMap<String, String>,
     unknown: std::collections::HashSet<String>,
     children: std::collections::HashMap<String, Vec<String>>,
-    /// Duplicate mirror key -> canonical archived native original key, so explicitly reading or
-    /// listing a duplicate mirror still expands its delegated subtree.
-    native_of: std::collections::HashMap<String, String>,
+    /// Duplicate mirror key -> archived native original keys (sorted chronologically), so
+    /// explicitly reading or listing a duplicate mirror still expands all of its native subtrees.
+    native_of: std::collections::HashMap<String, Vec<String>>,
     /// Global chronological rank (parsed RFC 3339 instant ascending, tie-broken by key; unparsable
     /// strings after valid instants) for deterministic sibling ordering even after visibility
     /// promotion through hidden intermediate nodes.
@@ -414,21 +414,26 @@ impl Roots {
             by_id.entry(m.session_id.as_str()).or_default().push(m);
             by_key.insert(m.key(), m);
         }
+        let parsed_ts: HashMap<&str, Option<chrono::DateTime<chrono::FixedOffset>>> = by_key
+            .iter()
+            .map(|(k, m)| (k.as_str(), m.started_at.as_deref().and_then(ts)))
+            .collect();
         let originals = Originals::of(metas);
         let cmp_chronological = |a: &str, b: &str| {
-            let ta = by_key.get(a).and_then(|m| m.started_at.as_deref());
-            let tb = by_key.get(b).and_then(|m| m.started_at.as_deref());
-            let pa = ta.and_then(ts);
-            let pb = tb.and_then(ts);
+            let pa = parsed_ts.get(a).copied().flatten();
+            let pb = parsed_ts.get(b).copied().flatten();
             match (pa, pb) {
                 (Some(ia), Some(ib)) => ia.cmp(&ib).then_with(|| a.cmp(b)),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => ta
-                    .is_none()
-                    .cmp(&tb.is_none())
-                    .then_with(|| ta.cmp(&tb))
-                    .then_with(|| a.cmp(b)),
+                (None, None) => {
+                    let ta = by_key.get(a).and_then(|m| m.started_at.as_deref());
+                    let tb = by_key.get(b).and_then(|m| m.started_at.as_deref());
+                    ta.is_none()
+                        .cmp(&tb.is_none())
+                        .then_with(|| ta.cmp(&tb))
+                        .then_with(|| a.cmp(b))
+                }
             }
         };
         // A parent is named by its key, or by its id: one of the same harness wins. Hermes keeps
@@ -495,11 +500,12 @@ impl Roots {
                 parent.entry(m.key()).or_insert(p);
             }
         }
-        // When a duplicate mirror has an archived native original (for example, a T3 Code thread
-        // mirroring a Codex session whose delegated tasks name the T3 thread as parent), re-home
-        // its children onto its canonical native original so hiding duplicate mirrors never
-        // strands delegated subtrees.
-        let mut native_of: HashMap<String, String> = HashMap::new();
+        // When a duplicate mirror has archived native originals (for example, a T3 Code thread
+        // mirroring Codex/Claude sessions whose delegated tasks name the T3 thread as parent),
+        // re-home its children onto its earliest native original so hiding duplicate mirrors never
+        // strands delegated subtrees, while retaining all archived originals for explicit mirror
+        // expansion.
+        let mut native_of: HashMap<String, Vec<String>> = HashMap::new();
         for m in metas.iter().filter(|m| m.is_duplicate(&originals)) {
             let m_key = m.key();
             let mut candidates: Vec<&str> = m
@@ -509,13 +515,15 @@ impl Roots {
                 .filter(|r| *r != m_key && by_key.get(*r).is_some_and(|orig| !orig.mirror))
                 .collect();
             candidates.sort_by(|a, b| cmp_chronological(a, b));
-            if let Some(orig) = candidates.first() {
-                native_of.insert(m_key, (*orig).to_string());
+            candidates.dedup();
+            if !candidates.is_empty() {
+                native_of.insert(m_key, candidates.into_iter().map(str::to_string).collect());
             }
         }
         let mut drop_self = Vec::new();
         for (child, p) in &mut parent {
-            if let Some(orig) = native_of.get(p) {
+            if let Some(origs) = native_of.get(p) {
+                let orig = &origs[0];
                 if orig == child {
                     drop_self.push(child.clone());
                 } else {
@@ -697,43 +705,51 @@ impl Roots {
     /// intermediate nodes such as duplicate mirrors or hidden steward sessions do not hide their
     /// descendants and deep chains cannot overflow the stack), sorting each visible sibling group
     /// chronologically after visibility promotion, and resolving a requested duplicate-mirror root
-    /// through its canonical native original so explicit mirror reads still include delegated work.
+    /// through all of its archived native originals so explicit mirror reads still include
+    /// delegated work across provider switches.
     pub fn descendants_matching<'a>(
         &'a self,
         key: &str,
         include: impl Fn(&str) -> bool,
     ) -> Vec<&'a str> {
-        let start_key = self.native_of.get(key).map(String::as_str).unwrap_or(key);
-        let Some((root, _)) = self.children.get_key_value(start_key) else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
         let mut visited: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
-        visited.insert(root.as_str());
-        if let Some((mirror_key, _)) = self.native_of.get_key_value(key) {
-            visited.insert(mirror_key.as_str());
-        }
         let mut stack: Vec<&'a str> = Vec::new();
-        self.push_visible_children(root.as_str(), &include, &mut visited, &mut stack);
+        if let Some((mirror_key, origs)) = self.native_of.get_key_value(key) {
+            visited.insert(mirror_key.as_str());
+            let mut roots: Vec<&'a str> = Vec::with_capacity(origs.len());
+            for orig in origs {
+                visited.insert(orig.as_str());
+                roots.push(orig.as_str());
+            }
+            self.push_visible_children_of(&roots, &include, &mut visited, &mut stack);
+        } else if let Some((root, _)) = self.children.get_key_value(key) {
+            visited.insert(root.as_str());
+            self.push_visible_children_of(&[root.as_str()], &include, &mut visited, &mut stack);
+        } else {
+            return Vec::new();
+        }
         while let Some(k) = stack.pop() {
             out.push(k);
-            self.push_visible_children(k, &include, &mut visited, &mut stack);
+            self.push_visible_children_of(&[k], &include, &mut visited, &mut stack);
         }
         out
     }
 
-    fn push_visible_children<'a>(
+    fn push_visible_children_of<'a>(
         &'a self,
-        at: &str,
+        parents: &[&'a str],
         include: &impl Fn(&str) -> bool,
         visited: &mut std::collections::HashSet<&'a str>,
         stack: &mut Vec<&'a str>,
     ) {
-        let Some(kids) = self.children.get(at) else {
-            return;
-        };
         let mut direct_visible: Vec<&'a str> = Vec::new();
-        let mut hidden_queue: Vec<&'a str> = kids.iter().map(String::as_str).collect();
+        let mut hidden_queue: Vec<&'a str> = Vec::new();
+        for &at in parents {
+            if let Some(kids) = self.children.get(at) {
+                hidden_queue.extend(kids.iter().map(String::as_str));
+            }
+        }
         while let Some(k) = hidden_queue.pop() {
             if !visited.insert(k) {
                 continue;
@@ -1493,6 +1509,41 @@ mod tests {
                 "claude-code/late",
             ]
         );
+
+        // 2b. Provider-switched duplicate mirror spanning two archived natives expands both
+        // native subtrees in chronological order when read explicitly.
+        let p_codex = with_start(session("codex", "p-cx", ""), Some("2026-11-10T14:00:00Z"));
+        let p_claude = with_start(
+            session("claude-code", "p-cl", ""),
+            Some("2026-11-10T14:05:00Z"),
+        );
+        let p_mirror = with_start(
+            session(
+                "t3code",
+                "p-t3",
+                r#","mirror":true,"mirror_of":["codex","claude-code"],"mirror_refs":["codex/p-cx","claude-code/p-cl"]"#,
+            ),
+            Some("2026-11-10T14:00:00Z"),
+        );
+        let p_cx_kid = with_start(
+            session("codex", "p-cx-kid", r#","parent_session":"p-cx""#),
+            Some("2026-11-10T14:01:00Z"),
+        );
+        let p_cl_kid = with_start(
+            session("claude-code", "p-cl-kid", r#","parent_session":"p-cl""#),
+            Some("2026-11-10T14:06:00Z"),
+        );
+        let p_metas = vec![p_codex, p_claude, p_mirror, p_cx_kid, p_cl_kid];
+        let p_orig = Originals::of(&p_metas);
+        let p_roots = Roots::of(&p_metas);
+        let p_by_key: std::collections::HashMap<String, &SessionMeta> =
+            p_metas.iter().map(|m| (m.key(), m)).collect();
+        let p_vis = |k: &str| p_by_key.get(k).is_some_and(|m| !m.is_duplicate(&p_orig));
+        assert_eq!(
+            p_roots.descendants_matching("t3code/p-t3", p_vis),
+            vec!["codex/p-cx-kid", "claude-code/p-cl-kid"]
+        );
+        assert_eq!(p_roots.child_count("t3code/p-t3", p_vis), 2);
 
         // 3. Hidden steward parent promotes its visible child to top-level.
         assert!(roots.is_top_level_visible("claude-code/under-stew", default_visible));

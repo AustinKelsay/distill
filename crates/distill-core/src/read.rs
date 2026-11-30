@@ -3577,5 +3577,45 @@ mod tests {
             cx_kids[1].facts.started_from.as_deref(),
             Some("codex/cx-root")
         );
+
+        // 7. Upgrading from an older parser version (v3 -> v4) where a grandchild previously
+        // occupied `codex/cx-worker` reconciles key ownership cleanly without collision suffixes.
+        let mut stale_meta = find(&home, "codex/cx-worker").unwrap().unwrap();
+        stale_meta.normalizer.version = 3;
+        stale_meta.raw.origin = "/a/archived_sessions/rollout-grand.jsonl".into();
+        crate::util::write_json_pretty(
+            &home.meta_path(None, Harness::Codex, "cx-worker"),
+            &stale_meta,
+        )
+        .unwrap();
+        let state_path = home.state_dir().join("normalize.json");
+        let mut norm_state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        for origin in [
+            "/a/archived_sessions/rollout-grand.jsonl",
+            "/a/archived_sessions/rollout-worker.jsonl",
+            "/s/sessions/rollout-root.jsonl",
+        ] {
+            norm_state[origin]["version"] = serde_json::json!(3);
+        }
+        norm_state["/a/archived_sessions/rollout-grand.jsonl"]["session"] =
+            serde_json::json!("cx-worker");
+        crate::util::write_json_pretty(&state_path, &norm_state).unwrap();
+
+        crate::normalize::normalize(&home, false).unwrap();
+        let upgraded_keys = crate::normalize::read_session_list(&home)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.harness == Harness::Codex)
+            .map(|m| m.key())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            upgraded_keys,
+            std::collections::BTreeSet::from([
+                "codex/cx-grand".to_string(),
+                "codex/cx-root".to_string(),
+                "codex/cx-worker".to_string(),
+            ])
+        );
     }
 }
