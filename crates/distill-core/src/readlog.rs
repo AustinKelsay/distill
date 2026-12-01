@@ -386,14 +386,14 @@ pub fn find(home: &Home, filter: &LogFilter, limit: usize) -> Result<Vec<ReadEnt
 }
 
 /// What left this machine over the last day and the last 7 days, by where it went (issue #162):
-/// from the read log, each model at a provider other than Ollama on this machine that was served
-/// something (a model Ollama serves from a cloud reads as `ollama-cloud`, as the trust check
-/// places it), and from the backup log, each backup target. Counts only, never what was read.
+/// from the read log, each reader at a remote provider that was served something (a model Ollama
+/// serves from a cloud reads as `ollama-cloud`, as the trust check places it), and from the backup
+/// log, each backup target. Counts only, never what was read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Left {
     /// Where text went, most in the last 7 days first.
     pub places: Vec<Place>,
-    /// What stayed on this machine: reads by the owner, DISTILL itself and models in Ollama.
+    /// What stayed on this machine: reads by the owner, DISTILL itself and local providers.
     pub here: Spans,
     /// The read log has been edited ([`edited`]), so these counts may be short.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -448,10 +448,15 @@ pub struct Sent {
     pub bytes: u64,
 }
 
-/// [`Left`] as of `now`. A read by a model in Ollama counts where its line says Ollama served it
-/// from; a line from before that was logged is judged by `stored_here`, whether Ollama has the
-/// model on this machine now (one it hasn't, it serves from a cloud).
-pub fn left(home: &Home, now: DateTime<Utc>, stored_here: &dyn Fn(&str) -> bool) -> Result<Left> {
+/// [`Left`] as of `now`. Reads by any local provider in `trust` stay on this machine; a read by
+/// Ollama counts where its line says Ollama served it from, or for an older line by `stored_here`,
+/// whether Ollama has the model on this machine now (one it hasn't, it serves from a cloud).
+pub fn left(
+    home: &Home,
+    now: DateTime<Utc>,
+    trust: &Trust,
+    stored_here: &dyn Fn(&str) -> bool,
+) -> Result<Left> {
     use std::collections::{BTreeMap, BTreeSet};
     let (day, week) = (
         now - chrono::Duration::days(1),
@@ -516,6 +521,8 @@ pub fn left(home: &Home, now: DateTime<Utc>, stored_here: &dyn Fn(&str) -> bool)
                     } else {
                         p.clear();
                     }
+                } else if trust.is_local(&p) {
+                    p.clear();
                 }
                 if p.is_empty() {
                     &mut here
@@ -988,15 +995,32 @@ mod tests {
             .unwrap();
         }
 
+        // Built-in `local` and owner-declared local providers also stay on this machine.
+        put(
+            5,
+            Reader::model(Some("local"), None),
+            Some("codex/b"),
+            served(),
+        );
+        put(
+            5,
+            Reader::model(Some("lmstudio"), Some("qwen3")),
+            Some("codex/b"),
+            served(),
+        );
+
         let sent = |times, sessions, listed, bytes| Sent {
             times,
             sessions,
             listed,
             bytes,
         };
+        let mut cfg = crate::config::Config::default();
+        crate::trust::add_local(&mut cfg, "lmstudio").unwrap();
+        let trust = Trust::new(&cfg);
         // What Ollama has now is the other way round from when the reads were logged: the lines
         // that say where Ollama served them from go by that, an older line by what it has now.
-        let got = left(&home, now, &|m| m == "big:cloud").unwrap();
+        let got = left(&home, now, &trust, &|m| m == "big:cloud").unwrap();
         let places: Vec<(&str, PlaceKind, Sent, Sent)> = got
             .places
             .iter()
@@ -1044,10 +1068,10 @@ mod tests {
         assert_eq!(
             got.here,
             Spans {
-                day: sent(4, 1, 0, 0),
-                week: sent(4, 1, 0, 0)
+                day: sent(6, 1, 0, 0),
+                week: sent(6, 1, 0, 0)
             },
-            "Ollama on this machine, the owner, DISTILL itself and the embedding build"
+            "Ollama on this machine, built-in local, owner-declared local provider, the owner, DISTILL itself and the embedding build"
         );
         assert!(!got.maybe_short);
     }
@@ -1080,7 +1104,8 @@ mod tests {
             )
             .unwrap();
         }
-        let got = left(&home, now, &|_| true).unwrap();
+        let trust = Trust::new(&crate::config::Config::default());
+        let got = left(&home, now, &trust, &|_| true).unwrap();
         let [hub] = &got.places[..] else {
             panic!("{:?}", got.places)
         };
@@ -1278,7 +1303,8 @@ mod tests {
             },
         )
         .unwrap();
-        let report = left(&home, now, &|_| true).unwrap();
+        let trust = Trust::new(&crate::config::Config::default());
+        let report = left(&home, now, &trust, &|_| true).unwrap();
         assert_eq!(report.here.day.times, 0);
         assert_eq!(report.here.day.sessions, 0);
 
@@ -1299,7 +1325,7 @@ mod tests {
             },
         )
         .unwrap();
-        let report = left(&home, now, &|_| true).unwrap();
+        let report = left(&home, now, &trust, &|_| true).unwrap();
         assert_eq!(report.here.day.times, 1);
         assert_eq!(report.here.day.sessions, 2);
     }

@@ -82,20 +82,39 @@ fn providers_are_listed_added_trusted_and_unmarked() {
     let m = Machine::new();
     m.ok(&["init"]);
 
-    // With no local runtime installed, it says so; ollama is still trusted.
+    // With no Ollama installed or configured, built-in `local` is listed and Ollama stays hidden.
     let out = m.ok(&["providers"]);
-    let ollama = out.lines().find(|l| l.starts_with("ollama ")).unwrap();
+    let local = out.lines().find(|l| l.starts_with("local ")).unwrap();
     assert!(
-        ollama.contains("local") && ollama.contains("trusted"),
+        local.contains("local") && local.contains("trusted"),
         "{out}"
     );
-    assert!(out.contains("not installed"), "{out}");
+    assert!(!out.contains("ollama"), "{out}");
+    let l = m.json(&["providers"]);
+    assert_eq!(row(&l, "local")["kind"], "local");
+    assert_eq!(row(&l, "local")["trusted"], true);
+    assert!(
+        l["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "ollama" && p["name"] != "ollama-cloud"),
+        "{l}"
+    );
+
+    // Trusting built-in ollama-cloud explicitly surfaces Ollama and its cloud in the listing.
+    m.ok(&["providers", "trust", "ollama-cloud"]);
     let l = m.json(&["providers"]);
     assert_eq!(row(&l, "ollama")["kind"], "local");
     assert_eq!(row(&l, "ollama")["trusted"], true);
     assert_eq!(row(&l, "ollama")["runtime"]["state"], "not_installed");
     assert_eq!(row(&l, "ollama-cloud")["kind"], "remote");
-    assert_eq!(row(&l, "ollama-cloud")["trusted"], false);
+    assert_eq!(row(&l, "ollama-cloud")["trusted"], true);
+    m.ok(&["providers", "untrust", "ollama-cloud"]);
+    assert_eq!(
+        row(&m.json(&["providers"]), "ollama-cloud")["trusted"],
+        false
+    );
 
     // Add a remote provider: listed, untrusted.
     m.ok(&["providers", "add", "example-cloud"]);
@@ -140,17 +159,19 @@ fn providers_are_listed_added_trusted_and_unmarked() {
 }
 
 #[test]
-fn an_ignored_local_provider_is_warned_about() {
+fn an_owner_declared_local_provider_is_listed_and_trusted() {
     let m = Machine::new();
     m.ok(&["init"]);
     let cfg =
-        m.config() + "\n[[providers]]\nname = \"llama-box\"\nkind = \"local\"\ntrusted = true\n";
+        m.config() + "\n[[providers]]\nname = \"llama-box\"\nkind = \"local\"\ntrusted = false\n";
     fs::write(m.home.join("config.toml"), cfg).unwrap();
     let (ok, out, err) = m.run(&["providers"]);
     assert!(ok, "{err}");
-    assert!(!out.contains("llama-box"), "{out}");
-    assert!(
-        err.contains("llama-box") && err.contains("ignored"),
-        "{err}"
-    );
+    assert!(out.contains("llama-box"), "{out}");
+    assert!(err.is_empty(), "{err}");
+    let l = m.json(&["providers"]);
+    assert_eq!(row(&l, "llama-box")["kind"], "local");
+    assert_eq!(row(&l, "llama-box")["trusted"], true);
+    let (ok, _, err) = m.run(&["providers", "untrust", "llama-box"]);
+    assert!(!ok && err.contains("always trusted"), "{err}");
 }

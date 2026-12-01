@@ -333,8 +333,13 @@ pub fn status(home: &Home) -> Result<Status> {
             message: message.clone(),
         });
     }
+    let trust = config
+        .as_ref()
+        .map(crate::trust::Trust::new)
+        .unwrap_or_else(|| crate::trust::Trust::new(&Config::default()));
     let ollama = crate::runtime::LocalRuntime::ollama();
-    let mut left = crate::readlog::left(home, chrono::Utc::now(), &|m| ollama.stored_here(m))?;
+    let mut left =
+        crate::readlog::left(home, chrono::Utc::now(), &trust, &|m| ollama.stored_here(m))?;
     left.maybe_short = edited.is_some();
 
     let exposure = exposure::check(home);

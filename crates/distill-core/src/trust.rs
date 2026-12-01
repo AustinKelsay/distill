@@ -8,7 +8,10 @@ use crate::config::{Config, ProviderConfig, ProviderKind};
 use crate::home::Home;
 use crate::runtime::{LocalRuntime, RuntimeState};
 
-/// The local runtime, built in and always trusted. In this version the only local provider.
+/// Built-in local provider for local programs on this machine, always trusted (ADR 0012).
+pub const LOCAL: &str = "local";
+/// Built-in local provider for Ollama on this machine, always trusted for models whose weights
+/// are stored here.
 pub const OLLAMA: &str = "ollama";
 /// Where a reader naming `ollama` with a model Ollama serves from a cloud is placed: a remote
 /// provider, untrusted until the owner marks it.
@@ -118,11 +121,19 @@ pub struct Trust {
     /// Why no reader is served at all: on a spoke, since nothing reads there (ADR 0010), or
     /// when the config is there but can't be read, since it may name a spoke.
     refused: Option<String>,
+    /// Whether `ollama` or `ollama-cloud` was explicitly named in the config, so `listing` shows
+    /// them even when Ollama is not installed on this machine (ADR 0012).
+    ollama_explicit: bool,
 }
 
 impl Trust {
     pub fn new(config: &Config) -> Self {
         let mut providers = vec![
+            Provider {
+                name: LOCAL.into(),
+                kind: ProviderKind::Local,
+                trusted: true,
+            },
             Provider {
                 name: OLLAMA.into(),
                 kind: ProviderKind::Local,
@@ -136,9 +147,19 @@ impl Trust {
         ];
         let mut warnings = Vec::new();
         let mut seen = Vec::new();
+        let mut ollama_explicit = false;
         for p in &config.providers {
             let name = normalize(&p.name);
+            if name == LOCAL {
+                if p.kind != ProviderKind::Local {
+                    warnings.push(format!(
+                        "the [[providers]] entry \"{LOCAL}\" is ignored: it is built in as local"
+                    ));
+                }
+                continue;
+            }
             if name == OLLAMA {
+                ollama_explicit = true;
                 if p.kind != ProviderKind::Local {
                     warnings.push(format!(
                         "the [[providers]] entry \"{OLLAMA}\" is ignored: it is built in as local"
@@ -146,12 +167,14 @@ impl Trust {
                 }
                 continue;
             }
-            if p.kind == ProviderKind::Local {
-                warnings.push(format!(
-                    "the [[providers]] entry \"{}\" is ignored: the only local provider is \"{OLLAMA}\"",
-                    p.name
-                ));
-                continue;
+            if name == OLLAMA_CLOUD {
+                ollama_explicit = true;
+                if p.kind != ProviderKind::Remote {
+                    warnings.push(format!(
+                        "the [[providers]] entry \"{OLLAMA_CLOUD}\" is ignored: it is built in as remote"
+                    ));
+                    continue;
+                }
             }
             // Listed twice: the first entry counts.
             if seen.contains(&name) {
@@ -162,8 +185,8 @@ impl Trust {
                 Some(builtin) => builtin.trusted = p.trusted,
                 None => providers.push(Provider {
                     name,
-                    kind: ProviderKind::Remote,
-                    trusted: p.trusted,
+                    kind: p.kind,
+                    trusted: p.kind == ProviderKind::Local || p.trusted,
                 }),
             }
         }
@@ -177,6 +200,7 @@ impl Trust {
                     s.machine
                 )
             }),
+            ollama_explicit,
         }
     }
 
@@ -228,15 +252,66 @@ impl Trust {
         self.providers.iter().find(|p| p.name == name)
     }
 
-    /// Every provider, asking `runtime` what it is doing for the local one.
+    /// Whether `name` is a local provider (built-in `local`, built-in `ollama`, or an
+    /// owner-declared `kind = "local"` provider).
+    pub fn is_local(&self, name: &str) -> bool {
+        self.provider(name)
+            .is_some_and(|p| p.kind == ProviderKind::Local)
+    }
+
+    /// Whether `ollama` or `ollama-cloud` was explicitly configured, so UI and CLI listings show
+    /// them even when Ollama is not installed on this machine (ADR 0012).
+    pub fn ollama_explicit(&self) -> bool {
+        self.ollama_explicit
+    }
+
+    /// Every provider, asking `runtime` what it is doing for its local provider. `ollama` and
+    /// `ollama-cloud` are included only when Ollama is installed, active, or explicitly configured
+    /// (ADR 0012).
     pub fn listing(&self, runtime: &LocalRuntime) -> Listing {
+        let state = runtime.state();
+        let rt_provider = normalize(runtime.provider());
+        let show_ollama = self.ollama_explicit
+            || (rt_provider == OLLAMA && !matches!(state, RuntimeState::NotInstalled));
         Listing {
             providers: self
                 .providers
                 .iter()
+                .filter(|p| show_ollama || (p.name != OLLAMA && p.name != OLLAMA_CLOUD))
                 .map(|p| ListedProvider {
                     provider: p.clone(),
-                    runtime: (p.name == OLLAMA).then(|| runtime.state()),
+                    runtime: (p.name == rt_provider).then(|| state.clone()),
+                })
+                .collect(),
+            warnings: self.warnings.clone(),
+        }
+    }
+
+    /// Like [`listing`](Self::listing), also checking `ollama` when `runtime` runs another local
+    /// provider so Ollama still appears if installed on this machine (ADR 0012).
+    pub fn listing_with_ollama(&self, runtime: &LocalRuntime, ollama: &LocalRuntime) -> Listing {
+        let rt_provider = normalize(runtime.provider());
+        if rt_provider == OLLAMA {
+            return self.listing(runtime);
+        }
+        let state = runtime.state();
+        let ollama_state = ollama.state();
+        let show_ollama =
+            self.ollama_explicit || !matches!(ollama_state, RuntimeState::NotInstalled);
+        Listing {
+            providers: self
+                .providers
+                .iter()
+                .filter(|p| show_ollama || (p.name != OLLAMA && p.name != OLLAMA_CLOUD))
+                .map(|p| ListedProvider {
+                    provider: p.clone(),
+                    runtime: if p.name == rt_provider {
+                        Some(state.clone())
+                    } else if p.name == OLLAMA {
+                        Some(ollama_state.clone())
+                    } else {
+                        None
+                    },
                 })
                 .collect(),
             warnings: self.warnings.clone(),
@@ -310,9 +385,8 @@ impl Trust {
     }
 }
 
-/// Add a remote provider to the config's `[[providers]]`, trusted or not.
-pub fn add(config: &mut Config, name: &str, trusted: bool) -> Result<()> {
-    let name = &normalize(name);
+fn validate_new_provider(config: &Config, name: &str) -> Result<String> {
+    let name = normalize(name);
     if name.is_empty()
         || !name
             .chars()
@@ -320,19 +394,37 @@ pub fn add(config: &mut Config, name: &str, trusted: bool) -> Result<()> {
     {
         bail!("{name:?} is not a provider name: use letters, digits, '-', '_' and '.'");
     }
-    if name == OLLAMA {
-        bail!("\"{OLLAMA}\" is built in as the local provider and is always trusted");
+    if name == LOCAL || name == OLLAMA {
+        bail!("\"{name}\" is built in as a local provider and is always trusted");
     }
-    if Trust::new(config).provider(name).is_some() {
+    if Trust::new(config).provider(&name).is_some() {
         bail!(
             "\"{name}\" is already listed; mark it with `distill providers trust {name}` or \
              `distill providers untrust {name}`"
         );
     }
+    Ok(name)
+}
+
+/// Add a remote provider to the config's `[[providers]]`, trusted or not.
+pub fn add(config: &mut Config, name: &str, trusted: bool) -> Result<()> {
+    let name = validate_new_provider(config, name)?;
     config.providers.push(ProviderConfig {
-        name: name.to_string(),
+        name,
         kind: ProviderKind::Remote,
         trusted,
+    });
+    Ok(())
+}
+
+/// Add a local provider to the config's `[[providers]]`. Local providers are always trusted
+/// (ADR 0003, ADR 0012).
+pub fn add_local(config: &mut Config, name: &str) -> Result<()> {
+    let name = validate_new_provider(config, name)?;
+    config.providers.push(ProviderConfig {
+        name,
+        kind: ProviderKind::Local,
+        trusted: true,
     });
     Ok(())
 }
@@ -341,18 +433,18 @@ pub fn add(config: &mut Config, name: &str, trusted: bool) -> Result<()> {
 /// the next check on.
 pub fn set_trusted(config: &mut Config, name: &str, trusted: bool) -> Result<()> {
     let name = &normalize(name);
-    if name == OLLAMA {
-        if trusted {
-            return Ok(());
-        }
-        bail!("\"{OLLAMA}\" runs on this machine and is always trusted");
-    }
     let trust = Trust::new(config);
-    if trust.provider(name).is_none() {
+    let Some(existing) = trust.provider(name) else {
         bail!(
             "\"{name}\" is not listed; add it with `distill providers add {name}`{}",
             if trusted { " --trusted" } else { "" }
         );
+    };
+    if existing.kind == ProviderKind::Local {
+        if trusted {
+            return Ok(());
+        }
+        bail!("\"{name}\" runs on this machine and is always trusted");
     }
     match config
         .providers
@@ -384,14 +476,21 @@ mod tests {
     }
 
     #[test]
-    fn ollama_is_built_in_and_trusted_and_its_cloud_is_not() {
+    fn local_and_ollama_are_built_in_and_trusted_and_ollama_cloud_is_not() {
         let t = Trust::new(&Config::default());
         assert_eq!(
             t.providers(),
             [
+                provider("local", ProviderKind::Local, true),
                 provider("ollama", ProviderKind::Local, true),
                 provider("ollama-cloud", ProviderKind::Remote, false),
             ]
+        );
+        let rt = FakeRuntime::not_installed().runtime();
+        assert_eq!(t.check(&model(Some("local"), None), &rt), Access::Allowed);
+        assert_eq!(
+            t.check(&model(Some("local"), Some("script")), &rt),
+            Access::Allowed
         );
     }
 
@@ -411,25 +510,33 @@ mod tests {
     }
 
     #[test]
-    fn remote_providers_come_from_the_config_and_other_local_ones_are_ignored() {
+    fn remote_and_owner_declared_local_providers_come_from_the_config() {
         let c = with_providers(vec![
             listed("example-cloud", ProviderKind::Remote, true),
             listed("other-cloud", ProviderKind::Remote, false),
-            listed("llama-box", ProviderKind::Local, true),
+            listed("llama-box", ProviderKind::Local, false),
             listed("ollama-cloud", ProviderKind::Remote, true),
+            listed("local", ProviderKind::Remote, false),
         ]);
         let t = Trust::new(&c);
         assert_eq!(
             t.providers(),
             [
+                provider("local", ProviderKind::Local, true),
                 provider("ollama", ProviderKind::Local, true),
                 provider("ollama-cloud", ProviderKind::Remote, true),
                 provider("example-cloud", ProviderKind::Remote, true),
                 provider("other-cloud", ProviderKind::Remote, false),
+                provider("llama-box", ProviderKind::Local, true),
             ]
         );
+        assert!(t.is_local("local"));
+        assert!(t.is_local("ollama"));
+        assert!(t.is_local("llama-box"));
+        assert!(!t.is_local("example-cloud"));
+        assert!(!t.is_local("ollama-cloud"));
         assert_eq!(t.warnings().len(), 1, "{:?}", t.warnings());
-        assert!(t.warnings()[0].contains("llama-box"), "{:?}", t.warnings());
+        assert!(t.warnings()[0].contains("local"), "{:?}", t.warnings());
     }
 
     fn model(provider: Option<&str>, model: Option<&str>) -> Reader {
@@ -578,26 +685,36 @@ mod tests {
     fn what_cannot_be_added_or_marked_says_why() {
         let mut c = Config::default();
         add(&mut c, "example-cloud", false).unwrap();
+        add_local(&mut c, "lmstudio").unwrap();
         for (result, says) in [
             (add(&mut c, "example-cloud", true), "already listed"),
+            (add(&mut c, "local", true), "built in"),
+            (add_local(&mut c, "local"), "built in"),
             (add(&mut c, "ollama", true), "built in"),
+            (add_local(&mut c, "ollama"), "built in"),
             (add(&mut c, "ollama-cloud", true), "already listed"),
+            (add(&mut c, "lmstudio", true), "already listed"),
             (add(&mut c, "", true), "name"),
             (add(&mut c, "two words", true), "name"),
             (
                 set_trusted(&mut c, "unheard-of", true),
                 "distill providers add unheard-of",
             ),
+            (set_trusted(&mut c, "local", false), "always trusted"),
             (set_trusted(&mut c, "ollama", false), "always trusted"),
+            (set_trusted(&mut c, "lmstudio", false), "always trusted"),
         ] {
             let err = result.unwrap_err().to_string();
             assert!(err.contains(says), "{err:?} should say {says:?}");
         }
-        assert_eq!(c.providers.len(), 1);
+        assert_eq!(c.providers.len(), 2);
+        // Trusting a local provider is a no-op.
+        set_trusted(&mut c, "lmstudio", true).unwrap();
+        set_trusted(&mut c, "local", true).unwrap();
     }
 
     #[test]
-    fn the_listing_shows_the_local_runtimes_models_under_ollama() {
+    fn the_listing_hides_ollama_when_not_installed_and_shows_it_when_installed_or_configured() {
         let c = with_providers(vec![
             listed("example-cloud", ProviderKind::Remote, true),
             listed("llama-box", ProviderKind::Local, true),
@@ -611,9 +728,18 @@ mod tests {
             .iter()
             .map(|p| p.provider.name.as_str())
             .collect();
-        assert_eq!(names, ["ollama", "ollama-cloud", "example-cloud"]);
         assert_eq!(
-            l.providers[0].runtime,
+            names,
+            [
+                "local",
+                "ollama",
+                "ollama-cloud",
+                "example-cloud",
+                "llama-box"
+            ]
+        );
+        assert_eq!(
+            l.providers[1].runtime,
             Some(RuntimeState::Running(vec![
                 Model {
                     name: "small:8b".into(),
@@ -625,15 +751,40 @@ mod tests {
                 },
             ]))
         );
-        assert!(l.providers[1..].iter().all(|p| p.runtime.is_none()));
-        assert_eq!(l.warnings.len(), 1);
+        assert!(l.providers[0].runtime.is_none());
+        assert!(l.providers[2..].iter().all(|p| p.runtime.is_none()));
+        assert!(l.warnings.is_empty());
 
+        // When Ollama is not installed and not explicitly configured, it stays hidden.
         let l = Trust::new(&c).listing(&FakeRuntime::not_installed().runtime());
-        assert_eq!(l.providers[0].runtime, Some(RuntimeState::NotInstalled));
-        assert!(
-            l.providers[0].provider.trusted,
-            "trusted with no runtime installed"
+        let names: Vec<_> = l
+            .providers
+            .iter()
+            .map(|p| p.provider.name.as_str())
+            .collect();
+        assert_eq!(names, ["local", "example-cloud", "llama-box"]);
+        assert!(l.providers.iter().all(|p| p.runtime.is_none()));
+
+        // When Ollama is explicitly configured (e.g. ollama-cloud trusted), it stays visible.
+        let mut explicit = c.clone();
+        set_trusted(&mut explicit, "ollama-cloud", true).unwrap();
+        let l = Trust::new(&explicit).listing(&FakeRuntime::not_installed().runtime());
+        let names: Vec<_> = l
+            .providers
+            .iter()
+            .map(|p| p.provider.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "local",
+                "ollama",
+                "ollama-cloud",
+                "example-cloud",
+                "llama-box"
+            ]
         );
+        assert_eq!(l.providers[1].runtime, Some(RuntimeState::NotInstalled));
     }
 
     #[test]
