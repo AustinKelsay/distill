@@ -19,6 +19,18 @@ pub(super) fn request(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<(String, Value), RuntimeError> {
+    request_with_auth(addr, method, path, body, None, timeout)
+}
+
+/// Like [`request`], sending a bearer token when `bearer` is given.
+pub(super) fn request_with_auth(
+    addr: &SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    bearer: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, Value), RuntimeError> {
     let until = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(addr, timeout.min(Duration::from_secs(2)))
         .map_err(|_| RuntimeError::NotRunning)?;
@@ -37,10 +49,10 @@ pub(super) fn request(
         )
     };
     let body = body.map(Value::to_string).unwrap_or_default();
+    let auth_header = bearer.map_or_else(String::new, |k| format!("Authorization: Bearer {k}\r\n"));
     let request = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\n\
+        "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{auth_header}Content-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
-        addr,
         body.len()
     );
     // Write and read against the whole request's deadline, so neither a server that reads

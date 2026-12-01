@@ -1,5 +1,7 @@
-//! Ollama on this machine, or an explicitly configured remote generation provider. Model steps
-//! use the runtime's provider identity when reading sessions through the trust-checked read path.
+//! A local model runtime on this machine (Ollama by default, or a configured loopback
+//! OpenAI-compatible server; ADR 0012), or an explicitly configured remote generation provider
+//! (ADR 0008). Model steps use the runtime's provider identity when reading sessions through the
+//! trust-checked read path.
 
 mod fake;
 mod http;
@@ -10,7 +12,12 @@ pub use fake::{Call, FakeRuntime};
 
 use std::sync::Arc;
 
+use anyhow::bail;
 use serde::Serialize;
+
+use crate::config::{Config, LocalRuntimeConfig, ProviderKind};
+use crate::home::Home;
+use crate::trust::{OLLAMA, Trust};
 
 /// The one client for the local runtime.
 #[derive(Clone)]
@@ -58,6 +65,12 @@ pub(crate) trait Backend: Send + Sync {
     }
     /// Whether `model`'s weights are on this machine. Needs no running runtime.
     fn stored_here(&self, model: &str) -> bool;
+    /// Whether Ollama on this machine has `model`'s weights on disk. Defaults to
+    /// [`stored_here`](Self::stored_here) for Ollama itself; non-Ollama runtimes still check
+    /// Ollama's on-disk store when a reader explicitly names `ollama` (ADR 0012).
+    fn ollama_stored_here(&self, model: &str) -> bool {
+        self.stored_here(model)
+    }
     fn generate(&self, model: &str, prompt: &str) -> Result<String, RuntimeError>;
     fn embed(&self, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>, RuntimeError>;
 }
@@ -83,10 +96,7 @@ impl std::fmt::Display for RuntimeError {
                 "\"{m}\" is not stored on this machine (a cloud-served or missing model); \
                  DISTILL only calls models whose weights are here"
             ),
-            Self::NotRunning => write!(
-                f,
-                "the local runtime is not running (start the Ollama app or `ollama serve`)"
-            ),
+            Self::NotRunning => write!(f, "the local runtime is not running"),
             Self::ProviderUnavailable(e) => write!(f, "could not reach generation provider {e}"),
             Self::Failed(e) => write!(f, "the model runtime failed: {e}"),
         }
@@ -105,6 +115,111 @@ impl LocalRuntime {
     /// The Ollama server on this machine. Nothing is contacted until a call needs it.
     pub fn ollama() -> Self {
         Self::new(ollama::Ollama::on_this_machine())
+    }
+
+    /// Build a local runtime from a `[steward.local]` or `[steward.embeddings]` table (ADR 0012).
+    /// Requires `local.provider` to be a local provider in `config` (`local`, `ollama`, or a
+    /// `kind = "local"` entry in `[[providers]]`).
+    pub fn from_local_config(config: &Config, local: &LocalRuntimeConfig) -> anyhow::Result<Self> {
+        let name = local.provider.trim().to_ascii_lowercase();
+        let trust = Trust::new(config);
+        match trust.provider(&name) {
+            Some(p) if p.kind == ProviderKind::Local => {}
+            Some(_) => bail!(
+                "local runtime provider {:?} is configured as a remote provider; use [steward.generation] for remote providers",
+                local.provider
+            ),
+            None => bail!(
+                "local runtime provider {:?} is not listed as a local provider (run `distill providers add {} --local`)",
+                local.provider,
+                if name.is_empty() { "<name>" } else { &name }
+            ),
+        }
+        if name == OLLAMA {
+            if local.base_url.is_some() || local.api_key_file.is_some() {
+                bail!(
+                    "provider \"ollama\" uses Ollama on this machine (configure OLLAMA_HOST / OLLAMA_MODELS rather than base_url)"
+                );
+            }
+            return Ok(Self::ollama());
+        }
+        Ok(Self::new(openai::OpenAiCompatible::local(local)?))
+    }
+
+    /// The default local runtime configured by `[steward.local]`, or Ollama when omitted.
+    pub fn local_for(config: &Config) -> anyhow::Result<Self> {
+        match &config.steward.local {
+            Some(local) => Self::from_local_config(config, local),
+            None => Ok(Self::ollama()),
+        }
+    }
+
+    /// The local runtime for the Semantic index: `[steward.embeddings]`, else `[steward.local]`,
+    /// else Ollama on this machine (ADR 0012).
+    pub fn embeddings_for(config: &Config) -> anyhow::Result<Self> {
+        match config
+            .steward
+            .embeddings
+            .as_ref()
+            .or(config.steward.local.as_ref())
+        {
+            Some(local) => Self::from_local_config(config, local),
+            None => Ok(Self::ollama()),
+        }
+    }
+
+    /// Like [`local_for`](Self::local_for), returning a failed runtime instead of an error so
+    /// callers such as `distill providers` or read-path commands can still run and report why.
+    pub fn local_for_or_error(config: &Config) -> Self {
+        match Self::local_for(config) {
+            Ok(rt) => rt,
+            Err(e) => Self::failed(
+                config
+                    .steward
+                    .local
+                    .as_ref()
+                    .map(|l| l.provider.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| OLLAMA.into()),
+                format!("{e:#}"),
+            ),
+        }
+    }
+
+    /// The runtime a read-path or search caller on `home` uses: `[steward.embeddings]`, else
+    /// `[steward.local]`, else Ollama. A misconfigured local runtime degrades gracefully so word
+    /// search and non-embedding reads keep working while still enforcing Ollama's disk check.
+    pub fn for_home(home: &Home) -> Self {
+        let Ok(config) = home.load_config() else {
+            return Self::ollama();
+        };
+        Self::embeddings_for_or_error(&config)
+    }
+
+    /// Like [`embeddings_for`](Self::embeddings_for), wrapping configuration errors as a
+    /// non-running backend so word search still runs while semantic search reports the error.
+    pub fn embeddings_for_or_error(config: &Config) -> Self {
+        match Self::embeddings_for(config) {
+            Ok(rt) => rt,
+            Err(e) => {
+                let provider = config
+                    .steward
+                    .embeddings
+                    .as_ref()
+                    .or(config.steward.local.as_ref())
+                    .map(|l| l.provider.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| OLLAMA.into());
+                Self::failed(provider, format!("{e:#}"))
+            }
+        }
+    }
+
+    fn failed(provider: String, message: String) -> Self {
+        Self::new(FailedBackend {
+            provider,
+            error: RuntimeError::Failed(message),
+        })
     }
 
     /// The OpenAI-compatible server of the remote provider `provider` at `addr`, which must be on
@@ -158,6 +273,12 @@ impl LocalRuntime {
         self.backend.stored_here(model)
     }
 
+    /// Whether Ollama on this machine has `model`'s weights on disk. Used by trust checks whenever
+    /// a reader explicitly names `ollama`, even when the configured runtime is another server.
+    pub fn ollama_stored_here(&self, model: &str) -> bool {
+        self.backend.ollama_stored_here(model)
+    }
+
     /// Generate text from `prompt` with `model`, which must be stored on this machine.
     pub fn generate(&self, model: &str, prompt: &str) -> Result<String, RuntimeError> {
         self.refuse_unless_here(model)?;
@@ -176,6 +297,47 @@ impl LocalRuntime {
         } else {
             Err(RuntimeError::NotStoredHere(model.to_string()))
         }
+    }
+}
+
+/// A runtime whose configuration could not be constructed: reports its error on model listing and
+/// calls while still enforcing Ollama's disk check if a reader names `ollama`.
+struct FailedBackend {
+    provider: String,
+    error: RuntimeError,
+}
+
+impl Backend for FailedBackend {
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    fn installed(&self) -> bool {
+        true
+    }
+
+    fn models(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn model_list_error(&self) -> Option<&RuntimeError> {
+        Some(&self.error)
+    }
+
+    fn stored_here(&self, _model: &str) -> bool {
+        false
+    }
+
+    fn ollama_stored_here(&self, model: &str) -> bool {
+        ollama::Ollama::on_this_machine().stored_here(model)
+    }
+
+    fn generate(&self, _model: &str, _prompt: &str) -> Result<String, RuntimeError> {
+        Err(self.error.clone())
+    }
+
+    fn embed(&self, _model: &str, _texts: &[&str]) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        Err(self.error.clone())
     }
 }
 

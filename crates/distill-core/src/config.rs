@@ -143,6 +143,14 @@ pub struct StewardConfig {
     /// Defaults to `card_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_model: Option<String>,
+    /// Default local runtime for local generation and the Semantic index (ADR 0012).
+    /// Omitting it defaults to Ollama on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalRuntimeConfig>,
+    /// Optional local runtime override for the Semantic index (embeddings and query-time
+    /// semantic search) when generation and embeddings use different local servers (ADR 0012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<LocalRuntimeConfig>,
     /// Route cards and model detection through a trusted OpenAI-compatible provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<GenerationConfig>,
@@ -150,6 +158,22 @@ pub struct StewardConfig {
     /// is not limited by it: it embeds until its deadline.
     #[serde(default = "default_sessions_per_run", alias = "max_sessions_per_run")]
     pub sessions_per_run: usize,
+}
+
+/// A configured local model runtime: Ollama on this machine, or an OpenAI-compatible server
+/// reached over loopback HTTP (ADR 0012).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalRuntimeConfig {
+    /// Name of a local provider (`local`, `ollama`, or a `kind = "local"` entry in
+    /// `[[providers]]`).
+    pub provider: String,
+    /// Loopback HTTP API base URL, including the version path (e.g. `http://127.0.0.1:1234/v1`).
+    /// Required for every provider other than `ollama`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional file whose first line is the bearer credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -174,6 +198,8 @@ impl Default for StewardConfig {
             card_model: None,
             embedding_model: None,
             detail_model: None,
+            local: None,
+            embeddings: None,
             generation: None,
             sessions_per_run: default_sessions_per_run(),
         }

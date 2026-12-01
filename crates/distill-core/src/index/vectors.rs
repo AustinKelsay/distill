@@ -37,7 +37,7 @@ use crate::home::Home;
 use crate::model::{Event, EventKind, Originals, SessionMeta};
 use crate::normalize;
 use crate::read;
-use crate::runtime::{LocalRuntime, RuntimeError, RuntimeState};
+use crate::runtime::{LocalRuntime, RuntimeError};
 use crate::tick::Deadline;
 use crate::util::{count, write_atomic};
 
@@ -310,14 +310,8 @@ fn usable_model(config: &Config, runtime: &LocalRuntime) -> std::result::Result<
     let Some(model) = config.steward.embedding_model.clone() else {
         return Err("no embedding_model is set".into());
     };
-    match runtime.state() {
-        RuntimeState::NotInstalled => Err("no local runtime is installed".into()),
-        RuntimeState::NotRunning => Err("the local runtime is not running".into()),
-        RuntimeState::Running(_) if !runtime.stored_here(&model) => Err(format!(
-            "embedding_model \"{model}\" is not stored on this machine"
-        )),
-        RuntimeState::Running(_) => Ok(model),
-    }
+    crate::model_step::runnable(runtime, "embedding_model", &model)?;
+    Ok(model)
 }
 
 /// Embed the sessions whose vectors are missing or out of date, newest first, reading each through the read path for the embedding model. Skipped, with

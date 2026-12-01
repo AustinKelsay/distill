@@ -10,8 +10,7 @@ use super::{Backend, LocalRuntime, RuntimeError, Stored};
 #[derive(Clone)]
 pub struct FakeRuntime {
     state: Arc<Mutex<State>>,
-    #[cfg(test)]
-    provider: &'static str,
+    provider: String,
 }
 
 /// A call the client passed on to the fake.
@@ -36,8 +35,7 @@ struct State {
 impl FakeRuntime {
     fn with_state(installed: bool, running: bool) -> Self {
         Self {
-            #[cfg(test)]
-            provider: crate::trust::OLLAMA,
+            provider: crate::trust::OLLAMA.into(),
             state: Arc::new(Mutex::new(State {
                 installed,
                 running,
@@ -63,9 +61,9 @@ impl FakeRuntime {
         Self::with_state(false, false)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_provider(mut self, provider: &'static str) -> Self {
-        self.provider = provider;
+    /// Name the provider this fake represents (defaults to `ollama`).
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = provider.into();
         self
     }
 
@@ -105,9 +103,8 @@ impl FakeRuntime {
 }
 
 impl Backend for FakeRuntime {
-    #[cfg(test)]
     fn provider(&self) -> &str {
-        self.provider
+        &self.provider
     }
 
     fn installed(&self) -> bool {
@@ -125,6 +122,10 @@ impl Backend for FakeRuntime {
             .models
             .iter()
             .any(|(n, s)| n == model && *s == Stored::Here)
+    }
+
+    fn ollama_stored_here(&self, model: &str) -> bool {
+        self.provider == crate::trust::OLLAMA && self.stored_here(model)
     }
 
     fn generate(&self, model: &str, prompt: &str) -> Result<String, RuntimeError> {

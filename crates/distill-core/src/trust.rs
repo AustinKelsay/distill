@@ -147,7 +147,10 @@ impl Trust {
         ];
         let mut warnings = Vec::new();
         let mut seen = Vec::new();
-        let mut ollama_explicit = false;
+        let mut ollama_explicit = [&config.steward.local, &config.steward.embeddings]
+            .into_iter()
+            .flatten()
+            .any(|rt| normalize(&rt.provider) == OLLAMA);
         for p in &config.providers {
             let name = normalize(&p.name);
             if name == LOCAL {
@@ -373,7 +376,7 @@ impl Trust {
             .map(normalize)
             .filter(|p| !p.is_empty())?;
         match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            Some(m) if provider == OLLAMA && !runtime.stored_here(m) => Some((
+            Some(m) if provider == OLLAMA && !runtime.ollama_stored_here(m) => Some((
                 OLLAMA_CLOUD.into(),
                 format!(
                     "\"{m}\" is not stored on this machine, so Ollama serves it from a cloud: \

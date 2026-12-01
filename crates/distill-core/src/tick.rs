@@ -16,7 +16,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::cards;
-use crate::config::{Config, GenerationConfig, ProviderKind};
+use crate::config::{Config, GenerationConfig, LocalRuntimeConfig, ProviderKind};
 use crate::details;
 use crate::findings;
 use crate::home::Home;
@@ -342,14 +342,36 @@ pub struct TickReport {
     pub steps: Vec<StepOutcome>,
 }
 
-/// Run the scheduled steps with local embeddings and the configured generation provider.
+/// Run the scheduled steps with the configured local, embedding, and generation runtimes
+/// (ADR 0008, ADR 0012).
 pub fn tick(home: &Home, config: &Config) -> Result<TickReport> {
-    let local = LocalRuntime::ollama();
     let generation = match &config.steward.generation {
         Some(provider) => generation_runtime(config, provider),
-        None => Ok(local.clone()),
+        None => LocalRuntime::local_for(config),
     };
-    tick_with_runtimes(home, config, &generation, &local, model_budget(config))
+    let embeddings = LocalRuntime::embeddings_for(config);
+    tick_with_runtimes(home, config, &generation, &embeddings, model_budget(config))
+}
+
+/// The models `local`'s provider serves on this machine, as the tick would list them. For Ollama,
+/// only models whose weights are stored on this machine are returned. Setup offers these for
+/// local generation and the Semantic index (ADR 0012).
+pub fn local_models(config: &Config, local: &LocalRuntimeConfig) -> Result<Vec<String>> {
+    let runtime = LocalRuntime::from_local_config(config, local)?;
+    match runtime.state() {
+        crate::runtime::RuntimeState::Running(models) => Ok(models
+            .into_iter()
+            .filter(|m| m.stored == crate::runtime::Stored::Here)
+            .map(|m| m.name)
+            .collect()),
+        crate::runtime::RuntimeState::NotInstalled => {
+            bail!("{} is not installed on this machine", local.provider)
+        }
+        crate::runtime::RuntimeState::NotRunning => match runtime.model_list_error() {
+            Some(e) => bail!("{}: {e}", runtime.provider()),
+            None => bail!("{} is not running", runtime.provider()),
+        },
+    }
 }
 
 /// The models `generation`'s provider serves, as the tick would list them: refused unless the
@@ -395,19 +417,21 @@ pub fn tick_within(
     runtime: &LocalRuntime,
     budget: Duration,
 ) -> Result<TickReport> {
-    tick_with_runtimes(home, config, &Ok(runtime.clone()), runtime, budget)
+    let ok = Ok(runtime.clone());
+    tick_with_runtimes(home, config, &ok, &ok, budget)
 }
 
 fn tick_with_runtimes(
     home: &Home,
     config: &Config,
     generation: &Result<LocalRuntime>,
-    local: &LocalRuntime,
+    embeddings: &Result<LocalRuntime>,
     budget: Duration,
 ) -> Result<TickReport> {
     // A budget too long to be an instant is none.
     let end = Instant::now().checked_add(budget);
     home.ensure()?;
+    let fallback = LocalRuntime::ollama();
     let mut steps = Vec::with_capacity(STEPS.len());
     for (i, s) in STEPS.iter().enumerate() {
         if config.spoke.is_some() && !s.spoke {
@@ -423,10 +447,12 @@ fn tick_with_runtimes(
             Some(end) => Deadline::after(end.saturating_duration_since(Instant::now())),
             None => Deadline::NONE,
         };
-        let runtime = if s.generation {
+        let runtime = if !s.model {
+            Ok(&fallback)
+        } else if s.generation {
             generation.as_ref()
         } else {
-            Ok(local)
+            embeddings.as_ref()
         };
         let outcome = match runtime {
             Ok(runtime) => (s.run)(home, config, runtime, deadline)
@@ -576,7 +602,7 @@ mod tests {
             &home,
             &config,
             &Ok(generation.runtime()),
-            &local.runtime(),
+            &Ok(local.runtime()),
             model_budget(&config),
         )
         .unwrap();
