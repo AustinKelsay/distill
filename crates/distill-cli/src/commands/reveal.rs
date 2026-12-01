@@ -60,7 +60,7 @@ enum Cmd {
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
-    let runtime = LocalRuntime::ollama();
+    let runtime = LocalRuntime::for_home(&ctx.home);
     match a.cmd {
         Cmd::Request {
             session,

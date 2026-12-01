@@ -25,7 +25,8 @@ pub struct Args {
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
     let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
     let filter = a.filter.into_filter()?;
-    match read::tags(&ctx.home, &LocalRuntime::ollama(), &reader, &filter)? {
+    let runtime = LocalRuntime::for_home(&ctx.home);
+    match read::tags(&ctx.home, &runtime, &reader, &filter)? {
         Tagged::Text(text) => out(ctx.json, &serde_json::json!({ "text": text }), || {
             print!("{text}")
         }),
