@@ -128,7 +128,7 @@ fn fresh_window(t: &Temp) -> Runtime<State> {
 #[test]
 fn opening_setup_detects_harnesses_the_local_models_and_the_timer() {
     let t = temp(false);
-    let mut rt = fresh_window(&t);
+    let mut rt = runtime_sized(fresh_window(&t).state, (1080.0, 1400.0));
     let mut ran = run_jobs(&mut rt, &t.core);
     ran.sort();
     assert_eq!(
@@ -221,7 +221,7 @@ fn the_providers_shown_match_what_the_providers_command_reports() {
     type_into(&mut rt, |s| &mut s.setup.provider, "ollama");
     press(&mut rt, "add-provider");
     assert!(
-        shows(&rt, "built in as the local provider"),
+        shows(&rt, "built in as a local provider"),
         "{:?}",
         texts(&rt)
     );
@@ -341,7 +341,7 @@ fn personal_terms_and_excluded_paths_are_added_and_removed() {
 #[test]
 fn finishing_setup_writes_the_config_and_installs_the_timer_then_shows_the_overview() {
     let t = temp(false);
-    let mut rt = fresh_window(&t);
+    let mut rt = runtime_sized(fresh_window(&t).state, (1080.0, 1400.0));
     run_jobs(&mut rt, &t.core);
 
     press(&mut rt, "harness-claude-code/switch");
@@ -547,6 +547,77 @@ fn models_can_run_at_a_trusted_service_which_setup_writes_as_generation() {
     assert_eq!(
         saved.steward.embedding_model.as_deref(),
         Some("embed-text:v1")
+    );
+}
+
+#[test]
+fn setup_hides_ollama_when_not_installed_and_configures_local_and_embedding_servers() {
+    let t = temp(false);
+    let mut s = fresh_window(&t).state;
+    s.setup.runtime = Some(distill_core::runtime::RuntimeState::NotInstalled);
+    let mut rt = runtime_sized(s, (1080.0, 1500.0));
+    step(&mut rt, "Trusted AI");
+    // Built-in `local` is shown; Ollama and Ollama cloud stay hidden while not installed.
+    assert!(on(&rt, "provider-local"));
+    assert!(!on(&rt, "provider-ollama"));
+    assert!(!on(&rt, "provider-ollama-cloud"));
+    assert!(!on(&rt, "service-ollama-cloud"));
+
+    // Add two local providers (one for cards, one for Semantic index).
+    type_into(&mut rt, |s| &mut s.setup.provider, "lmstudio");
+    press(&mut rt, "add-local-provider");
+    type_into(&mut rt, |s| &mut s.setup.provider, "llama-embed");
+    press(&mut rt, "add-local-provider");
+    assert!(on(&rt, "provider-lmstudio") && on(&rt, "provider-llama-embed"));
+
+    step(&mut rt, "Models");
+    press(&mut rt, "runs-at-trigger");
+    choose(&mut rt, "lmstudio");
+    assert_eq!(rt.state.setup.runs_at(), Some("lmstudio"));
+    assert!(on(&rt, "local-base-url"));
+    assert!(shows(&rt, "run locally on lmstudio"));
+    type_into(
+        &mut rt,
+        |s| &mut s.setup.local_base_url,
+        "http://127.0.0.1:1234/v1",
+    );
+    rt.update(|s, _| s.setup.local_models_result = Some(Ok(vec!["qwen-local".into()])));
+    settle(&mut rt);
+    press(&mut rt, "card-model-trigger");
+    choose(&mut rt, "qwen-local");
+
+    // Pick a separate local server for the Semantic index.
+    press(&mut rt, "embeddings-at-trigger");
+    choose(&mut rt, "llama-embed");
+    assert!(on(&rt, "emb-base-url"));
+    type_into(
+        &mut rt,
+        |s| &mut s.setup.emb_base_url,
+        "http://127.0.0.1:8081/v1",
+    );
+    rt.update(|s, _| s.setup.emb_models_result = Some(Ok(vec!["nomic-embed".into()])));
+    settle(&mut rt);
+    press(&mut rt, "embedding-model-trigger");
+    choose(&mut rt, "nomic-embed");
+
+    step(&mut rt, "Schedule");
+    press(&mut rt, "finish");
+    run_jobs(&mut rt, &t.core);
+    let saved = Config::load(&t.core.home.config_path()).unwrap();
+    let local = saved.steward.local.as_ref().expect("local runtime written");
+    assert_eq!(local.provider, "lmstudio");
+    assert_eq!(local.base_url.as_deref(), Some("http://127.0.0.1:1234/v1"));
+    let emb = saved
+        .steward
+        .embeddings
+        .as_ref()
+        .expect("embeddings runtime written");
+    assert_eq!(emb.provider, "llama-embed");
+    assert_eq!(emb.base_url.as_deref(), Some("http://127.0.0.1:8081/v1"));
+    assert_eq!(saved.steward.card_model.as_deref(), Some("qwen-local"));
+    assert_eq!(
+        saved.steward.embedding_model.as_deref(),
+        Some("nomic-embed")
     );
 }
 
@@ -894,7 +965,7 @@ fn setup_copy_uses_scheduled_runs_while_keeping_the_literal_command() {
 #[test]
 fn finish_refuses_two_backup_folders_of_one_name_and_saves_nothing() {
     let t = temp(false);
-    let mut rt = fresh_window(&t);
+    let mut rt = runtime_sized(fresh_window(&t).state, (1080.0, 1400.0));
     run_jobs(&mut rt, &t.core);
     distill_core::backup::BackupKey::create(&t.core.home).unwrap();
     rt.update(|s, _| {
