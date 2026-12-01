@@ -90,14 +90,14 @@ Whoever runs a model: a runtime on this machine or a remote service. The window 
 _Avoid_: Vendor, backend, harness
 
 **Local provider**:
-A provider that runs its models on this machine.
+A provider that runs on this machine—a local model runtime or a local program reading the archive.
 
 **Trusted provider**:
-A provider whose models may read session text. Local providers always are; a remote provider is once the owner marks it trusted.
+A provider whose models or local programs may read session text. Local providers always are; a remote provider is once the owner marks it trusted.
 _Avoid_: Private provider, allowed provider, designated provider
 
 **Reader**:
-Whoever asks DISTILL for session text: the owner, a model at a named provider, or DISTILL itself for work that uses no model.
+Whoever asks DISTILL for session text: the owner, a model or local program at a named provider, or DISTILL itself for work that uses no model.
 _Avoid_: Client, caller, consumer
 
 **Read log**:
