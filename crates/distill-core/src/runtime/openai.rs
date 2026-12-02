@@ -345,6 +345,10 @@ impl Backend for OpenAiCompatible {
         super::ollama::Ollama::on_this_machine().stored_here(model)
     }
 
+    fn ollama_state(&self) -> super::RuntimeState {
+        super::ollama::Ollama::on_this_machine().state()
+    }
+
     fn generate(&self, model: &str, prompt: &str) -> Result<String, RuntimeError> {
         // Every prompt asks for one JSON object, as Ollama's JSON mode does for the local runtime.
         let body = json!({

@@ -81,6 +81,10 @@ const HERE: &str = "This machine (Ollama)";
 /// The "Semantic index on" choice when embeddings follow the default local runtime.
 const SAME_LOCAL: &str = "Same local runtime";
 
+fn is_ollama(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(OLLAMA)
+}
+
 /// The three model settings, as (select key, name, what it does, what "not set" means).
 const MODELS: [(&str, &str, &str, &str); 3] = [
     (
@@ -109,10 +113,10 @@ pub struct SetupState {
     pub draft: Config,
     /// Per harness, what detection found; None until it answers.
     pub detections: Option<Vec<Detection>>,
-    /// What the local runtime is doing, with its models; None until it answers.
+    /// What Ollama on this machine is doing, with its models; None until it answers.
     pub runtime: Option<RuntimeState>,
-    /// The provider name `runtime` belongs to (`ollama` by default).
-    pub runtime_provider: String,
+    /// The active configured non-Ollama local runtime probe, if any (`(provider, state)`).
+    pub active_runtime: Option<(String, RuntimeState)>,
     pub timer_installed: Option<bool>,
     pub provider: TextEdit,
     pub term: TextEdit,
@@ -124,16 +128,19 @@ pub struct SetupState {
     /// What that service listed when last asked: its models, or why it couldn't.
     pub remote_models: Option<Result<Vec<String>, String>>,
     pub checking: bool,
+    service_check_id: u64,
     /// Address and optional key file for a local OpenAI-compatible server (`[steward.local]`).
     pub local_base_url: TextEdit,
     pub local_key_file: TextEdit,
     pub local_models_result: Option<Result<Vec<String>, String>>,
     pub checking_local: bool,
+    local_check_id: u64,
     /// Address and optional key file for a separate local embedding server (`[steward.embeddings]`).
     pub emb_base_url: TextEdit,
     pub emb_key_file: TextEdit,
     pub emb_models_result: Option<Result<Vec<String>, String>>,
     pub checking_emb: bool,
+    emb_check_id: u64,
     /// The model menu that is open, by key.
     pub open: Option<&'static str>,
     pub finishing: bool,
@@ -196,11 +203,7 @@ impl SetupState {
             draft,
             detections: None,
             runtime: None,
-            runtime_provider: local
-                .as_ref()
-                .map(|l| l.provider.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| OLLAMA.into()),
+            active_runtime: None,
             timer_installed: None,
             provider: TextEdit::new(""),
             term: TextEdit::new(""),
@@ -214,6 +217,7 @@ impl SetupState {
             ),
             remote_models: None,
             checking: false,
+            service_check_id: 0,
             local_base_url: TextEdit::new(
                 local
                     .as_ref()
@@ -228,6 +232,7 @@ impl SetupState {
             ),
             local_models_result: None,
             checking_local: false,
+            local_check_id: 0,
             emb_base_url: TextEdit::new(
                 embeddings
                     .as_ref()
@@ -242,6 +247,7 @@ impl SetupState {
             ),
             emb_models_result: None,
             checking_emb: false,
+            emb_check_id: 0,
             open: None,
             finishing: false,
             error: None,
@@ -375,14 +381,12 @@ impl SetupState {
     }
 
     /// Whether `ollama` and `ollama-cloud` should be shown in Setup (ADR 0012): when Ollama is
-    /// installed, active, or explicitly configured.
+    /// installed on this machine or explicitly configured.
     fn ollama_visible(&self, trust: &Trust) -> bool {
-        trust.ollama_explicit()
-            || (self.runtime_provider == OLLAMA
-                && !matches!(&self.runtime, Some(RuntimeState::NotInstalled)))
+        trust.ollama_explicit() || !matches!(&self.runtime, Some(RuntimeState::NotInstalled))
     }
 
-    /// The models reported by the probed local runtime (`self.runtime`).
+    /// The models reported by Ollama on this machine (`self.runtime`).
     fn probed_local_models(&self) -> Vec<String> {
         match &self.runtime {
             Some(RuntimeState::Running(models)) => models
@@ -397,7 +401,7 @@ impl SetupState {
     /// Models available for the default local runtime (`[steward.local]` or Ollama).
     fn local_models(&self) -> Vec<String> {
         match &self.draft.steward.local {
-            Some(l) if l.provider != OLLAMA => self
+            Some(l) if !is_ollama(&l.provider) => self
                 .local_models_result
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
@@ -411,7 +415,7 @@ impl SetupState {
     /// else Ollama).
     fn embedding_models(&self) -> Vec<String> {
         match &self.draft.steward.embeddings {
-            Some(e) if e.provider == OLLAMA => self.probed_local_models(),
+            Some(e) if is_ollama(&e.provider) => self.probed_local_models(),
             Some(_) => self
                 .emb_models_result
                 .as_ref()
@@ -432,7 +436,7 @@ impl SetupState {
             .steward
             .local
             .as_ref()
-            .filter(|l| l.provider != OLLAMA)
+            .filter(|l| !is_ollama(&l.provider))
             .map(|l| l.provider.as_str())
     }
 
@@ -470,7 +474,11 @@ impl SetupState {
                     st.embedding_model = None;
                 }
                 self.remote_models = None;
+                self.checking = false;
+                self.service_check_id += 1;
                 self.local_models_result = None;
+                self.checking_local = false;
+                self.local_check_id += 1;
             }
             Some(p) if is_local => {
                 st.generation = None;
@@ -483,7 +491,11 @@ impl SetupState {
                     st.embedding_model = None;
                 }
                 self.remote_models = None;
+                self.checking = false;
+                self.service_check_id += 1;
                 self.local_models_result = None;
+                self.checking_local = false;
+                self.local_check_id += 1;
             }
             Some(p) => {
                 st.generation = Some(GenerationConfig {
@@ -492,6 +504,8 @@ impl SetupState {
                     api_key_file: Default::default(),
                 });
                 self.remote_models = None;
+                self.checking = false;
+                self.service_check_id += 1;
             }
         }
         self.sync_runtimes();
@@ -511,6 +525,8 @@ impl SetupState {
             api_key_file: None,
         });
         self.emb_models_result = None;
+        self.checking_emb = false;
+        self.emb_check_id += 1;
         self.sync_runtimes();
     }
 
@@ -522,7 +538,7 @@ impl SetupState {
             g.api_key_file = self.key_file.text.trim().into();
         }
         if let Some(l) = &mut self.draft.steward.local
-            && l.provider != OLLAMA
+            && !is_ollama(&l.provider)
         {
             let url = self.local_base_url.text.trim();
             l.base_url = (!url.is_empty()).then(|| url.to_string());
@@ -530,13 +546,18 @@ impl SetupState {
             l.api_key_file = (!key.is_empty()).then(|| key.into());
         }
         if let Some(e) = &mut self.draft.steward.embeddings
-            && e.provider != OLLAMA
+            && !is_ollama(&e.provider)
         {
             let url = self.emb_base_url.text.trim();
             e.base_url = (!url.is_empty()).then(|| url.to_string());
             let key = self.emb_key_file.text.trim();
             e.api_key_file = (!key.is_empty()).then(|| key.into());
         }
+    }
+
+    /// Whether `[steward.local]` is actually used by either generation or embeddings.
+    fn local_in_use(&self) -> bool {
+        self.draft.steward.generation.is_none() || self.draft.steward.embeddings.is_none()
     }
 
     /// Why the draft can't be finished as it is, if it can't.
@@ -549,8 +570,9 @@ impl SetupState {
                 g.provider
             ));
         }
-        if let Some(l) = &self.draft.steward.local
-            && l.provider != OLLAMA
+        if self.local_in_use()
+            && let Some(l) = &self.draft.steward.local
+            && !is_ollama(&l.provider)
             && l.base_url.as_deref().unwrap_or("").is_empty()
         {
             return Some(format!(
@@ -559,7 +581,7 @@ impl SetupState {
             ));
         }
         if let Some(e) = &self.draft.steward.embeddings
-            && e.provider != OLLAMA
+            && !is_ollama(&e.provider)
             && e.base_url.as_deref().unwrap_or("").is_empty()
         {
             return Some(format!(
@@ -665,10 +687,16 @@ pub fn open(s: &mut State) {
     }));
     s.ask(Job::new("local runtime", |core| {
         let state = core.runtime.state();
-        let provider = core.runtime.provider().to_string();
+        let provider = core.runtime.provider().into_owned();
+        let ollama_state = if is_ollama(&provider) {
+            state.clone()
+        } else {
+            core.runtime.ollama_state()
+        };
+        let active = (!is_ollama(&provider)).then_some((provider, state));
         Box::new(move |s: &mut State| {
-            s.setup.runtime = Some(state);
-            s.setup.runtime_provider = provider;
+            s.setup.runtime = Some(ollama_state);
+            s.setup.active_runtime = active;
         })
     }));
     s.ask(Job::new("timer", |core| {
@@ -853,13 +881,21 @@ fn check_service(s: &mut State) {
     if g.base_url.is_empty() || g.api_key_file.as_os_str().is_empty() {
         return;
     }
+    s.setup.service_check_id += 1;
+    let check_id = s.setup.service_check_id;
     s.setup.checking = true;
     let config = s.setup.draft.clone();
+    let expected = g.clone();
     s.ask(Job::new("service models", move |_| {
         let listed = distill_core::tick::generation_models(&config, &g).map_err(jobs::line);
         Box::new(move |s: &mut State| {
-            s.setup.checking = false;
-            s.setup.remote_models = Some(listed);
+            if s.setup.service_check_id == check_id {
+                s.setup.checking = false;
+                s.setup.sync_runtimes();
+                if s.setup.draft.steward.generation.as_ref() == Some(&expected) {
+                    s.setup.remote_models = Some(listed);
+                }
+            }
         })
     }));
 }
@@ -870,16 +906,24 @@ fn check_local(s: &mut State) {
     let Some(local) = s.setup.draft.steward.local.clone() else {
         return;
     };
-    if local.provider == OLLAMA || local.base_url.as_deref().unwrap_or("").is_empty() {
+    if is_ollama(&local.provider) || local.base_url.as_deref().unwrap_or("").is_empty() {
         return;
     }
+    s.setup.local_check_id += 1;
+    let check_id = s.setup.local_check_id;
     s.setup.checking_local = true;
     let config = s.setup.draft.clone();
+    let expected = local.clone();
     s.ask(Job::new("local server models", move |_| {
         let listed = distill_core::tick::local_models(&config, &local).map_err(jobs::line);
         Box::new(move |s: &mut State| {
-            s.setup.checking_local = false;
-            s.setup.local_models_result = Some(listed);
+            if s.setup.local_check_id == check_id {
+                s.setup.checking_local = false;
+                s.setup.sync_runtimes();
+                if s.setup.draft.steward.local.as_ref() == Some(&expected) {
+                    s.setup.local_models_result = Some(listed);
+                }
+            }
         })
     }));
 }
@@ -890,16 +934,24 @@ fn check_embeddings(s: &mut State) {
     let Some(emb) = s.setup.draft.steward.embeddings.clone() else {
         return;
     };
-    if emb.provider == OLLAMA || emb.base_url.as_deref().unwrap_or("").is_empty() {
+    if is_ollama(&emb.provider) || emb.base_url.as_deref().unwrap_or("").is_empty() {
         return;
     }
+    s.setup.emb_check_id += 1;
+    let check_id = s.setup.emb_check_id;
     s.setup.checking_emb = true;
     let config = s.setup.draft.clone();
+    let expected = emb.clone();
     s.ask(Job::new("embedding server models", move |_| {
         let listed = distill_core::tick::local_models(&config, &emb).map_err(jobs::line);
         Box::new(move |s: &mut State| {
-            s.setup.checking_emb = false;
-            s.setup.emb_models_result = Some(listed);
+            if s.setup.emb_check_id == check_id {
+                s.setup.checking_emb = false;
+                s.setup.sync_runtimes();
+                if s.setup.draft.steward.embeddings.as_ref() == Some(&expected) {
+                    s.setup.emb_models_result = Some(listed);
+                }
+            }
         })
     }));
 }
@@ -917,7 +969,16 @@ fn finish(s: &mut State) {
     }
     s.setup.finishing = true;
     s.setup.error = None;
-    let config = s.setup.draft.clone();
+    let mut config = s.setup.draft.clone();
+    // Drop an unused, address-less non-Ollama `[steward.local]` left behind after switching
+    // generation to a remote provider while embeddings use their own override.
+    if !s.setup.local_in_use()
+        && config.steward.local.as_ref().is_some_and(|l| {
+            !is_ollama(&l.provider) && l.base_url.as_deref().unwrap_or("").is_empty()
+        })
+    {
+        config.steward.local = None;
+    }
     // On its own thread: the name check may look in a folder on a share that went away.
     s.ask(Job::apart("finish setup", move |core| {
         // Checked before anything is saved. The folders with no backup yet get their first one
@@ -1434,14 +1495,8 @@ fn providers(d: &SetupState, p: &Paint) -> El {
                     title = title.child(text(LOCAL).font(p.mono()).color(p.faint()));
                 }
                 let mut about = col().gap(2.0).grow(1.0).shrink().child(title);
-                if pr.name == LOCAL && d.runtime_provider != LOCAL {
-                    about = about.child(
-                        text("Local scripts and tools on this machine")
-                            .font(p.caption())
-                            .color(p.faint()),
-                    );
-                } else if pr.name == d.runtime_provider {
-                    for (name, where_) in runtime_lines(d.runtime.as_ref(), pr.name == OLLAMA) {
+                if pr.name == OLLAMA {
+                    for (name, where_) in runtime_lines(d.runtime.as_ref(), true) {
                         about = about.child(
                             row()
                                 .gap(10.0)
@@ -1449,6 +1504,23 @@ fn providers(d: &SetupState, p: &Paint) -> El {
                                 .child(text(where_).font(p.caption()).color(p.faint())),
                         );
                     }
+                } else if let Some((active_name, active_state)) = &d.active_runtime
+                    && active_name.eq_ignore_ascii_case(&pr.name)
+                {
+                    for (name, where_) in runtime_lines(Some(active_state), false) {
+                        about = about.child(
+                            row()
+                                .gap(10.0)
+                                .child(text(name).font(p.mono()).color(p.muted()))
+                                .child(text(where_).font(p.caption()).color(p.faint())),
+                        );
+                    }
+                } else if pr.name == LOCAL {
+                    about = about.child(
+                        text("Local scripts and tools on this machine")
+                            .font(p.caption())
+                            .color(p.faint()),
+                    );
                 }
                 here = here.child(
                     row()
@@ -1687,7 +1759,7 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
                 .child(status.font(p.caption()).wrap().shrink()),
         );
     } else if let Some(l) = &d.draft.steward.local
-        && l.provider != OLLAMA
+        && !is_ollama(&l.provider)
     {
         let at = l.provider.as_str();
         card = card
@@ -1791,7 +1863,7 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
         emb_select,
     ));
     if let Some(e) = &d.draft.steward.embeddings
-        && e.provider != OLLAMA
+        && !is_ollama(&e.provider)
     {
         let at = e.provider.as_str();
         card = card
@@ -1915,7 +1987,7 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
         card = card.child(setting(p, key, name, help, select));
     }
     let note = if let Some(l) = &d.draft.steward.local
-        && l.provider != OLLAMA
+        && !is_ollama(&l.provider)
     {
         match &d.local_models_result {
             Some(Ok(m)) if m.is_empty() => format!("{} listed no models.", l.provider),
@@ -1983,7 +2055,7 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
             g.provider
         )
     } else if let Some(l) = &d.draft.steward.local
-        && l.provider != OLLAMA
+        && !is_ollama(&l.provider)
     {
         format!(
             "Cards, the detection pass and the Semantic index run locally on {}: no session text \

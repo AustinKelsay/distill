@@ -76,7 +76,11 @@ fn list(ctx: &Ctx) -> Result<()> {
     }
     out(ctx.json, &l, || {
         for p in &l.providers {
-            let ListedProvider { provider, runtime } = p;
+            let ListedProvider {
+                provider,
+                runtime,
+                runtime_error,
+            } = p;
             println!(
                 "{:<16} {:<7} {}",
                 provider.name,
@@ -101,7 +105,9 @@ fn list(ctx: &Ctx) -> Result<()> {
                     }
                 }
                 Some(RuntimeState::NotRunning) => {
-                    if is_ollama {
+                    if let Some(err) = runtime_error {
+                        println!("  error: {err}")
+                    } else if is_ollama {
                         println!(
                             "  Ollama is installed but not running (start the Ollama app or `ollama serve`)"
                         )

@@ -128,6 +128,14 @@ impl Backend for FakeRuntime {
         self.provider == crate::trust::OLLAMA && self.stored_here(model)
     }
 
+    fn ollama_state(&self) -> super::RuntimeState {
+        if self.provider == crate::trust::OLLAMA {
+            self.state()
+        } else {
+            super::RuntimeState::NotInstalled
+        }
+    }
+
     fn generate(&self, model: &str, prompt: &str) -> Result<String, RuntimeError> {
         let mut s = self.lock();
         if !s.running {

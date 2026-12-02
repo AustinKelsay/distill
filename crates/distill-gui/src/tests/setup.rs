@@ -622,6 +622,133 @@ fn setup_hides_ollama_when_not_installed_and_configures_local_and_embedding_serv
 }
 
 #[test]
+fn setup_normalizes_ollama_case_ignores_unused_local_and_drops_stale_checks() {
+    // 1. Mixed-case "OLLAMA" in [steward.local] and [steward.embeddings] needs no base_url.
+    let t = temp(false);
+    let mut rt = runtime_sized(fresh_window(&t).state, (1080.0, 1500.0));
+    run_jobs(&mut rt, &t.core);
+    rt.update(|s, _| {
+        s.setup.draft.steward.local = Some(distill_core::config::LocalRuntimeConfig {
+            provider: " OLLAMA ".into(),
+            base_url: None,
+            api_key_file: None,
+        });
+        s.setup.draft.steward.embeddings = Some(distill_core::config::LocalRuntimeConfig {
+            provider: "Ollama".into(),
+            base_url: None,
+            api_key_file: None,
+        });
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.setup.runs_at(), None);
+    step(&mut rt, "Schedule");
+    press(&mut rt, "finish");
+    run_jobs(&mut rt, &t.core);
+    assert_eq!(rt.state.setup.error, None);
+    assert!(t.core.home.config_path().exists());
+
+    // 2. Unused address-less [steward.local] does not block Finish when remote generation +
+    //    explicit embeddings override are set, and stale Check results are discarded.
+    let t2 = temp(false);
+    let mut rt = runtime_sized(fresh_window(&t2).state, (1080.0, 1500.0));
+    run_jobs(&mut rt, &t2.core);
+    step(&mut rt, "Trusted AI");
+    press(&mut rt, "service-openrouter/switch");
+    type_into(&mut rt, |s| &mut s.setup.provider, "lmstudio");
+    press(&mut rt, "add-local-provider");
+    type_into(&mut rt, |s| &mut s.setup.provider, "llama-embed");
+    press(&mut rt, "add-local-provider");
+
+    step(&mut rt, "Models");
+    press(&mut rt, "runs-at-trigger");
+    choose(&mut rt, "lmstudio");
+    type_into(
+        &mut rt,
+        |s| &mut s.setup.local_base_url,
+        "http://127.0.0.1:1/v1",
+    );
+    // Start a check for lmstudio, then edit the URL before the queued job lands: result must drop.
+    press(&mut rt, "check-local");
+    type_into(
+        &mut rt,
+        |s| &mut s.setup.local_base_url,
+        "http://127.0.0.1:2/v1",
+    );
+    assert_eq!(run_jobs(&mut rt, &t2.core), ["local server models"]);
+    assert!(
+        rt.state.setup.local_models_result.is_none(),
+        "stale local check result should be discarded"
+    );
+    assert!(!rt.state.setup.checking_local);
+
+    // Clear lmstudio's URL, set explicit embeddings override, then switch generation to remote.
+    rt.update(|s, _| s.setup.local_base_url.clear());
+    press(&mut rt, "embeddings-at-trigger");
+    choose(&mut rt, "llama-embed");
+    type_into(
+        &mut rt,
+        |s| &mut s.setup.emb_base_url,
+        "http://127.0.0.1:8081/v1",
+    );
+    press(&mut rt, "runs-at-trigger");
+    choose(&mut rt, "openrouter");
+    type_into(&mut rt, |s| &mut s.setup.base_url, "https://example.com/v1");
+    type_into(&mut rt, |s| &mut s.setup.key_file, "/tmp/fake-key");
+
+    step(&mut rt, "Schedule");
+    press(&mut rt, "finish");
+    run_jobs(&mut rt, &t2.core);
+    assert_eq!(rt.state.setup.error, None);
+    let saved = Config::load(&t2.core.home.config_path()).unwrap();
+    assert!(
+        saved.steward.local.is_none(),
+        "unused address-less local config should be dropped on save"
+    );
+    assert_eq!(
+        saved
+            .steward
+            .embeddings
+            .as_ref()
+            .map(|e| e.provider.as_str()),
+        Some("llama-embed")
+    );
+}
+
+#[test]
+fn setup_keeps_ollama_state_separate_from_non_ollama_active_runtime() {
+    let mut t = temp(false);
+    t.core.runtime = FakeRuntime::running()
+        .with_provider("llama-embed")
+        .with_model("nomic-embed", Stored::Here)
+        .runtime();
+    let mut rt = runtime_sized(fresh_window(&t).state, (1080.0, 1500.0));
+    run_jobs(&mut rt, &t.core);
+
+    assert_eq!(
+        rt.state.setup.runtime,
+        Some(distill_core::runtime::RuntimeState::NotInstalled),
+        "non-Ollama active runtime must not populate Ollama's probe state"
+    );
+    assert_eq!(
+        rt.state
+            .setup
+            .active_runtime
+            .as_ref()
+            .map(|(p, _)| p.as_str()),
+        Some("llama-embed")
+    );
+    // Ollama stays quiet in Trusted AI when only a non-Ollama local runtime is active.
+    step(&mut rt, "Trusted AI");
+    assert!(!shows(&rt, "Ollama (local)"), "{:?}", texts(&rt));
+
+    // Register llama-embed as a local provider and confirm its own row shows its running model.
+    type_into(&mut rt, |s| &mut s.setup.provider, "llama-embed");
+    press(&mut rt, "add-local-provider");
+    assert!(shows(&rt, "nomic-embed"), "{:?}", texts(&rt));
+    assert!(shows(&rt, "available on this machine"), "{:?}", texts(&rt));
+}
+
+#[test]
 fn sessions_per_run_is_chosen_on_the_models_step_and_saved() {
     let t = temp(false);
     let mut rt = runtime_sized(fresh_window(&t).state, (1080.0, 1300.0));

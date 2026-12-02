@@ -81,6 +81,11 @@ pub(crate) trait Backend: Send + Sync {
             None => RuntimeState::NotInstalled,
         }
     }
+    /// Ollama's own runtime state on this machine (used by Setup so Ollama visibility and model
+    /// menus stay tied to Ollama even when another local server is configured for embeddings).
+    fn ollama_state(&self) -> RuntimeState {
+        self.state()
+    }
     fn model_list_error(&self) -> Option<RuntimeError> {
         None
     }
@@ -279,6 +284,12 @@ impl LocalRuntime {
         self.backend.state()
     }
 
+    /// Ollama's own runtime state on this machine, even when this runtime points at another local
+    /// provider (ADR 0012).
+    pub fn ollama_state(&self) -> RuntimeState {
+        self.backend.ollama_state()
+    }
+
     pub(crate) fn model_list_error(&self) -> Option<RuntimeError> {
         self.backend.model_list_error()
     }
@@ -348,6 +359,10 @@ impl Backend for FailedBackend {
         ollama::Ollama::on_this_machine().stored_here(model)
     }
 
+    fn ollama_state(&self) -> RuntimeState {
+        ollama::Ollama::on_this_machine().state()
+    }
+
     fn generate(&self, _model: &str, _prompt: &str) -> Result<String, RuntimeError> {
         Err(self.error.clone())
     }
@@ -407,6 +422,10 @@ impl Backend for LiveBackend {
 
     fn state(&self) -> RuntimeState {
         self.refresh().state()
+    }
+
+    fn ollama_state(&self) -> RuntimeState {
+        self.current().ollama_state()
     }
 
     fn model_list_error(&self) -> Option<RuntimeError> {

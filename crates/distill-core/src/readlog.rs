@@ -122,8 +122,9 @@ impl ReadEntry {
     }
 }
 
-/// A line of the read log as written: the entry, and for a reader that reads as Ollama, where
-/// Ollama served it from when it read ([`Trust::ollama_via`]). Lines from before #162 have none.
+/// A line of the read log as written: the entry, and for a model reader where it ran when it
+/// read (`ollama` / `ollama-cloud` for Ollama via [`Trust::ollama_via`], or `local` / `remote`
+/// for other providers). Older lines without `via` fall back to current config / disk state.
 #[derive(Serialize, Deserialize)]
 struct Logged {
     #[serde(flatten)]
@@ -132,13 +133,27 @@ struct Logged {
     via: Option<String>,
 }
 
-/// Append one line, chained to the line before it, with where Ollama served the reader from
-/// when `runtime` is given. The read path serves nothing it could not log. Every process that
-/// reads appends here, so the last line is read and the new one written under the `reads` lock.
+/// Append one line, chained to the line before it, with where the reader ran at read time when
+/// `runtime` is given. The read path serves nothing it could not log. Every process that reads
+/// appends here, so the last line is read and the new one written under the `reads` lock.
 pub(crate) fn append(home: &Home, runtime: Option<&LocalRuntime>, entry: &ReadEntry) -> Result<()> {
-    let via = runtime
-        .and_then(|rt| Trust::ollama_via(&entry.reader, rt))
-        .map(str::to_string);
+    let via = match (&entry.reader, runtime) {
+        (Reader::Model { .. }, Some(rt)) => {
+            if let Some(ollama_via) = Trust::ollama_via(&entry.reader, rt) {
+                Some(ollama_via.to_string())
+            } else {
+                let (_, trust) = Trust::of(home);
+                trust.provider_for(&entry.reader, rt).map(|p| {
+                    match p.kind {
+                        crate::config::ProviderKind::Local => "local",
+                        crate::config::ProviderKind::Remote => "remote",
+                    }
+                    .to_string()
+                })
+            }
+        }
+        _ => None,
+    };
     // Hold the reads lock across directory creation, torn-tail recovery, append, and directory
     // syncs so concurrent writers or retries after a failed sync cannot bypass durability.
     let _lock = home.lock("reads")?;
@@ -521,8 +536,17 @@ pub fn left(
                     } else {
                         p.clear();
                     }
-                } else if trust.is_local(&p) {
-                    p.clear();
+                } else {
+                    // Use the location recorded when the read occurred; fall back to current
+                    // config only for older lines written without `via`.
+                    let is_local = match via.as_deref() {
+                        Some("local") => true,
+                        Some("remote") => false,
+                        _ => trust.is_local(&p),
+                    };
+                    if is_local {
+                        p.clear();
+                    }
                 }
                 if p.is_empty() {
                     &mut here
@@ -1074,6 +1098,58 @@ mod tests {
             "Ollama on this machine, built-in local, owner-declared local provider, the owner, DISTILL itself and the embedding build"
         );
         assert!(!got.maybe_short);
+    }
+
+    #[test]
+    fn historical_reads_keep_their_read_time_provider_kind_when_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        home.ensure().unwrap();
+        let now: DateTime<Utc> = "2026-11-20T12:00:00Z".parse().unwrap();
+        let at =
+            (now - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let rt = crate::runtime::FakeRuntime::running().runtime();
+
+        // At read time: `local-box` is local, `cloud-box` is remote.
+        let mut cfg = crate::config::Config::default();
+        crate::trust::add_local(&mut cfg, "local-box").unwrap();
+        crate::trust::add(&mut cfg, "cloud-box", true).unwrap();
+        cfg.save(&home.config_path()).unwrap();
+
+        for (provider, session) in [
+            ("local-box", "claude-code/a"),
+            ("cloud-box", "claude-code/b"),
+        ] {
+            append(
+                &home,
+                Some(&rt),
+                &ReadEntry {
+                    at: at.clone(),
+                    reader: Reader::model(Some(provider), Some("m")),
+                    session: Some(session.into()),
+                    result: ReadResult::Served {
+                        events: 2,
+                        placeholders: None,
+                    },
+                },
+            )
+            .unwrap();
+        }
+
+        // Later, flip both providers' kinds in config.
+        let mut flipped = crate::config::Config::default();
+        crate::trust::add(&mut flipped, "local-box", true).unwrap();
+        crate::trust::add_local(&mut flipped, "cloud-box").unwrap();
+        let flipped_trust = Trust::new(&flipped);
+
+        let got = left(&home, now, &flipped_trust, &|_| true).unwrap();
+        assert_eq!(got.here.day.times, 1, "local-box read stays in `here`");
+        let place_names: Vec<&str> = got.places.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            place_names,
+            ["cloud-box/m"],
+            "cloud-box read stays in `places` even after switching to local"
+        );
     }
 
     #[test]

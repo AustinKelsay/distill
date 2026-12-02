@@ -22,6 +22,16 @@ fn normalize(name: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
 
+/// A runtime configuration or listing error worth showing to the owner (omitting ordinary
+/// `NotRunning`, which `RuntimeState::NotRunning` already expresses).
+fn runtime_error_message(runtime: &LocalRuntime) -> Option<String> {
+    match runtime.model_list_error()? {
+        crate::runtime::RuntimeError::NotRunning => None,
+        crate::runtime::RuntimeError::Failed(msg) => Some(msg),
+        other => Some(other.to_string()),
+    }
+}
+
 /// Whoever asks DISTILL for session text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reader", rename_all = "snake_case")]
@@ -108,9 +118,14 @@ pub struct Listing {
 pub struct ListedProvider {
     #[serde(flatten)]
     pub provider: Provider,
-    /// For the local provider: whether its runtime is installed and running, and its models.
+    /// For the active local runtime(s): whether the runtime is installed and running, and its
+    /// models.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeState>,
+    /// Why a configured local runtime failed to build or list models (other than simply not
+    /// running).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_error: Option<String>,
 }
 
 /// The providers DISTILL knows, built from the config.
@@ -273,6 +288,7 @@ impl Trust {
     /// (ADR 0012).
     pub fn listing(&self, runtime: &LocalRuntime) -> Listing {
         let state = runtime.state();
+        let rt_error = runtime_error_message(runtime);
         let rt_provider = normalize(&runtime.provider());
         let show_ollama = self.ollama_explicit
             || (rt_provider == OLLAMA && !matches!(state, RuntimeState::NotInstalled));
@@ -284,6 +300,7 @@ impl Trust {
                 .map(|p| ListedProvider {
                     provider: p.clone(),
                     runtime: (p.name == rt_provider).then(|| state.clone()),
+                    runtime_error: (p.name == rt_provider).then(|| rt_error.clone()).flatten(),
                 })
                 .collect(),
             warnings: self.warnings.clone(),
@@ -298,6 +315,7 @@ impl Trust {
             return self.listing(runtime);
         }
         let state = runtime.state();
+        let rt_error = runtime_error_message(runtime);
         let ollama_state = ollama.state();
         let show_ollama =
             self.ollama_explicit || !matches!(ollama_state, RuntimeState::NotInstalled);
@@ -315,6 +333,7 @@ impl Trust {
                     } else {
                         None
                     },
+                    runtime_error: (p.name == rt_provider).then(|| rt_error.clone()).flatten(),
                 })
                 .collect(),
             warnings: self.warnings.clone(),

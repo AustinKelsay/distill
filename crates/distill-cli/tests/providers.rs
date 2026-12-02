@@ -282,3 +282,26 @@ fn a_loopback_openai_compatible_local_runtime_works_through_cli_without_ollama()
     assert!(search.contains("Loopback card"), "{search}");
     assert!(!search.contains("search by meaning skipped"), "{search}");
 }
+
+#[test]
+fn distill_providers_surfaces_invalid_local_runtime_config_error() {
+    let m = Machine::new();
+    m.ok(&["init"]);
+    let cfg = m.config() + "\n[steward.local]\nprovider = \"local\"\n";
+    fs::write(m.home.join("config.toml"), cfg).unwrap();
+
+    let out = m.ok(&["providers"]);
+    assert!(out.contains("error:"), "{out}");
+    assert!(out.contains("base_url"), "{out}");
+    assert!(
+        !out.contains("configured local server is not running"),
+        "{out}"
+    );
+    let l = m.json(&["providers"]);
+    assert!(
+        row(&l, "local")["runtime_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("base_url")),
+        "{l}"
+    );
+}

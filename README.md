@@ -46,7 +46,7 @@ base_url = "http://127.0.0.1:1234/v1" # loopback HTTP only; lists /models, /chat
 # api_key_file = "/…/key" # optional; the first line is the bearer token
 
 [steward.embeddings]      # optional: split the Semantic index onto a second loopback local server
-provider = "llama-embed"
+provider = "llama-embed"  # register first: distill providers add llama-embed --local
 base_url = "http://127.0.0.1:8081/v1"
 
 [steward.generation]      # optional (ADR 0008): run cards and details at a trusted remote provider
