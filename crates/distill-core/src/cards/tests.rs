@@ -35,7 +35,7 @@ fn home_with(sessions: &[(&str, &str, &str)]) -> (tempfile::TempDir, Home, Confi
         .unwrap();
     }
     drop(a);
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     // No harnesses, so that a tick in a test sweeps nothing of this machine.
     let mut config = Config {
         harnesses: vec![],
@@ -62,8 +62,8 @@ fn model(reply: impl Fn(&str, &str) -> String + Send + Sync + 'static) -> FakeRu
         .replying(reply)
 }
 
-fn facts(home: &Home, id: &str) -> SessionMeta {
-    crate::normalize::find(home, None, Harness::ClaudeCode, id)
+fn facts(home: &Home, id: &str) -> SessionFacts {
+    crate::parse::find(home, None, Harness::ClaudeCode, id)
         .unwrap()
         .unwrap()
 }
@@ -121,11 +121,11 @@ fn a_spokes_session_gets_its_card_as_the_hubs_own_do() {
             session("s1", "2026-11-10T10:00:00Z", "rename the widget module").as_bytes(),
         )
         .unwrap();
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     let fake = model(|_, _| reply("Rename the widget module"));
     let r = write(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
     assert_eq!((r.written, r.failed), (1, 0), "{r:?}");
-    let facts = crate::normalize::find(&home, Some("nas"), Harness::ClaudeCode, "s1")
+    let facts = crate::parse::find(&home, Some("nas"), Harness::ClaudeCode, "s1")
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -139,12 +139,12 @@ fn a_spokes_session_gets_its_card_as_the_hubs_own_do() {
 
 /// Change `id`'s stored facts with `edit`, and rebuild the session list from them.
 fn edit_facts(home: &Home, id: &str, edit: impl FnOnce(&mut serde_json::Value)) {
-    let path = home.meta_path(None, Harness::ClaudeCode, id);
+    let path = home.facts_path(None, Harness::ClaudeCode, id);
     let mut v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     edit(&mut v);
     std::fs::write(&path, v.to_string()).unwrap();
-    crate::normalize::rebuild_session_list(home).unwrap();
+    crate::parse::rebuild_session_list(home).unwrap();
 }
 
 /// Which sessions have a card now.
@@ -156,7 +156,7 @@ fn carded(home: &Home, ids: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn cards_are_written_newest_first_up_to_sessions_per_run_and_never_for_mirrors_or_the_old_steward()
+fn cards_are_written_newest_first_up_to_sessions_per_tick_and_never_for_mirrors_or_the_old_steward()
 {
     let (_d, home, mut config) = home_with(&[
         ("old", "2026-11-01T10:00:00Z", "the oldest"),
@@ -175,7 +175,7 @@ fn cards_are_written_newest_first_up_to_sessions_per_run_and_never_for_mirrors_o
         v["mirror_refs"] = serde_json::json!(["claude-code/new"]);
     });
     edit_facts(&home, "steward", |v| v["steward"] = true.into());
-    config.steward.sessions_per_run = 2;
+    config.steward.sessions_per_tick = 2;
     let fake = model(|_, _| reply("A session"));
     let all = ["old", "mid", "new", "mirror", "steward"];
 
@@ -282,7 +282,7 @@ fn a_card_goes_out_of_date_when_its_events_or_secret_findings_change_and_is_writ
     )
     .unwrap();
     drop(a);
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     crate::findings::scan_all(&home, &config).unwrap();
     let f = facts(&home, "s1");
     let scan = crate::findings::load(&home, &f).unwrap();
@@ -368,7 +368,7 @@ fn a_new_card_model_makes_cards_stale_which_stay_shown_and_are_rewritten_after_e
         ("new2", "2026-11-09T10:00:00Z", "the newest"),
     ]);
     let ids = ["old1", "old2", "new1", "new2"];
-    config.steward.sessions_per_run = 2;
+    config.steward.sessions_per_tick = 2;
     let fake = both_models("never fails");
     write(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
     let shown = |id: &str, model: &str| (id.to_string(), model.to_string(), true);
@@ -392,7 +392,7 @@ fn a_new_card_model_makes_cards_stale_which_stay_shown_and_are_rewritten_after_e
     let crate::read::Listed::Rows(rows) = crate::read::list(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         &Default::default(),
         Default::default(),
     )
@@ -435,7 +435,7 @@ fn a_new_card_model_makes_cards_stale_which_stay_shown_and_are_rewritten_after_e
     );
 
     // A failed session with no card is retried before any stale card is rewritten.
-    config.steward.sessions_per_run = 1;
+    config.steward.sessions_per_tick = 1;
     let fake = both_models("never fails");
     let r = write(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
     assert_eq!((r.written, r.rewritten), (1, 0), "{r:?}");
@@ -709,7 +709,7 @@ fn status_shows_card_progress_and_why_the_step_is_skipped() {
         (2, 0, 2)
     );
 
-    config.steward.sessions_per_run = 1;
+    config.steward.sessions_per_tick = 1;
     crate::tick::tick_with(&home, &config, &model(|_, _| reply("One")).runtime()).unwrap();
     let s = crate::status::status(&home).unwrap();
     assert_eq!(s.cards.skipped, None);
@@ -762,7 +762,7 @@ fn owner_hits(home: &Home, query: &str, filter: &crate::read::Filter) -> Vec<cra
     match crate::read::search(
         home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         query,
         filter,
         Default::default(),
@@ -796,7 +796,7 @@ fn a_cards_title_summary_and_tags_are_in_the_word_index_and_shown_in_search_resu
 
     // A model reads the card's title and summary in place of the opening.
     let rt = model(|_, _| String::new()).runtime();
-    let reader = crate::trust::Reader::model(Some("ollama"), Some(MODEL));
+    let reader = crate::trust::Caller::model(Some("ollama"), Some(MODEL));
     let crate::read::Searched::Text(t) =
         crate::read::search(&home, &rt, &reader, "staging", &none, Default::default()).unwrap()
     else {
@@ -842,7 +842,7 @@ fn search_and_list_filter_by_tag_and_outcome() {
     let list = |f| match crate::read::list(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         &f,
         Default::default(),
     )
@@ -886,7 +886,7 @@ fn search_and_list_filter_by_tag_and_outcome() {
     let counted = match crate::read::tags(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         &by(Some("rust,refactor"), None),
     )
     .unwrap()
@@ -904,7 +904,7 @@ fn the_owners_aliases_merge_tags_where_they_are_shown_and_filtered() {
     let rows = |tag: &str| match crate::read::list(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         &crate::read::Filter {
             tags: vec![tag.into()],
             ..Default::default()
@@ -953,7 +953,7 @@ fn the_owners_tag_edits_win_over_the_model_and_each_undoes_the_other() {
     let rows = |tag: &str| match crate::read::list(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         &crate::read::Filter {
             tags: vec![tag.into()],
             ..Default::default()
@@ -970,7 +970,7 @@ fn the_owners_tag_edits_win_over_the_model_and_each_undoes_the_other() {
     let counts = || match crate::read::tags(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         &Default::default(),
     )
     .unwrap()
@@ -1269,7 +1269,7 @@ fn the_tags_in_use_are_counted_through_the_view_and_the_read_is_logged() {
     let counts = |filter: &crate::read::Filter| match crate::read::tags(
         &home,
         &rt,
-        &crate::trust::Reader::Owner,
+        &crate::trust::Caller::Owner,
         filter,
     )
     .unwrap()
@@ -1302,7 +1302,7 @@ fn the_tags_in_use_are_counted_through_the_view_and_the_read_is_logged() {
     assert_eq!(counts(&only_a), [t("rust", 1)]);
 
     // A model gets text between the notices; each call is one read log line with the counts.
-    let model = crate::trust::Reader::model(Some("ollama"), Some(MODEL));
+    let model = crate::trust::Caller::model(Some("ollama"), Some(MODEL));
     let model_rt = FakeRuntime::stopped()
         .with_model(MODEL, Stored::Here)
         .runtime();
@@ -1328,7 +1328,7 @@ fn the_tags_in_use_are_counted_through_the_view_and_the_read_is_logged() {
     assert_eq!(last.result.text(), "listed 1 tag on 2 sessions");
 
     // A reader the owner has not trusted gets a refusal, logged as one.
-    let untrusted = crate::trust::Reader::model(Some("unheard-of"), Some("m"));
+    let untrusted = crate::trust::Caller::model(Some("unheard-of"), Some("m"));
     assert!(matches!(
         crate::read::tags(&home, &model_rt, &untrusted, &all).unwrap(),
         Tagged::Refused(_)

@@ -1,5 +1,5 @@
-//! `distill pull`: on a hub, take each spoke's new captures over SSH, as the tick does
-//! (ADR 0010).
+//! `distill pull`: on a primary machine, take each linked machine's new captures over SSH, as
+//! the tick does (ADR 0010).
 
 use anyhow::{Result, bail};
 use distill_core::machines;

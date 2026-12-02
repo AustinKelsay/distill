@@ -4,7 +4,7 @@ members = [
     "crates/distill-core",
     "crates/distill-cli",
     "crates/distill-mcp",
-    "crates/distill-gui",
+    "crates/distill-app",
     "crates/distill-eval",
 ]
 default-members = ["crates/distill-core", "crates/distill-cli", "crates/distill-mcp"]

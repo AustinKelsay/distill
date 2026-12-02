@@ -4,8 +4,8 @@ use super::*;
 use crate::index::tests::{S, home_with, local, s};
 use crate::read::date;
 
-fn ollama() -> Reader {
-    Reader::model(Some("ollama"), Some("small:8b"))
+fn ollama() -> Caller {
+    Caller::model(Some("ollama"), Some("small:8b"))
 }
 
 fn indexed(sessions: &[S]) -> (tempfile::TempDir, Home) {
@@ -158,9 +158,9 @@ fn filters_narrow_the_search_and_the_previous_stewards_sessions_are_left_out_unl
 fn untrusted_and_unnamed_providers_get_the_refusal_and_nothing_else() {
     let (_d, home) = indexed(&[s("a", "2026-11-01T09:00:00Z", "deploy the app")]);
     for reader in [
-        Reader::model(None, None),
-        Reader::model(Some("unheard-of"), Some("m")),
-        Reader::model(Some("ollama"), Some("big:cloud")),
+        Caller::model(None, None),
+        Caller::model(Some("unheard-of"), Some("m")),
+        Caller::model(Some("ollama"), Some("big:cloud")),
     ] {
         let Searched::Refused(why) = search(
             &home,
@@ -217,7 +217,7 @@ fn the_owner_gets_the_stored_passage_with_its_findings() {
     let Searched::Hits(h) = search(
         &home,
         &local(),
-        &Reader::Owner,
+        &Caller::Owner,
         "rotated",
         &Filter::default(),
         Page::default(),
@@ -295,7 +295,7 @@ fn the_owners_hit_carries_the_findings_in_its_opening() {
     let Searched::Hits(h) = search(
         &home,
         &local(),
-        &Reader::Owner,
+        &Caller::Owner,
         "rotate",
         &Filter::default(),
         Page::default(),
@@ -327,7 +327,7 @@ fn a_hit_an_agent_started_names_the_session_it_was_started_from() {
             body.as_bytes(),
         )
         .unwrap();
-    normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     index::build(&home).unwrap();
     let t = as_model(&home, "linker", &Filter::default());
     assert!(
@@ -342,7 +342,7 @@ fn a_hit_an_agent_started_names_the_session_it_was_started_from() {
     let Searched::Hits(h) = search(
         &home,
         &local(),
-        &Reader::Owner,
+        &Caller::Owner,
         "release",
         &Filter::default(),
         page,

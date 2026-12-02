@@ -84,7 +84,7 @@ impl Harness {
     /// Whether DISTILL can turn this harness's captures into events. Harnesses without a
     /// parser are still archived, so nothing is lost while one is written.
     pub fn has_parser(self) -> bool {
-        crate::normalize::parser_version(self).is_some()
+        crate::parse::parser_version(self).is_some()
     }
 
     pub fn default_roots(self) -> Vec<PathBuf> {
@@ -133,7 +133,7 @@ impl Harness {
             // Sessions are exported from the database; its spilled tool outputs are sidecars.
             Harness::OpenCode => origin.contains("#session="),
             // A thread's native references are archived beside it but aren't a session.
-            Harness::T3Code => !origin.ends_with(crate::normalize::t3code::NATIVE_SUFFIX),
+            Harness::T3Code => !origin.ends_with(crate::parse::t3code::NATIVE_SUFFIX),
             Harness::Grok => name == "chat_history.jsonl",
             Harness::Antigravity => name == "transcript_full.jsonl",
             Harness::Hermes => {
@@ -299,20 +299,20 @@ pub fn discover(kind: Harness, roots: &[PathBuf]) -> anyhow::Result<Vec<Candidat
         }
         match kind {
             Harness::OpenCode => {
-                let db = crate::normalize::opencode::database(root);
+                let db = crate::parse::opencode::database(root);
                 if db.exists() {
-                    out.extend(crate::normalize::opencode::list_sessions(&db)?);
-                    out.extend(crate::normalize::opencode::list_spills(&db)?);
+                    out.extend(crate::parse::opencode::list_sessions(&db)?);
+                    out.extend(crate::parse::opencode::list_spills(&db)?);
                 }
             }
             Harness::T3Code => {
                 if root.is_file() {
-                    out.extend(crate::normalize::t3code::list_threads(root)?);
+                    out.extend(crate::parse::t3code::list_threads(root)?);
                 }
             }
             Harness::Goose => {
                 if root.is_file() {
-                    out.extend(crate::normalize::goose::list_sessions(root)?);
+                    out.extend(crate::parse::goose::list_sessions(root)?);
                 }
             }
             // Hermes keeps every session in `state.db` too (more of them than it writes out as
@@ -323,7 +323,7 @@ pub fn discover(kind: Harness, roots: &[PathBuf]) -> anyhow::Result<Vec<Candidat
                         .iter()
                         .any(|e| root.to_string_lossy().ends_with(e)) =>
             {
-                out.extend(crate::normalize::hermes::list_sessions(root)?);
+                out.extend(crate::parse::hermes::list_sessions(root)?);
             }
             _ => {
                 for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {

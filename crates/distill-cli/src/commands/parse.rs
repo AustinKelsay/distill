@@ -1,5 +1,5 @@
 use anyhow::Result;
-use distill_core::normalize;
+use distill_core::parse;
 use distill_core::runlog::{self, RunEntry};
 use distill_core::tick::parse_outcome;
 
@@ -14,7 +14,7 @@ pub struct Args {
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
-    let r = normalize::normalize(&ctx.home, a.force)?;
+    let r = parse::parse_all(&ctx.home, a.force)?;
     runlog::record(&ctx.home, &RunEntry::of("parse", vec![parse_outcome(&r)?]))?;
     out(ctx.json, &r, || println!("{}", r.summary()))
 }

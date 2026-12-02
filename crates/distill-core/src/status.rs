@@ -1,5 +1,5 @@
 //! Status: one report built here, which `distill status` prints and the GUI overview renders.
-//! Today it covers sessions and capture health per harness, format drift, the last sweep, the
+//! Today it covers sessions and capture health per harness, format mismatch, the last sweep, the
 //! scan's, the word index's, the cards', the vectors' and the model detection pass's progress, the reveal requests waiting for the owner, warnings
 //! when a harness could delete sessions before they are swept or the timer has stopped sweeping,
 //! the exposure check's results with a warning for each rule that fails, and on a hub each
@@ -18,9 +18,9 @@ use crate::exposure::{self, Exposure, Outcome};
 use crate::findings::{self, ScanProgress};
 use crate::harness::Harness;
 use crate::home::Home;
-use crate::index::vectors::VectorProgress;
+use crate::index::semantic::SemanticIndexProgress;
 use crate::index::{self, IndexProgress};
-use crate::normalize::{self, Failures, UnknownType};
+use crate::parse::{self, Failures, UnknownType};
 use crate::pruning;
 use crate::runlog;
 use crate::sweep::SweepReport;
@@ -51,10 +51,10 @@ pub struct Status {
     /// skipped when it is.
     #[serde(default)]
     pub cards: CardProgress,
-    /// How many sessions have current vectors for search by meaning, how many wait for them, and
-    /// why the vectors step is skipped when it is.
-    #[serde(default)]
-    pub vectors: VectorProgress,
+    /// How many sessions have current semantic index embeddings for search by meaning, how many
+    /// wait for them, and why the semantic index step is skipped when it is.
+    #[serde(default, alias = "vectors")]
+    pub semantic_index: SemanticIndexProgress,
     /// How many sessions have current model findings (personal details found by the detail
     /// model), how many wait for the pass, and why it is skipped when it is.
     #[serde(default)]
@@ -135,12 +135,13 @@ pub struct HarnessStatus {
     pub capture_errors: u64,
     /// Captures that failed to parse.
     pub parse_failures: u64,
-    /// Of those, captures that look like format drift.
-    pub drift: u64,
-    /// Captures that parsed but hold record types their parser doesn't know: format drift that
-    /// drops some records while the rest still parse.
-    #[serde(default)]
-    pub partial_drift: u64,
+    /// Of those, captures that look like a format mismatch.
+    #[serde(alias = "drift")]
+    pub format_mismatch: u64,
+    /// Captures that parsed but hold record types their parser doesn't know: a partial format
+    /// mismatch that drops some records while the rest still parse.
+    #[serde(default, alias = "partial_drift")]
+    pub partial_format_mismatch: u64,
     /// Those record types by name (never content), with the captures holding each and the
     /// records and bytes they hold.
     #[serde(default)]
@@ -175,12 +176,12 @@ pub struct MachineStatus {
 /// How many type names a harness's note lists before it counts the rest.
 const NOTE_TYPES: usize = 5;
 
-/// The note for a harness's format drift: whole captures that parsed to nothing, and captures
+/// The note for a harness's format mismatch: whole captures that parsed to nothing, and captures
 /// holding record types the parser doesn't know, named.
-fn drift_note(f: &Failures) -> String {
+fn format_mismatch_note(f: &Failures) -> String {
     let mut parts = Vec::new();
-    if f.drift > 0 {
-        parts.push(format!("{} look like format drift", f.drift));
+    if f.format_mismatch > 0 {
+        parts.push(format!("{} look like format mismatch", f.format_mismatch));
     }
     if !f.unknown.is_empty() {
         let mut names: Vec<&str> = f
@@ -200,10 +201,10 @@ fn drift_note(f: &Failures) -> String {
     parts.join("; ")
 }
 
-/// Why a harness's captures warn as they parse: format drift, or captures that failed.
+/// Why a harness's captures warn as they parse: format mismatch, or captures that failed.
 fn parse_note(f: &Failures) -> Option<String> {
-    if f.drift > 0 || !f.unknown.is_empty() {
-        Some(drift_note(f))
+    if f.format_mismatch > 0 || !f.unknown.is_empty() {
+        Some(format_mismatch_note(f))
     } else if f.failed > 0 {
         Some(format!("{} failed to parse", f.failed))
     } else {
@@ -213,9 +214,9 @@ fn parse_note(f: &Failures) -> Option<String> {
 
 pub fn status(home: &Home) -> Result<Status> {
     let config = home.load_config().ok();
-    let sessions = normalize::read_session_list(home)?;
+    let sessions = parse::read_session_list(home)?;
     let archive = Archive::open(home)?;
-    let failures = normalize::failures(home);
+    let failures = parse::failures(home);
     let last = runlog::last_ok(home, "sweep")?;
     // The newest sweep that ran to the end, even if some files failed to capture.
     let completed: Option<(String, SweepReport)> =
@@ -291,8 +292,8 @@ pub fn status(home: &Home) -> Result<Status> {
             last_capture: captured.iter().map(|r| r.captured_at.clone()).max(),
             capture_errors,
             parse_failures: f.failed,
-            drift: f.drift,
-            partial_drift: f.partial_drift,
+            format_mismatch: f.format_mismatch,
+            partial_format_mismatch: f.partial_format_mismatch,
             unknown_types: f.unknown.clone(),
             note,
         });
@@ -366,7 +367,7 @@ pub fn status(home: &Home) -> Result<Status> {
         scan: findings::progress(home)?,
         index: index::progress(home)?,
         cards: cards::progress(home)?,
-        vectors: index::vectors::progress(home)?,
+        semantic_index: index::semantic::progress(home)?,
         details: details::progress(home)?,
         pending_reveals: crate::reveal::pending_count(home),
         backups,
@@ -380,7 +381,7 @@ pub fn status(home: &Home) -> Result<Status> {
 fn machines(
     home: &Home,
     config: Option<&Config>,
-    sessions: &[crate::model::SessionMeta],
+    sessions: &[crate::model::SessionFacts],
 ) -> Result<Vec<MachineStatus>> {
     let mut names: std::collections::BTreeMap<String, Option<String>> =
         home.machines()?.into_iter().map(|m| (m, None)).collect();
@@ -436,7 +437,7 @@ fn machines(
     let mut out = Vec::new();
     for (machine, host) in names {
         let archive = Archive::open_of(home, Some(&machine))?;
-        let failures = normalize::failures_of(home, Some(&machine));
+        let failures = parse::failures_of(home, Some(&machine));
         let mine: Vec<_> = sessions
             .iter()
             .filter(|s| s.machine.as_deref() == Some(machine.as_str()))
@@ -468,8 +469,8 @@ fn machines(
                 last_capture: captured.iter().map(|r| r.captured_at.clone()).max(),
                 capture_errors: 0,
                 parse_failures: f.failed,
-                drift: f.drift,
-                partial_drift: f.partial_drift,
+                format_mismatch: f.format_mismatch,
+                partial_format_mismatch: f.partial_format_mismatch,
                 unknown_types: f.unknown.clone(),
                 note,
             });
@@ -674,7 +675,7 @@ fn backup_warnings(
             Some(warn(match (&t.last_error, &t.last_ok) {
                 (Some(e), _) => format!("The last backup to {} failed, and {since}: {e}", t.name),
                 (None, None) => format!(
-                    "Nothing has been backed up to {} yet: back up to it once (Back up now in the window, or `distill backup run --target {}`), and every scheduled run keeps it current after that.",
+                    "Nothing has been backed up to {} yet: back up to it once (Back up now in the app, or `distill backup run --target {}`), and every scheduled tick keeps it current after that.",
                     t.name, t.name
                 ),
                 (None, Some(at)) if ago(at)? > 2 * every => format!(
@@ -704,7 +705,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        // A sizable file in a shape the parser doesn't know: format drift.
+        // A sizable file in a shape the parser doesn't know: format mismatch.
         let line = r#"{"type":"turn.v2","payload":{"role":"user","text":"hello there"}}"#;
         std::fs::write(
             claude.join("-w/drift.jsonl"),
@@ -738,7 +739,7 @@ mod tests {
         let of = |k: Harness| s.harnesses.iter().find(|h| h.harness == k).unwrap();
         let c = of(Harness::ClaudeCode);
         assert_eq!((c.sessions, c.captures), (1, 2));
-        assert_eq!((c.parse_failures, c.drift), (1, 1));
+        assert_eq!((c.parse_failures, c.format_mismatch), (1, 1));
         assert_eq!(c.health, Health::Warn);
         assert!(c.last_capture.is_some());
         assert_eq!(of(Harness::Goose).health, Health::Missing);
@@ -783,7 +784,14 @@ mod tests {
             .find(|h| h.harness == Harness::ClaudeCode)
             .unwrap();
         assert_eq!(c.health, Health::Warn);
-        assert_eq!((c.parse_failures, c.drift, c.partial_drift), (0, 0, 1));
+        assert_eq!(
+            (
+                c.parse_failures,
+                c.format_mismatch,
+                c.partial_format_mismatch
+            ),
+            (0, 0, 1)
+        );
         assert_eq!(
             c.note.as_deref(),
             Some("record types the parser doesn't know: tool-output.v2")
@@ -849,7 +857,7 @@ mod tests {
             .unwrap()
             .put(Harness::ClaudeCode, "/x/-w/s1.jsonl", "1", &capture[..])
             .unwrap();
-        normalize::normalize(&home, false).unwrap();
+        parse::parse_all(&home, false).unwrap();
 
         let s = status(&home).unwrap();
         assert_eq!(s.sessions, 1);
@@ -910,19 +918,19 @@ mod tests {
     }
 
     #[test]
-    fn a_drift_note_names_a_few_types_and_counts_the_rest() {
+    fn a_format_mismatch_note_names_a_few_types_and_counts_the_rest() {
         let mut f = Failures {
             failed: 2,
-            drift: 2,
+            format_mismatch: 2,
             ..Default::default()
         };
-        assert_eq!(drift_note(&f), "2 look like format drift");
+        assert_eq!(format_mismatch_note(&f), "2 look like format mismatch");
         for ty in ["a", "b", "c", "d", "e", "f", "g"] {
             f.unknown.insert(ty.into(), UnknownType::default());
         }
         assert_eq!(
-            drift_note(&f),
-            "2 look like format drift; record types the parser doesn't know: a, b, c, d, e, 2 more"
+            format_mismatch_note(&f),
+            "2 look like format mismatch; record types the parser doesn't know: a, b, c, d, e, 2 more"
         );
     }
 
@@ -1055,7 +1063,7 @@ mod tests {
                 &codex[..],
             )
             .unwrap();
-        normalize::normalize(&home, false).unwrap();
+        parse::parse_all(&home, false).unwrap();
         let nas = &status(&home).unwrap().machines[0];
         let warned: Vec<_> = nas
             .harnesses
@@ -1141,7 +1149,7 @@ mod warning_tests {
         assert_eq!(w.len(), 3, "{messages:?}");
         assert!(w.iter().all(|w| w.kind == WarningKind::Backup));
         assert!(
-            messages[0].contains("Nothing has been backed up to never yet: back up to it once (Back up now in the window, or `distill backup run --target never`)"),
+            messages[0].contains("Nothing has been backed up to never yet: back up to it once (Back up now in the app, or `distill backup run --target never`)"),
             "{messages:?}"
         );
         assert!(
@@ -1167,7 +1175,7 @@ mod warning_tests {
             harnesses: vec![],
             ..Default::default()
         };
-        config.schedule.sweep_every_minutes = 60;
+        config.schedule.interval_minutes = 60;
         let (_dir, home) = home_with(&config);
 
         swept(&home, 100, true);
@@ -1230,7 +1238,7 @@ mod warning_tests {
             }],
             ..Default::default()
         };
-        config.schedule.sweep_every_minutes = 60;
+        config.schedule.interval_minutes = 60;
         let (_dir, home) = home_with(&config);
         // Just set up: no pull yet, and none due.
         assert!(pull_overdue_of(&status(&home).unwrap()).is_empty());
@@ -1313,7 +1321,7 @@ mod warning_tests {
         let h = config.harness_mut(Harness::ClaudeCode);
         h.enabled = true;
         h.roots = vec![claude.join("projects")];
-        config.schedule.sweep_every_minutes = 2 * 24 * 60;
+        config.schedule.interval_minutes = 2 * 24 * 60;
         let (_home_dir, home) = home_with(&config);
 
         // No setting: the default thirty days is longer than two days.
@@ -1358,14 +1366,14 @@ mod warning_tests {
         h.enabled = true;
         h.roots = vec![data.join("opencode.db")];
         // A spilled output lasts a week: sweeping every six days catches it.
-        config.schedule.sweep_every_minutes = 6 * 24 * 60;
+        config.schedule.interval_minutes = 6 * 24 * 60;
         let (_home_dir, home) = home_with(&config);
         assert_eq!(
             prune_warning(&status(&home).unwrap(), Harness::OpenCode),
             None
         );
 
-        config.schedule.sweep_every_minutes = 8 * 24 * 60;
+        config.schedule.interval_minutes = 8 * 24 * 60;
         let (_home_dir, home) = home_with(&config);
         let s = status(&home).unwrap();
         let w = prune_warning(&s, Harness::OpenCode).expect("warns");

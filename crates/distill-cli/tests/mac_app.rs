@@ -20,12 +20,16 @@ fn plist(app: &Path, key: &str) -> String {
 #[test]
 fn the_app_bundle_is_named_distill_and_names_the_command_for_the_timer() {
     let dir = tempfile::tempdir().unwrap();
-    let window = dir.path().join("distill-gui");
-    std::fs::write(&window, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&window, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let app_bin = dir.path().join("distill-app");
+    std::fs::write(&app_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        &app_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let status = Command::new(repo.join("scripts/mac-app.sh"))
-        .arg(&window)
+        .arg(&app_bin)
         .arg(dir.path())
         .arg("/opt/tools/bin/distill")
         .status()

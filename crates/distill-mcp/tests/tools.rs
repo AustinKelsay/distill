@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use distill_core::archive::Archive;
 use distill_core::runtime::{FakeRuntime, Stored};
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 use distill_core::{Harness, Home};
 use distill_mcp::Server;
 use serde_json::{Value, json};
@@ -34,17 +34,17 @@ fn home_in(dir: &Path) -> Home {
         SESSION.as_bytes(),
     )
     .unwrap();
-    distill_core::normalize::normalize(&home, false).unwrap();
+    distill_core::parse::parse_all(&home, false).unwrap();
     home
 }
 
-fn server(dir: &Path, reader: Reader) -> Server {
+fn server(dir: &Path, reader: Caller) -> Server {
     Server {
         home: home_in(dir),
         runtime: FakeRuntime::stopped()
             .with_model("small:8b", Stored::Here)
             .runtime(),
-        reader,
+        caller: reader,
     }
 }
 
@@ -61,8 +61,8 @@ fn call(s: &Server, tool: &str, args: Value) -> (bool, String) {
     (result["isError"] == true, text.to_string())
 }
 
-fn ollama() -> Reader {
-    Reader::model(Some("ollama"), Some("small:8b"))
+fn ollama() -> Caller {
+    Caller::model(Some("ollama"), Some("small:8b"))
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn with_secret(s: &Server, key: &str) {
             body.as_bytes(),
         )
         .unwrap();
-    distill_core::normalize::normalize(&s.home, false).unwrap();
+    distill_core::parse::parse_all(&s.home, false).unwrap();
     distill_core::findings::scan_all(&s.home, &s.home.load_config().unwrap_or_default()).unwrap();
 }
 
@@ -331,7 +331,7 @@ fn a_trusted_model_lists_findings_by_fingerprint_and_where_one_appears() {
         .map(|e| serde_json::to_value(e).unwrap()["result"].clone())
         .collect();
     assert_eq!(results, ["findings"; 6]);
-    assert!(log.iter().all(|e| e.reader == ollama()));
+    assert!(log.iter().all(|e| e.caller == ollama()));
 }
 
 /// Every tool, with arguments that a trusted reader would be served.
@@ -362,9 +362,9 @@ fn every_tool(s: &Server) -> Vec<(String, Value)> {
 #[test]
 fn with_no_provider_or_an_untrusted_one_every_tool_returns_the_refusal_and_nothing_else() {
     for reader in [
-        Reader::model(None, None),
-        Reader::model(Some("unheard-of"), Some("m")),
-        Reader::model(Some("ollama"), Some("big:cloud")),
+        Caller::model(None, None),
+        Caller::model(Some("unheard-of"), Some("m")),
+        Caller::model(Some("ollama"), Some("big:cloud")),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let s = server(tmp.path(), reader.clone());
@@ -641,7 +641,7 @@ fn top_level_only_filters_subagent_sessions_in_mcp_list_and_search() {
     )
     .unwrap();
     drop(a);
-    distill_core::normalize::normalize(&home, false).unwrap();
+    distill_core::parse::parse_all(&home, false).unwrap();
     distill_core::findings::scan_all(&home, &distill_core::config::Config::default()).unwrap();
     distill_core::index::build(&home).unwrap();
 
@@ -650,7 +650,7 @@ fn top_level_only_filters_subagent_sessions_in_mcp_list_and_search() {
         runtime: FakeRuntime::stopped()
             .with_model("small:8b", Stored::Here)
             .runtime(),
-        reader: ollama(),
+        caller: ollama(),
     };
 
     let (err, all_list) = call(&s, "list_sessions", json!({}));

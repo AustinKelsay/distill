@@ -22,7 +22,7 @@ impl Tool for ListFindings {
              values themselves: each fingerprint's short form (as placeholders show it, \
              `[secret: <kind> #<fingerprint>]`), its kind, how many sessions it appears in, \
              their harnesses, and when it was first and last seen. By default it lists secrets, \
-             most widespread first: the rotation list. Filter by kind (`secrets`, `personal`, \
+             most widespread first: exposed secrets. Filter by kind (`secrets`, `personal`, \
              `all`, or one kind such as `github_token`), harness, machine and session start date; sort \
              by spread or recency. At most {PAGE_MAX} fingerprints per call. Given a \
              `fingerprint` (whole or its short form), it instead lists every session that value \
@@ -40,7 +40,7 @@ impl Tool for ListFindings {
                 "fingerprint": {"type": "string", "description": "A fingerprint or its short form: list every session it appears in. The other arguments are then ignored."},
                 "kind": {"type": "string", "description": "secrets (the default), personal, all, or one kind's name as placeholders write it."},
                 "harness": {"type": "string", "enum": harnesses, "description": "Only this harness's sessions."},
-                "machine": {"type": "string", "description": "Only sessions captured on this machine: a spoke by its name, or hub for the hub's own. A spoke's session keys start with its name and a colon."},
+                "machine": {"type": "string", "description": "Only sessions captured on this machine: a linked machine by its name, or primary (hub) for the primary machine's own. A linked machine's session keys start with its name and a colon."},
                 "since": {"type": "string", "description": "Only sessions that started on or after this day, YYYY-MM-DD (UTC)."},
                 "until": {"type": "string", "description": "Only sessions that started on or before this day, YYYY-MM-DD (UTC)."},
                 "sort": {"type": "string", "enum": ["spread", "recent"], "description": "spread (most sessions first, the default) or recent (most recently seen first)."},
@@ -52,9 +52,9 @@ impl Tool for ListFindings {
     }
 
     fn call(&self, server: &Server, args: &Value) -> Result<String, String> {
-        let (home, runtime, reader) = (&server.home, &server.runtime, &server.reader);
+        let (home, runtime, caller) = (&server.home, &server.runtime, &server.caller);
         if let Some(asked) = string(args, "fingerprint")? {
-            return answer(read::where_found(home, runtime, reader, &asked), |l| {
+            return answer(read::where_found(home, runtime, caller, &asked), |l| {
                 l.text()
             });
         }
@@ -75,7 +75,7 @@ impl Tool for ListFindings {
         };
         let page = page(args, PAGE_MAX)?;
         answer(
-            read::fingerprints(home, runtime, reader, &filter, order, page),
+            read::fingerprints(home, runtime, caller, &filter, order, page),
             |f| f.text(),
         )
     }

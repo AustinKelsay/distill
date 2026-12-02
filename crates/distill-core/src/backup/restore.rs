@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::BackupKey;
 use super::run::{FileRef, RunRecord, Scratch, last_run, read_record};
-use super::store::Store;
+use super::storage::Store;
 use crate::archive;
 use crate::config::BackupTarget;
 use crate::home::{Home, Keep};
@@ -87,7 +87,7 @@ pub fn restore_target(
         kind: kind.unwrap_or("folder").into(),
         path: folder,
         cards: false,
-        vectors: false,
+        semantic_index: false,
         settings,
     })
 }
@@ -161,7 +161,7 @@ pub fn restore(
             }
             let bytes = file_bytes(store, key, &scratch, rel, f, rec.number)?;
             report.files += 1;
-            if let Some(machine) = Home::spoke_manifest(rel) {
+            if let Some(machine) = Home::linked_manifest(rel) {
                 spokes.push((machine, bytes));
                 continue;
             }
@@ -329,7 +329,7 @@ pub fn verify(
     // the target lacks a part of is counted below, with the other files; one that doesn't
     // decrypt is corrupt, as this home's is (the full check below counts it again by part).
     for (rel, f) in &rec.files {
-        if Home::spoke_manifest(rel).is_none()
+        if Home::linked_manifest(rel).is_none()
             || f.parts.iter().any(|p| !present.contains(&p.object))
         {
             continue;
@@ -462,7 +462,7 @@ fn restorable(rel: &str) -> bool {
     !rel.starts_with("raw/")
         && matches!(
             Home::keep(rel),
-            Some(Keep::Always | Keep::Cards | Keep::Vectors)
+            Some(Keep::Always | Keep::Cards | Keep::SemanticIndex)
         )
         && rel
             .split('/')
@@ -495,7 +495,7 @@ mod tests {
     use super::*;
     use crate::archive::Archive;
     use crate::backup::run::run_name;
-    use crate::backup::{run, store};
+    use crate::backup::{run, storage as store};
     use crate::config::BackupTarget;
     use crate::harness::Harness;
     use crate::util::append_jsonl;
@@ -570,7 +570,7 @@ mod tests {
             kind: "folder".into(),
             path: Some(dir.path().join("drive")),
             cards: false,
-            vectors: false,
+            semantic_index: false,
             settings: Default::default(),
         };
         run(&home, &target).unwrap();
@@ -597,8 +597,8 @@ mod tests {
     #[test]
     fn a_restored_home_has_the_same_raw_archive_and_rebuilds_the_same_sessions() {
         let (dir, home, target) = backed_up();
-        let recovery = BackupKey::existing(&home).unwrap().unwrap().recovery();
-        let key = BackupKey::from_recovery(recovery.expose_secret()).unwrap();
+        let key_text = BackupKey::existing(&home).unwrap().unwrap().key_text();
+        let key = BackupKey::from_key_text(key_text.expose_secret()).unwrap();
         let store = store::open(&target, false).unwrap();
 
         let other = BackupKey::create(&Home::new(dir.path().join("elsewhere"))).unwrap();
@@ -649,10 +649,10 @@ mod tests {
         }
 
         // The tick's parse step rebuilds the same sessions from it.
-        crate::normalize::normalize(&home, false).unwrap();
-        crate::normalize::normalize(&restored, false).unwrap();
+        crate::parse::parse_all(&home, false).unwrap();
+        crate::parse::parse_all(&restored, false).unwrap();
         let sessions = |h: &Home| {
-            let mut s: Vec<_> = crate::normalize::read_session_list(h)
+            let mut s: Vec<_> = crate::parse::read_session_list(h)
                 .unwrap()
                 .into_iter()
                 .map(|m| serde_json::to_value(m).unwrap())
@@ -767,9 +767,9 @@ mod tests {
         fs::write(objects.join(&part[..2]).join(part), "not sealed").unwrap();
         let check = verify(&home, "drive", &*store, &key, false).unwrap();
         assert_eq!(check.corrupt, 1, "{check:?}");
-        crate::normalize::normalize(&restored, false).unwrap();
+        crate::parse::parse_all(&restored, false).unwrap();
         let keys = |h: &Home| -> Vec<String> {
-            let mut k: Vec<String> = crate::normalize::read_session_list(h)
+            let mut k: Vec<String> = crate::parse::read_session_list(h)
                 .unwrap()
                 .iter()
                 .map(|m| m.key())

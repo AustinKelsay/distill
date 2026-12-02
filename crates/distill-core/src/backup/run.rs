@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::BackupKey;
-use super::store::{self, Store};
+use super::storage::{self as store, Store};
 use crate::archive::{Archive, expected_blobs, parse_manifest};
 use crate::config::BackupTarget;
 use crate::home::{Home, Keep};
@@ -519,10 +519,10 @@ fn run_into(
             // manifest too.
             Some(Keep::Always) => {
                 !rel.starts_with("raw/")
-                    && (!Home::in_spoke_raw(&rel) || Home::spoke_manifest(&rel).is_some())
+                    && (!Home::in_linked_raw(&rel) || Home::linked_manifest(&rel).is_some())
             }
             Some(Keep::Cards) => target.cards,
-            Some(Keep::Vectors) => target.vectors,
+            Some(Keep::SemanticIndex) => target.semantic_index,
             Some(Keep::Never) | None => false,
         };
         // The backup log as it stands: this run's own line is written after it, for the next.
@@ -530,8 +530,8 @@ fn run_into(
             continue;
         }
         let bytes = fs::read(entry.path()).with_context(|| format!("read {rel}"))?;
-        // A spoke's manifest grows by appends as a log does (ADR 0010).
-        if logs.contains(&rel) || Home::spoke_manifest(&rel).is_some() {
+        // A linked machine's manifest grows by appends as a log does (ADR 0010).
+        if logs.contains(&rel) || Home::linked_manifest(&rel).is_some() {
             // Only the whole lines, and of them only what the last run didn't cover, unless the
             // log no longer starts with what it covered.
             let whole = &bytes[..bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)];
@@ -798,7 +798,7 @@ mod tests {
             kind: "folder".into(),
             path: Some(dir.path().join("drive")),
             cards: false,
-            vectors: false,
+            semantic_index: false,
             settings: Default::default(),
         };
         (dir, home, target)

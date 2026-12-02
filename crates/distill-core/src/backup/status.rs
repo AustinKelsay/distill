@@ -102,7 +102,7 @@ pub fn tick(home: &Home, config: &Config, deadline: Deadline) -> Result<TickBack
     let log = super::run::log(home)?;
     let mut done = TickBackups::default();
     for t in targets(config, None)? {
-        let started = || super::store::open(&t, false).is_ok();
+        let started = || super::storage::open(&t, false).is_ok();
         // A target backed up to under an older key is sent everything again, and fails while
         // its drive is away, as it did before.
         if log.iter().any(|l| l.ok && l.target == t.name)
@@ -199,7 +199,7 @@ mod tests {
             kind: "folder".into(),
             path: Some(path),
             cards: false,
-            vectors: false,
+            semantic_index: false,
             settings: Default::default(),
         }
     }
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn a_new_key_starts_every_target_over_and_the_old_key_still_opens_its_runs() {
         use crate::backup::run::{last_run, read_record};
-        use crate::backup::store;
+        use crate::backup::storage as store;
         use age::secrecy::ExposeSecret;
 
         let (dir, home, config) = setup(&[("drive", "drive")]);
@@ -326,12 +326,12 @@ mod tests {
         let new = BackupKey::replace(&home).unwrap();
         let again = BackupKey::existing(&home).unwrap().unwrap();
         assert_eq!(
-            again.recovery().expose_secret(),
-            new.recovery().expose_secret()
+            again.key_text().expose_secret(),
+            new.key_text().expose_secret()
         );
         assert_ne!(
-            new.recovery().expose_secret(),
-            old.recovery().expose_secret()
+            new.key_text().expose_secret(),
+            old.key_text().expose_secret()
         );
         assert_eq!(status(&home, &config, 1).unwrap()[0].last_ok, None);
 

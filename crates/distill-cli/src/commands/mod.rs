@@ -1,10 +1,10 @@
 //! One module per command. Each has an `Args` and a `run`.
 
+pub mod app;
 pub mod backup;
 pub mod export;
 pub mod exposure;
 pub mod findings;
-pub mod gui;
 pub mod harnesses;
 pub mod init;
 pub mod list;
@@ -43,7 +43,7 @@ pub struct FilterArgs {
     /// Only this harness's sessions
     #[arg(long)]
     pub harness: Option<String>,
-    /// Only this machine's sessions: a spoke by its name, or `hub` for this hub's own
+    /// Only this machine's sessions: a linked machine by its name, or `primary` (`hub`) for the primary machine's own
     #[arg(long)]
     pub machine: Option<String>,
     /// Only sessions that worked in this folder or one inside it
@@ -61,7 +61,7 @@ pub struct FilterArgs {
     /// Include mirrors of sessions already in the archive
     #[arg(long)]
     pub mirrors: bool,
-    /// Include sessions the previous build's steward ran
+    /// Include legacy automated sessions from DISTILL v1
     #[arg(long)]
     pub steward: bool,
     /// Only sessions whose card has this tag, ignoring case; repeat for sessions with all of them
@@ -102,7 +102,7 @@ pub struct FilterArgs {
     /// Only sessions whose card has this outcome: done, partly_done, failed or unknown
     #[arg(long)]
     pub outcome: Option<String>,
-    /// Only top-level sessions (leave out subagent sessions whose parent is in the archive)
+    /// Only top-level sessions (leave out child sessions whose parent is in the archive)
     #[arg(long = "top-level")]
     pub top_level: bool,
 }

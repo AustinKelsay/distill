@@ -11,7 +11,7 @@ use distill_core::harness::Harness;
 use distill_core::home::Home;
 use distill_core::runtime::LocalRuntime;
 use distill_core::tick::Deadline;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 
 const CARD: &str =
     r#"{"title":"Rename the widget","summary":"Renamed it.","tags":["ui"],"outcome":"done"}"#;
@@ -85,7 +85,7 @@ fn home_with_a_session(trusted: bool) -> (tempfile::TempDir, Home, Config) {
     )
     .unwrap();
     drop(a);
-    distill_core::normalize::normalize(&home, false).unwrap();
+    distill_core::parse::parse_all(&home, false).unwrap();
     let mut config = Config {
         harnesses: vec![],
         ..Default::default()
@@ -108,27 +108,27 @@ fn the_model_steps_run_with_a_trusted_providers_models_and_read_as_that_provider
 
     let r = distill_core::cards::write(&home, &config, &runtime, Deadline::NONE).unwrap();
     assert_eq!((r.written, r.failed), (1, 0), "{r:?}");
-    let r = distill_core::index::vectors::build(&home, &config, &runtime, Deadline::NONE).unwrap();
+    let r = distill_core::index::semantic::build(&home, &config, &runtime, Deadline::NONE).unwrap();
     assert_eq!((r.embedded, r.failed), (1, 0), "{r:?}");
 
-    let readers: Vec<Reader> = distill_core::readlog::list(&home, None, usize::MAX)
+    let callers: Vec<Caller> = distill_core::readlog::list(&home, None, usize::MAX)
         .unwrap()
         .into_iter()
-        .map(|e| e.reader)
+        .map(|e| e.caller)
         .collect();
     assert!(
-        readers.contains(&Reader::model(Some("maple"), Some("chat-small"))),
-        "{readers:?}"
+        callers.contains(&Caller::model(Some("maple"), Some("chat-small"))),
+        "{callers:?}"
     );
     assert!(
-        readers.contains(&Reader::model(Some("maple"), Some("embed-small"))),
-        "{readers:?}"
+        callers.contains(&Caller::model(Some("maple"), Some("embed-small"))),
+        "{callers:?}"
     );
     assert!(
-        !readers
+        !callers
             .iter()
-            .any(|r| matches!(r, Reader::Model { provider: Some(p), .. } if p == "ollama")),
-        "{readers:?}"
+            .any(|r| matches!(r, Caller::Model { provider: Some(p), .. } if p == "ollama")),
+        "{callers:?}"
     );
 }
 

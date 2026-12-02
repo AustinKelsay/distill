@@ -30,20 +30,20 @@ pub struct ExportEntry {
     pub error: Option<String>,
 }
 
-/// Export this spoke's captures from byte `since` of its manifest to `out`, and log it. Only a
-/// spoke exports: its `[spoke]` names it to the hub.
+/// Export this linked machine's captures from byte `since` of its manifest to `out`, and log it.
+/// Only a linked machine exports: its `[linked]` table names it to the primary machine.
 pub fn export(home: &Home, since: u64, out: &mut dyn Write) -> Result<Transfer> {
-    let Some(spoke) = home.spoke()? else {
+    let Some(linked) = home.linked()? else {
         bail!(
-            "only a spoke exports, and this home has no [spoke]: set one up with `distill init \
-             --spoke <machine>`"
+            "only a linked machine exports, and this home has no [linked]: set one up with \
+             `distill init --linked <machine>`"
         );
     };
-    // A sweep here waits, so the manifest and the blobs it names stay as they were read.
+    // A sweep here waits, so the manifest and the captures it names stay as they were read.
     let _lock = home.lock_archive()?;
-    // What went before an export stopped short (the hub hung up) is logged too.
+    // What went before a capture export stopped short (the primary machine hung up) is logged too.
     let mut sent = Transfer::default();
-    let result = archive::export(home, &spoke.machine, since, out, &mut sent);
+    let result = archive::export(home, &linked.machine, since, out, &mut sent);
     let entry = ExportEntry {
         at: now_rfc3339(),
         sent: sent.clone(),
@@ -129,8 +129,8 @@ pub fn pull(
     only: Option<&str>,
     deadline: Deadline,
 ) -> Result<PullReport> {
-    if home.spoke()?.is_some() {
-        bail!("a spoke pulls from no machine: it only captures");
+    if home.linked()?.is_some() {
+        bail!("a linked machine pulls from no machine: it only captures");
     }
     if config.machines.is_empty() {
         return Ok(PullReport {
@@ -229,7 +229,7 @@ pub fn add(config: &mut Config, name: &str, host: &str, command: &str) -> Result
         command: (!command.is_empty()).then(|| command.to_string()),
     };
     m.check()?;
-    crate::home::not_hub(&m.name)?;
+    crate::home::not_reserved_machine(&m.name)?;
     if config.machines.iter().any(|x| x.name == m.name) {
         bail!("a machine is already named {:?}", m.name);
     }
@@ -247,8 +247,8 @@ pub fn check(home: &Home, m: &MachineConfig) -> Result<String> {
 /// [`check`], over `ssh`. Then it asks the spoke to run something other than the export: a key
 /// limited to the export (`docs/machines.md`) is refused, and one that isn't runs it.
 fn check_with(home: &Home, m: &MachineConfig, ssh: &str) -> Result<String> {
-    if home.spoke()?.is_some() {
-        bail!("a spoke pulls from no machine: it only captures");
+    if home.linked()?.is_some() {
+        bail!("a linked machine pulls from no machine: it only captures");
     }
     let (pulled, waiting) = over_ssh(home, m, Want::Check, ssh, CHECK_QUIET, Some(CHECK_LIMIT));
     let answers = match (pulled.error, waiting) {
@@ -261,17 +261,17 @@ fn check_with(home: &Home, m: &MachineConfig, ssh: &str) -> Result<String> {
     if String::from_utf8_lossy(&out).contains(UNLIMITED) {
         bail!(
             "{answers}, but this key can run any command on {}: limit it to the export in the \
-             spoke's authorized_keys (docs/machines.md)",
+             linked machine's authorized_keys (docs/machines.md)",
             m.host
         );
     }
     // Refused as `distill export --ssh` refuses: its forced command. Only `restrict` on the
     // same line also turns off forwarding, which no command run can show.
-    // The spoke's `distill` exits 1 on an error; ssh itself exits 255.
+    // The linked machine's `distill` exits 1 on an error; ssh itself exits 255.
     if code == Some(1) && String::from_utf8_lossy(&err).contains(ONLY_EXPORT) {
         Ok(format!(
-            "{answers}; the spoke runs only the export for its key (keep `restrict` on that \
-             line too: docs/machines.md)"
+            "{answers}; the linked machine runs only the export for its key (keep `restrict` on \
+             that line too: docs/machines.md)"
         ))
     } else {
         Ok(format!(
@@ -613,7 +613,6 @@ fn killed(status: &std::process::ExitStatus) -> bool {
 mod tests {
     use super::*;
     use crate::archive::Archive;
-    use crate::config::Spoke;
     use crate::harness::Harness;
     use std::fs;
 
@@ -754,8 +753,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             limited,
-            "me@nas answers as nas, with nothing new to pull; the spoke runs only the export for \
-             its key (keep `restrict` on that line too: docs/machines.md)"
+            "me@nas answers as nas, with nothing new to pull; the linked machine runs only the \
+             export for its key (keep `restrict` on that line too: docs/machines.md)"
         );
         // A key that runs any command.
         let any = check("printf distill-unlimited").unwrap_err().to_string();
@@ -880,7 +879,8 @@ mod tests {
             ("pi", "-oProxyCommand=x", "", "not a host"),
             ("pi", " ", "", "not a host"),
             ("pi", "me@pi", "-oProxyCommand=x", "not a command"),
-            ("hub", "me@hub", "", "can't name a spoke"),
+            ("hub", "me@hub", "", "can't name a linked machine"),
+            ("primary", "me@primary", "", "can't name a linked machine"),
         ] {
             let e = add(&mut config, name, host, command).unwrap_err();
             assert!(format!("{e:#}").contains(says), "{name} {host}: {e:#}");
@@ -956,7 +956,7 @@ mod tests {
         let home = Home::new(dir.path());
         home.ensure().unwrap();
         Config {
-            spoke: Some(Spoke {
+            linked: Some(crate::config::LinkedMachine {
                 machine: "nas".into(),
             }),
             ..Config::default()

@@ -9,9 +9,9 @@ use crate::output::out;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Only this reader's reads: `owner`, `distill`, a provider, or `provider/model`
-    #[arg(long)]
-    reader: Option<String>,
+    /// Only this caller's reads: `owner`, `distill`, a provider, or `provider/model`
+    #[arg(long, alias = "reader")]
+    caller: Option<String>,
     /// Only lines written on or after this day, YYYY-MM-DD (UTC)
     #[arg(long)]
     since: Option<String>,
@@ -29,7 +29,7 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             .transpose()
     };
     let filter = LogFilter {
-        reader: a.reader.clone(),
+        caller: a.caller.clone(),
         since: day(&a.since)?,
         until: day(&a.until)?,
     };
@@ -39,7 +39,7 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             println!(
                 "{}  {:<28} {:<36} {}",
                 e.at,
-                e.reader.to_string(),
+                e.caller.to_string(),
                 e.session.as_deref().unwrap_or(match e.result {
                     ReadResult::Listed { .. } => "(a list of sessions)",
                     ReadResult::StreamStarted { .. } | ReadResult::StreamCompleted { .. } => {

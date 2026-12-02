@@ -1,0 +1,76 @@
+        title: DISTILL
+      text: Your session archive
+      nav: Screens
+        nav-setup: Setup
+        text: Setup
+        nav-overview: Overview
+        text: Overview
+        nav-sessions: Sessions
+        text: Sessions
+        nav-findings: Findings
+        text: Findings
+        nav-reveals: Reveals
+        text: Reveals
+        nav-read-log: Read log
+        text: Read log
+        nav-guide: Guide
+        text: Guide
+        title: Guide
+      text: How DISTILL works, and who reads what
+      start: Start setup
+        label: Start setup
+      hero: DISTILL: Data Infrastructure for Storing, Tagging, Indexing & Logging, Locally
+        wordmark: DISTILL
+        text: D
+        text: ata
+        text: I
+        text: nfrastructure
+        text: for
+        text: S
+        text: toring,
+        text: T
+        text: agging,
+        text: I
+        text: ndexing
+        text: & 
+        text: L
+        text: ogging,
+        text: L
+        text: ocally
+      text: A private, searchable local archive of your agent sessions
+      how: How it works
+          title: How it works
+        text: 1
+        text: Capture
+        text: Every hour DISTILL copies the sessions your agent harnesses keep (Claude Code, Codex, Cursor and others) into one local archive, so none is lost when a harness deletes old ones.
+        text: 2
+        text: Find
+        text: It finds secrets (keys, tokens, passwords) and personal details (names, email addresses, hosts) in every session.
+        text: 3
+        text: Organize (optional)
+        text: A card model you choose, here or at a trusted provider, writes your sessions' cards: a title, summary, tags and outcome. An embedding model, run on this machine (in Ollama or a local OpenAI-compatible server), builds the semantic index for search by meaning. Without either, word search still works.
+        text: 4
+        text: Search
+        text: Search finds sessions by words, and by meaning once the semantic index is built. You search and read here; callers at a trusted provider can too, through the distill command or the MCP server.
+      who: Who reads what
+          title: Who reads what
+        text: You, in this app
+        text: Everything, with secrets and personal details blurred until you click them.
+        text: Trusted providers
+        text: Session text with each secret replaced by a placeholder and personal details as written. A secret's value only when you approve the request under Reveals.
+        text: Anyone else
+        text: Nothing: every request is refused and logged.
+      text: The Trusted providers step of Setup decides which providers count as trusted. Every read, refusal and reveal is in the Read log.
+      use: Use it
+          title: Use it
+      text: In this app
+      text: Sessions to search and read, Findings for exposed secrets and personal details, Reveals when a caller asks for a secret's value, Read log for every read.
+      text: In a terminal
+      text: Search as a model at a trusted provider would see it:
+      text: distill search "<words>" --provider <provider>
+      text: For your agents
+      text: Give an agent the MCP server, named with the provider it runs at:
+      text: claude mcp add distill -- distill-mcp --provider <provider>
+      text: On other machines
+      text: Make each one a linked machine, which only captures, and install its schedule (`distill schedule install`); let this primary machine's SSH key in (docs/machines.md), then add it under Setup's Machines step: this machine pulls its captures on every tick.
+      text: distill init --linked <name>

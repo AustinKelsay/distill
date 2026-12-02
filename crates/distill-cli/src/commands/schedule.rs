@@ -12,7 +12,7 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print the timer definition without installing it
+    /// Print the schedule definition without installing it
     Print,
     Install,
     Uninstall,
@@ -38,7 +38,7 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
         }
         Cmd::Uninstall => {
             schedule::uninstall()?;
-            println!("Removed the DISTILL timer");
+            println!("Removed the DISTILL schedule");
         }
         Cmd::Status => println!(
             "{}",

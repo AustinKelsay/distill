@@ -4,7 +4,7 @@
 //! was built from.
 //!
 //! - **Reading.** The steward reads each session through the read path as a model
-//!   ([`Reader::model`] at the runtime's provider with `card_model`: Ollama on this machine, or
+//!   ([`Caller::model`] at the runtime's provider with `card_model`: Ollama on this machine, or
 //!   the trusted provider in `[steward.generation]`), so the read is logged and the model sees
 //!   placeholders for detected secrets.
 //! - **Writing.** The model's answer must be one JSON object of the card's fields
@@ -19,7 +19,7 @@
 //!   the config's is stale ([`Card::stale`]). It still describes its session, so it is shown as
 //!   any current card is, but the tick writes it again once no session is waiting for a card.
 //! - **Which sessions.** Every session but mirrors and the sessions the previous build's steward
-//!   produced, newest first, up to `sessions_per_run` each tick: first those with no current
+//!   produced, newest first, up to `sessions_per_tick` each tick: first those with no current
 //!   card, then those whose card is stale, so a new prompt or model never delays a session's
 //!   first card. Within each, sessions that failed before go after those never tried, so one bad
 //!   session never holds up the rest.
@@ -33,14 +33,14 @@ use crate::config::Config;
 use crate::detect::Detector;
 use crate::findings::{self, BuiltFrom, CardFinding, CardFindings, Findings, FingerprintKey};
 use crate::home::Home;
-use crate::model::{Originals, SessionMeta};
+use crate::model::{Originals, SessionFacts};
 use crate::model_step::{self, Failed};
-use crate::normalize;
+use crate::parse;
 use crate::read::{self, Range};
 use crate::runtime::LocalRuntime;
 use crate::tags::{self, TagsConfig};
 use crate::tick::Deadline;
-use crate::trust::Reader;
+use crate::trust::Caller;
 use crate::util::{clip, count, now_rfc3339, sha256_hex, write_json_pretty};
 
 /// The shape of a card file. A card of any other shape, such as the previous build's, counts as
@@ -224,7 +224,7 @@ pub fn parse_reply(answer: &str) -> std::result::Result<Reply, String> {
 
 /// A session's card as stored, current or not. A card that can't be read, or is of another
 /// shape, counts as absent.
-pub fn load(home: &Home, facts: &SessionMeta) -> Option<Card> {
+pub fn load(home: &Home, facts: &SessionFacts) -> Option<Card> {
     let text = std::fs::read_to_string(home.card_path(
         facts.machine.as_deref(),
         facts.harness,
@@ -238,7 +238,7 @@ pub fn load(home: &Home, facts: &SessionMeta) -> Option<Card> {
 
 /// Whether `card` is current with `findings`, the session's current findings: built from the
 /// session's events and secret findings as they are now, scanned, and holding no secret.
-pub fn is_current(card: &Card, facts: &SessionMeta, findings: &Findings) -> bool {
+pub fn is_current(card: &Card, facts: &SessionFacts, findings: &Findings) -> bool {
     let Some(scanned) = findings.card.as_ref() else {
         return false;
     };
@@ -250,7 +250,7 @@ pub fn is_current(card: &Card, facts: &SessionMeta, findings: &Findings) -> bool
 /// The session's card when it is current with `findings`, the session's current findings: built
 /// from the session's events and secret findings as they are now, scanned, and holding no secret.
 /// Otherwise None: an out-of-date card is not shown.
-pub fn current(home: &Home, facts: &SessionMeta, findings: &Findings) -> Option<Card> {
+pub fn current(home: &Home, facts: &SessionFacts, findings: &Findings) -> Option<Card> {
     let card = load(home, facts)?;
     is_current(&card, facts, findings).then_some(card)
 }
@@ -261,7 +261,7 @@ pub fn stored_current(
     home: &Home,
     config: &Config,
     key: Option<&FingerprintKey>,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
 ) -> Option<(Card, Vec<CardFinding>)> {
     let key = key?;
     let f = findings::load(home, facts).filter(|f| f.is_current(facts, key, config))?;
@@ -273,7 +273,7 @@ pub fn stored_current(
 /// hold a secret's value is discarded, so that the tick writes it again.
 pub(crate) fn rescan(
     home: &Home,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
     key: &FingerprintKey,
     detector: &Detector,
 ) -> Option<CardFindings> {
@@ -295,7 +295,7 @@ pub(crate) fn rescan(
 
 /// Whether a session gets a card: not a mirror of a session in the archive, and not one the
 /// previous build's steward produced.
-pub fn wanted(facts: &SessionMeta, originals: &Originals) -> bool {
+pub fn wanted(facts: &SessionFacts, originals: &Originals) -> bool {
     !facts.is_duplicate(originals) && !facts.steward
 }
 
@@ -379,7 +379,7 @@ fn cannot_run(config: &Config, runtime: &LocalRuntime) -> std::result::Result<St
 }
 
 /// Write cards for the sessions whose card is missing or out of date, then for those whose card
-/// is stale, newest first within each, up to `sessions_per_run`, taking none once `deadline` has
+/// is stale, newest first within each, up to `sessions_per_tick`, taking none once `deadline` has
 /// passed. Skipped, with the reason in the report, when `card_model` is not set or no
 /// runtime can run it. One writer at a time.
 pub fn write(
@@ -399,15 +399,15 @@ pub fn write(
         }
     };
     let _lock = home.lock("cards")?;
-    let all = normalize::read_session_list(home)?;
+    let all = parse::read_session_list(home)?;
     let originals = Originals::of(&all);
     let key = FingerprintKey::existing(home).ok().flatten();
     let mut r = CardReport {
         model: Some(model.clone()),
         ..Default::default()
     };
-    let mut pending: Vec<&SessionMeta> = Vec::new();
-    let mut stale: Vec<&SessionMeta> = Vec::new();
+    let mut pending: Vec<&SessionFacts> = Vec::new();
+    let mut stale: Vec<&SessionFacts> = Vec::new();
     for facts in all.iter().filter(|f| wanted(f, &originals)) {
         r.sessions += 1;
         match stored_current(home, config, key.as_ref(), facts) {
@@ -420,13 +420,13 @@ pub fn write(
     r.stale = stale.len() as u64;
     let stale_keys: BTreeSet<String> = stale.iter().map(|f| f.key()).collect();
     let provider = runtime.provider();
-    let reader = Reader::model(Some(provider.as_ref()), Some(&model));
+    let reader = Caller::model(Some(provider.as_ref()), Some(&model));
     let ran = model_step::run(
         &home.card_failures_path(),
         &all,
         pending,
         stale,
-        config.steward.sessions_per_run,
+        config.steward.sessions_per_tick,
         deadline,
         |facts| write_one(home, config, runtime, &reader, &model, facts),
     )?;
@@ -453,9 +453,9 @@ fn write_one(
     home: &Home,
     config: &Config,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     model: &str,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
 ) -> std::result::Result<(), Failed> {
     let text = model_step::served_text(read::read(
         home,
@@ -500,7 +500,7 @@ enum Store {
 }
 
 /// Scan `card` like session text and store it with its findings, unless it holds a secret.
-fn store(home: &Home, config: &Config, facts: &SessionMeta, card: &Card) -> Result<(), Store> {
+fn store(home: &Home, config: &Config, facts: &SessionFacts, card: &Card) -> Result<(), Store> {
     let key = FingerprintKey::open(home).map_err(Store::Failed)?;
     let detector = Detector::new(&findings::owner(config));
     let found = findings::find_in_fields(card.fields(), &key, &detector);
@@ -581,7 +581,7 @@ pub struct CardProgress {
 /// step could run is taken from the last tick that ran it.
 pub fn progress(home: &Home) -> Result<CardProgress> {
     let config = home.load_config().unwrap_or_default();
-    let all = normalize::read_session_list(home)?;
+    let all = parse::read_session_list(home)?;
     let originals = Originals::of(&all);
     let key = FingerprintKey::existing(home).ok().flatten();
     let failures = model_step::load_failures(&home.card_failures_path());
@@ -743,7 +743,7 @@ impl Shown {
     /// the card's findings and for anyone else without, its tags as [`tags::view`] shows them.
     pub(crate) fn of(
         home: &Home,
-        facts: &SessionMeta,
+        facts: &SessionFacts,
         findings: &Findings,
         for_owner: bool,
         config: &Config,

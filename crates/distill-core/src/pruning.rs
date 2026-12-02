@@ -77,7 +77,7 @@ fn days(days: f64, setting: String) -> Retention {
 
 /// OpenCode's spilled tool outputs, in `tool-output/` beside each database DISTILL reads.
 fn opencode(roots: &[PathBuf]) -> Retention {
-    use crate::normalize::opencode::{SPILL_DIR, SPILL_RETENTION_DAYS, database, spill_dir};
+    use crate::parse::opencode::{SPILL_DIR, SPILL_RETENTION_DAYS, database, spill_dir};
     let dirs: Vec<String> = roots
         .iter()
         .map(|r| spill_dir(&database(r)).display().to_string())

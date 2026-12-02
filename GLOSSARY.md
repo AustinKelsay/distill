@@ -1,191 +1,283 @@
 # DISTILL
 
-A private, searchable archive of every session the owner's local agent harnesses record. It exists so that distilling, training and analysis can start later from a search, without any session being lost or leaked first.
+A private, searchable local **Archive** of **Sessions** from the **Owner**'s **Harnesses** across one or more **Machines**. It exists so that distilling, training, and analysis can start later from a search, without any **Session** being lost or leaked first.
 
 ## Language
 
-### Capture
+### Core
+
+**Owner**:
+The person whose **Sessions** these are, and the only one who approves anything.
+_Avoid_: User, human, admin
+
+**Home**:
+The local folder on a **Machine** holding DISTILL's configuration, keys, logs, **Raw archive**, and derived data.
+_Avoid_: Data dir, root, vault
+
+**Archive**:
+The complete, searchable collection of captured **Sessions** and everything DISTILL derives from them.
+_Avoid_: Store, database, history
+
+**Raw archive**:
+The append-only store of exact **Captures** from which everything else in the **Archive** can be rebuilt.
+_Avoid_: Raw, store, vault
+
+**App**:
+The desktop application where the **Owner** sets up DISTILL, searches and reads **Sessions**, inspects **Findings**, and approves **Reveals**.
+_Avoid_: Window, GUI, UI
+
+### Capture & Parsing
 
 **Harness**:
-A local agent program that records sessions on this machine, such as Claude Code or Codex.
+An agent program that records **Sessions**, such as Claude Code or Codex.
 _Avoid_: Source, tool, agent app
 
-**Session**:
-One recorded run of work between the owner and an agent in a harness.
-_Avoid_: Conversation, thread, chat, transcript
+**Sweep**:
+Copying new and changed **Harness** files and database sessions into the **Raw archive**.
+_Avoid_: Ingest, collect, sync
 
 **Capture**:
-An exact copy of one harness file as it stood at one moment, or one session exported from a harness's database.
+An exact copy of one **Harness** file at one moment, or one **Session** extracted from a **Harness**'s database.
 _Avoid_: Snapshot, blob, backup
 
 **Capture hash**:
-The content hash that names a capture in the raw archive.
-_Avoid_: Fingerprint (a finding's), checksum
+The content hash identifying a **Capture** in the **Raw archive**.
+_Avoid_: Fingerprint, checksum
 
-**Raw archive**:
-The append-only store of every capture. Everything DISTILL knows about a session can be rebuilt from it, and it cannot be rebuilt from anything but a backup of it.
-_Avoid_: Raw, store, vault
+**Parse**:
+Turning **Captures** in the **Raw archive** into **Events** and **Session facts**.
+_Avoid_: Normalize, import
 
-**Event**:
-One step of a session in DISTILL's common shape: a message, a tool call, a tool result or reasoning.
-_Avoid_: Record, turn, entry
+**Session**:
+One recorded stretch of work between the **Owner** and an agent in a **Harness**.
+_Avoid_: Conversation, thread, chat, transcript
+
+**Session key**:
+The unique address of a **Session** in the **Archive**: its **Harness** and harness ID, prefixed with its **Machine** for a **Linked machine**.
+_Avoid_: Session ID
 
 **Session facts**:
-What DISTILL records about a session without holding any of its text: harness, models, project, branch, times and counts.
+Structured properties extracted for a **Session** outside its **Events**: **Harness**, **Machine**, models, **Project**, branch, times, tree links, and counts.
 _Avoid_: Metadata, meta
 
+**Event**:
+One step of a **Session** in DISTILL's common shape: a system instruction, a message, reasoning, a tool call, or a tool result.
+_Avoid_: Record, turn, entry
+
+**Turn**:
+One message sent by the **Owner** in a **Session**.
+_Avoid_: Event, round
+
 **Project**:
-The folder a session worked in.
+The folder a **Session** worked in.
 _Avoid_: Repo, workspace, cwd
 
 **Mirror**:
-A session that repeats another session already in the archive, because one harness ran another.
+A **Session** that repeats another **Session** already in the **Archive** because one **Harness** ran another.
 _Avoid_: Duplicate, copy
 
+**Top-level session**:
+A **Session** started directly by the **Owner**, with no parent **Session** in the **Archive**.
+_Avoid_: Root session
+
+**Child session**:
+A **Session** started by another **Session**, such as a subagent or delegated task.
+_Avoid_: Subagent session, sub-session
+
 **Started from**:
-For a session an agent started (a sub-agent, a delegated task), the session the owner started that led to it: the top of its chain of parents.
+The **Top-level session** at the top of a **Child session**'s parent chain.
 _Avoid_: Root, thread, origin
 
-**Format drift**:
-A harness changing how it records sessions, so that its captures, or some of their records, no longer become events. Seen as a sizable capture that parses to nothing, or as records of a type the parser doesn't know.
+**Format mismatch**:
+A **Harness** changing how it records **Sessions** so its **Captures** or some of their records no longer parse into **Events**.
+_Avoid_: Format drift, schema drift, parser error
 
 ### Organization
 
 **Card**:
-A short model-written description of a session: title, summary, tags and outcome.
-_Avoid_: Summary (one field of a card), label, annotation
+A short model-written description of a **Session**: title, summary, **Tags**, and **Outcome**.
+_Avoid_: Summary, digest, annotation
+
+**Outcome**:
+How a **Session** ended according to its **Card**: done, partly done, failed, or unknown.
+_Avoid_: Status, result
 
 **Tag**:
-A short topic on a card. A card keeps the tags its model wrote (lowercase); every face shows and filters each in its standard form (lowercase, with spaces and `_` as `-`), through the owner's aliases (`[tags.aliases]` in `config.toml`), and last with the tags the owner added to or hid on that session (`tags.json`).
+A short topic attached to a **Session**, combining the topics on its **Card** with **Tag aliases** and any tags the **Owner** added or hid.
 _Avoid_: Label, keyword, category
 
+**Tag alias**:
+A rule that maps one **Tag** spelling to another so matching topics show and filter as one.
+_Avoid_: Synonym, redirect
+
+**Invalidated card**:
+A **Card** whose **Session** has changed since it was written; it is hidden until rewritten.
+_Avoid_: Outdated card, expired card
+
 **Stale card**:
-A card written with another prompt or model than the steward's now. It still describes its session, so it is shown, and the steward writes it again once no session is waiting for a card. A card whose session has changed since is out of date instead, and is not shown.
+A **Card** written with an older prompt or model while its **Session** is unchanged; it is still shown and rewritten when no **Session** is waiting for a **Card**.
 _Avoid_: Old card, outdated card
 
 **Index**:
-The rebuildable search structure over events and cards, searchable by exact words and by meaning.
+The rebuildable search layer over **Events** and **Cards**, made of the **Word index** and the **Semantic index**.
 _Avoid_: Database, cache
 
+**Word index**:
+The exact keyword search index built over **Events** and **Cards** without calling a model.
+_Avoid_: Keyword index, full-text index
+
+**Semantic index**:
+The meaning-based search index built from local embeddings of what the **Owner** wrote and each **Card** summary.
+_Avoid_: Vectors, vector index
+
 **Steward**:
-The scheduled background work that scans sessions, writes cards and builds the index without being asked.
+The scheduled background work that tends the **Archive** without being asked.
 _Avoid_: Agent, daemon, worker
 
 **Tick**:
-One scheduled run of the steward's steps, from sweep to the last model step.
-_Avoid_: Run, job, cycle
+One full pass of the **Steward**'s steps, from **Sweep** through the last model step.
+_Avoid_: Job, cycle
 
 **Run log**:
-The record of what each tick did, and what it skipped or failed.
+The record of every **Tick** and standalone step run, including what it skipped or failed.
 _Avoid_: Activity, history
+
+**Schedule**:
+The OS-managed periodic trigger that runs a **Tick** on a fixed interval.
+_Avoid_: Timer, cron
 
 ### Privacy
 
-**Owner**:
-The person whose sessions these are, and the only one who approves anything.
-_Avoid_: User, human, admin
-
 **Provider**:
-Whoever runs a model: a runtime on this machine or a remote service. The window lists them under Trusted AI.
-_Avoid_: Vendor, backend, harness
+Whoever runs a model: a local runtime on this **Machine** or a remote hosted service.
+_Avoid_: Vendor, backend, harness, AI service
 
 **Local provider**:
-A provider that runs on this machine—a local model runtime or a local program reading the archive.
+A **Provider** that runs on this **Machine** — a local model runtime or a local program reading the **Archive**.
 
 **Trusted provider**:
-A provider whose models or local programs may read session text. Local providers always are; a remote provider is once the owner marks it trusted.
-_Avoid_: Private provider, allowed provider, designated provider
+A **Provider** whose models or local programs may read **Session** text. **Local providers** always are; a remote **Provider** is once the **Owner** marks it trusted.
+_Avoid_: Private provider, allowed provider, designated provider, trusted AI
 
-**Reader**:
-Whoever asks DISTILL for session text: the owner, a model or local program at a named provider, or DISTILL itself for work that uses no model.
-_Avoid_: Client, caller, consumer
-
-**Read log**:
-The record of which reader read which sessions, and when. Each line is chained to the one before by its hash, so an edit shows.
-_Avoid_: Audit trail, activity
+**Caller**:
+Whoever asks DISTILL for **Session** text: the **Owner**, a model or local program at a named **Provider**, or DISTILL itself for work that uses no model.
+_Avoid_: Reader, client, consumer
 
 **Read path**:
-The one way session text reaches a reader. It decides what a given reader gets and records the read. The only other ways out are not reads: a backup, which leaves only as ciphertext, and a spoke's export to its hub.
+The single enforced path through which **Session** text reaches a **Caller**; it checks trust, applies **Placeholders**, and writes the **Read log**.
 _Avoid_: API, accessor, gate
 
+**Read log**:
+The hash-chained record of every read, refusal, and **Reveal** step, showing which **Caller** asked for which **Sessions** and when.
+_Avoid_: Audit trail, audit log, activity
+
+**Structured read**:
+A read on the **Read path** returning versioned, machine-readable JSONL records of **Session facts**, **Cards**, and **Events** for downstream analysis or training.
+_Avoid_: Export, dump, dataset
+
 **Detector**:
-The part of DISTILL that examines text and produces findings.
-_Avoid_: Redactor, scanner, scrubber
+The rule-based engine that examines text and locates sensitive values without modifying stored **Sessions**.
+_Avoid_: Redactor, scrubber
+
+**Scan**:
+Inspecting **Sessions** to record **Findings**: a required **Pattern scan** using the **Detector**, and an optional **Detail scan** using a model for nuanced **Personal details**.
+_Avoid_: Scrub, redact
 
 **Finding**:
-A detected piece of sensitive text in a session: where it is, what kind it is, and its fingerprint.
+A recorded location of sensitive text in a **Session** or **Card**: where it is, what kind it is, and its **Fingerprint**, never the value itself.
 _Avoid_: Mark, redaction, hit, detection
 
 **Secret**:
-A finding that is a credential: a key, token or password.
+A **Finding** that is a credential: a key, token, or password.
+_Avoid_: Credential, key
 
 **Personal detail**:
-A finding that identifies a person or their systems: a name, email address, hostname and the like.
-_Avoid_: PII
+A **Finding** that identifies a person or their systems: a name, email address, phone number, postal address, hostname, organization, or custom personal term.
+_Avoid_: PII, personal info
 
 **Fingerprint**:
-A short identifier for a finding's value. It is the same wherever that value appears, and the value cannot be recovered from it.
-_Avoid_: Hash, ID
+A short, keyed one-way identifier for a **Finding**'s value that matches everywhere that value appears without revealing it.
+_Avoid_: Hash, ID, token
 
 **Placeholder**:
-What a reader gets in place of a secret—or a personal detail, when asked—on the read path: the finding's kind and fingerprint.
+The stand-in token a **Caller** receives on the **Read path** in place of a **Secret** — or also a **Personal detail**, depending on **Placeholder mode** — carrying the **Finding**'s kind and **Fingerprint**.
 _Avoid_: Mask, redaction
 
+**Placeholder mode**:
+Whether the **Read path** replaces only **Secrets** or both **Secrets** and **Personal details** with **Placeholders**.
+_Avoid_: Placeholder level, redaction level
+
+**Path normalization**:
+An optional **Read path** transform on **Structured reads** that rewrites a **Session**'s **Project** root and the **Owner**'s OS home prefix to portable tokens without changing stored files.
+_Avoid_: Path scrubbing, path masking
+
 **Blur**:
-Hiding a finding on screen until the owner clicks it.
+Visually obscuring a **Finding** on screen in the **App** until the **Owner** clicks it.
+_Avoid_: Mask, cover, redact
 
 **Reveal**:
-Releasing a secret's real value to a model, once, after the owner approves that request. The owner clicking a blur is not a reveal.
+Releasing a **Secret**'s real value to a trusted model **Caller**, once, after the **Owner** approves that request in the **App**; clicking a **Blur** is not a **Reveal**.
 _Avoid_: Unmask, unredact
 
-**Rotation list**:
-The secrets found in the archive, grouped by fingerprint, for the owner to replace.
+**Exposed secrets**:
+The **Secrets** found across the **Archive**, grouped by **Fingerprint**, so the **Owner** knows which credentials to rotate.
+_Avoid_: Rotation list, secret list
+
+**Exposure check**:
+The check verifying that a **Home** is no more exposed than the **Harness** folders it copies from: owner-only files and keys, outside synced folders, and no network listener.
+_Avoid_: Security audit, health check
 
 ### Backups
 
 **Backup**:
-An encrypted copy of the backup set at a backup target, made on this machine with the backup key. A backup is not a read: no reader gets session text from it.
+An encrypted copy of the **Backup set** at a **Backup target**, encrypted locally with the **Backup key**; not a read, and no **Caller** gets text from it.
 _Avoid_: Snapshot, export, sync
 
 **Backup set**:
-What a backup holds: everything in the home that cannot be rebuilt, and optionally cards and vectors.
+Everything in a **Home** that a **Backup** carries: all irreplaceable data, plus optionally **Cards** and the **Semantic index**.
 
 **Backup target**:
-One place a backup goes, set up as one `[[backup]]` entry: a folder, another machine, an object store. It holds only ciphertext under keyed names.
-_Avoid_: Store, remote, destination
+One configured destination holding a **Backup** as ciphertext under keyed object names, such as a folder, another machine, or an object store.
+_Avoid_: Store, remote, destination, backup folder
 
-**Adapter**:
-What moves opaque, encrypted objects to and from one kind of backup target, through a small write-once contract. It never sees a key.
+**Backup adapter**:
+An external helper that moves opaque encrypted objects to and from one kind of **Backup target** without ever seeing the **Backup key**.
 _Avoid_: Plug-in, driver, backend
 
 **Backup key**:
-The key that encrypts and names a home's backups. It is separate from the fingerprint key, and the target never sees it. The home keeps it in `keys/backup.key`, and the owner is shown it at setup to keep a copy somewhere other than this machine. Without that copy or the home's, the backups cannot be opened. The owner can replace it with a new one; every target then starts over, and only the old key's copy opens what was backed up before.
+The secret key that encrypts and names a **Home**'s **Backups**, kept separate from the fingerprint key and never seen by any **Backup target**.
 _Avoid_: Recovery key, recovery phrase, password
 
 **Backup log**:
-The record of each backup run, per backup target: when, what was sent and what failed.
+The record of each **Backup** run per **Backup target**: when it ran, what was sent, and what failed.
+_Avoid_: Backup history
 
 **Restore**:
-Rebuilding a home from a backup, into an empty home only. The only way a backup comes back in.
+Rebuilding a **Home** from a **Backup** using its **Backup key**, into an empty **Home** only.
+_Avoid_: Recover, import
 
 ### Machines
 
 **Machine**:
-One computer the owner runs harnesses on, named once by the owner. A session's identity includes its machine.
+One computer where the **Owner** runs **Harnesses**, given a permanent short name by the **Owner**.
 _Avoid_: Host, device, node
 
-**Hub**:
-The machine that holds the archive, the index, the cards and the read path, and pulls captures from the spokes.
-_Avoid_: Server, primary, master
+**Primary machine**:
+The **Machine** that holds the full **Archive**, **Index**, **Cards**, and **Read path**, and pulls **Captures** from any **Linked machines**.
+_Avoid_: Hub, server, primary, master
 
-**Spoke**:
-A machine that only captures, keeping its own raw archive, and that the hub pulls from over SSH. It reads nothing and runs no model.
-_Avoid_: Client, agent, satellite
+**Linked machine**:
+A capture-only **Machine** that sweeps its **Harnesses** into its own **Raw archive** for the **Primary machine** to **Pull** over SSH; it runs no models and serves no **Callers**.
+_Avoid_: Spoke, client, agent, satellite
 
 **Pull**:
-The hub taking a spoke's new captures over SSH, into that machine's raw archive on the hub.
-_Avoid_: Sync, push, export (the spoke's half)
-
-**Export**:
-The spoke's half of a pull: its raw captures, as they are, sent over SSH to its hub. Like a backup, it is not a read: no reader gets text from it.
+The **Primary machine** fetching a **Linked machine**'s new **Captures** over SSH into that **Machine**'s **Raw archive** on the **Primary machine**.
 _Avoid_: Sync, push
+
+**Capture export**:
+A **Linked machine**'s half of a **Pull**: its raw **Captures** sent as-is over SSH to its **Primary machine**; not a read, and no **Caller** gets text from it.
+_Avoid_: Sync, push, dataset export
+
+**Export log**:
+The record on a **Linked machine** of every **Capture export** sent to its **Primary machine**.
+_Avoid_: Transfer log

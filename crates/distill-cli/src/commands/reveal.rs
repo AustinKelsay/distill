@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use clap::Subcommand;
 use distill_core::reveal::{self, Collected, Filed};
 use distill_core::runtime::LocalRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 use serde_json::json;
 
 use super::Ctx;
@@ -30,8 +30,8 @@ struct Who {
 }
 
 impl Who {
-    fn reader(&self) -> Reader {
-        Reader::from_flags_or_env(self.provider.as_deref(), self.model.as_deref())
+    fn reader(&self) -> Caller {
+        Caller::from_flags_or_env(self.provider.as_deref(), self.model.as_deref())
     }
 }
 

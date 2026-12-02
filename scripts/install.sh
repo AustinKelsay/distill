@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build and install distill, distill-mcp and the backup adapters (adapters/) into Cargo's bin
-# directory ($CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo, plus /bin), and the window:
-# on macOS as DISTILL.app in ~/Applications (scripts/mac-app.sh builds it; `distill gui` opens
-# it), elsewhere as distill-gui beside the others.
+# directory ($CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo, plus /bin), and the app:
+# on macOS as DISTILL.app in ~/Applications (scripts/mac-app.sh builds it; `distill app` opens
+# it), elsewhere as distill-app beside the others.
 #
-# `--spoke` installs only `distill`, for a machine that only captures (ADR 0010): no window, no
-# MCP server, no backup adapters, and it removes the window and MCP server an earlier install left.
+# `--linked` (alias: `--spoke`) installs only `distill`, for a linked machine that only captures
+# (ADR 0010): no app, no MCP server, no backup adapters, and it removes any app and MCP server an
+# earlier install left.
 #
 # Everything is built in a staging folder first; the installed files are replaced only once all
 # of them are ready, so a failed build leaves the old ones in place.
@@ -13,14 +14,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ROOT="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
-BINS=(distill distill-mcp distill-gui)
-CRATES=(distill-cli distill-mcp distill-gui)
+BINS=(distill distill-mcp distill-app)
+CRATES=(distill-cli distill-mcp distill-app)
 MAC=$([[ "$(uname)" == Darwin ]] && echo 1 || true)
-SPOKE=
+LINKED=
 case "${1:-}" in
   "") ;;
-  --spoke) SPOKE=1 BINS=(distill) CRATES=(distill-cli) ;;
-  *) echo "usage: $0 [--spoke]" >&2; exit 2 ;;
+  --linked|--spoke) LINKED=1 BINS=(distill) CRATES=(distill-cli) ;;
+  *) echo "usage: $0 [--linked]" >&2; exit 2 ;;
 esac
 APPS="$HOME/Applications"
 
@@ -49,9 +50,9 @@ trap 'rm -rf "$stage"' EXIT
 for crate in "${CRATES[@]}"; do
   cargo install --path "crates/$crate" --locked --quiet --root "$stage" --no-track
 done
-if [[ -n "$MAC" && -z "$SPOKE" ]]; then
+if [[ -n "$MAC" && -z "$LINKED" ]]; then
   BINS=(distill distill-mcp)
-  scripts/mac-app.sh "$stage/bin/distill-gui" "$stage" "$ROOT/bin/distill"
+  scripts/mac-app.sh "$stage/bin/distill-app" "$stage" "$ROOT/bin/distill"
 fi
 
 if ticking; then
@@ -61,46 +62,46 @@ fi
 for bin in "${BINS[@]}"; do
   mv -f "$stage/bin/$bin" "$ROOT/bin/$bin"
 done
-if [[ -z "$SPOKE" ]]; then
+if [[ -z "$LINKED" ]]; then
   for adapter in adapters/distill-backup-*; do
     install -m 755 "$adapter" "$stage/${adapter##*/}"
     mv -f "$stage/${adapter##*/}" "$ROOT/bin/${adapter##*/}"
   done
 else
-  # A spoke serves no reader: an earlier full install's MCP server and window would read it.
-  rm -f "$ROOT/bin/distill-mcp" "$ROOT/bin/distill-gui"
+  # A linked machine serves no caller: an earlier full install's MCP server and app would read it.
+  rm -f "$ROOT/bin/distill-mcp" "$ROOT/bin/distill-app" "$ROOT/bin/distill-gui"
   if [[ -n "$MAC" && -e "$APPS/DISTILL.app" ]]; then mv "$APPS/DISTILL.app" "$stage/previous.app"; fi
 fi
 if [[ -n "$MAC" ]]; then
-  if [[ -z "$SPOKE" ]]; then
-    # One copy of the window: the app. `distill gui` opens it.
-    rm -f "$ROOT/bin/distill-gui"
+  if [[ -z "$LINKED" ]]; then
+    # One copy of the app: DISTILL.app. `distill app` opens it.
+    rm -f "$ROOT/bin/distill-app" "$ROOT/bin/distill-gui"
     mkdir -p "$APPS"
-    # The old app moves into the staging folder (removed on exit); an open window keeps running.
+    # The old app moves into the staging folder (removed on exit); an open app keeps running.
     if [[ -e "$APPS/DISTILL.app" ]]; then mv "$APPS/DISTILL.app" "$stage/previous.app"; fi
     mv "$stage/DISTILL.app" "$APPS/DISTILL.app"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
       -f "$APPS/DISTILL.app" || true
   fi
-  # The timer's job is pinned to the binary it last launched, and a new build fails that pin
+  # The schedule's job is pinned to the binary it last launched, and a new build fails that pin
   # once (#175). Loading the job again clears it; RunAtLoad then runs the catch-up tick.
   plist="$HOME/Library/LaunchAgents/dev.distill.tick.plist"
   job="gui/$(id -u)/dev.distill.tick"
   if [[ -f "$plist" ]]; then
-    # Best effort: a tick the timer starts between this check and `bootout` is stopped, and the
+    # Best effort: a tick the schedule starts between this check and `bootout` is stopped, and the
     # catch-up tick goes on from it.
     if ticking; then
-      echo "A distill tick started; the timer was left as it was, and may skip its next run." >&2
+      echo "A distill tick started; the schedule was left as it was, and may skip its next run." >&2
     else
       launchctl bootout "$job" 2>/dev/null || true
       if ! launchctl bootstrap "gui/$(id -u)" "$plist"; then
-        echo "The timer could not be loaded again; load it with: launchctl bootstrap gui/$(id -u) $(printf '%q' "$plist")" >&2
+        echo "The schedule could not be loaded again; load it with: launchctl bootstrap gui/$(id -u) $(printf '%q' "$plist")" >&2
         exit 1
       fi
-      echo "Reloaded the timer; it runs a tick now."
+      echo "Reloaded the schedule; it runs a tick now."
     fi
   fi
-  if [[ -z "$SPOKE" ]]; then
+  if [[ -z "$LINKED" ]]; then
     echo "Installed into $ROOT/bin and $APPS/DISTILL.app."
   else
     echo "Installed into $ROOT/bin."

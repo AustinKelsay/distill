@@ -1,0 +1,85 @@
+        title: DISTILL
+      text: Your session archive
+      nav: Screens
+        nav-setup: Setup
+        text: Setup
+        nav-overview: Overview
+        text: Overview
+        nav-sessions: Sessions
+        text: Sessions
+        nav-findings: Findings
+        text: Findings
+        nav-reveals: Reveals
+        text: Reveals
+        nav-read-log: Read log
+        text: Read log
+        nav-guide: Guide
+        text: Guide
+        steps: Setup steps
+          step-0: Harnesses
+          text: 1 Harnesses
+          step-1: Home folder
+          text: 2 Home folder
+          step-2: Trusted providers
+          text: 3 Trusted providers
+          step-3: Models
+          text: 4 Models
+          step-4: Privacy
+          text: 5 Privacy
+          step-5: Backups
+          text: 6 Backups
+          step-6: Machines
+          text: 7 Machines
+          step-7: Schedule
+          text: 8 Schedule
+        text: Step 6 of 8
+          step-title: Backups
+        text: Where encrypted copies of the archive go
+        text: The raw archive is the one part of DISTILL that can't be rebuilt. A backup copies it, with your settings and logs, to folders you choose: an external drive, a mounted share, or a cloud folder that syncs (Google Drive, iCloud, Dropbox). Everything is encrypted on this machine first, so the folder, and the cloud behind it, only ever sees scrambled files.
+          backup-targets: Backup targets
+              title: Backup targets
+            text: drive
+            text: /Volumes/Backup
+              tested: Ready. Nothing is copied until the first backup.
+              test: Test
+                label: Test
+              remove: Remove
+                label: Remove
+            text: share
+            text: /Volumes/Share
+              tested: the backup folder /Volumes/Share does not exist (is the drive connected?)
+              test: Test
+                label: Test
+              remove: Remove
+                label: Remove
+            text: Google Drive
+            text: /Users/you/Library/CloudStorage/GoogleDrive-you@example.com/My Drive
+              synced: Verify checks the copy on this machine; your sync app uploads it.
+              test: Test
+                label: Test
+              remove: Remove
+                label: Remove
+            text: Found on this machine: press one to add it, or type a folder below.
+                place-0: Backup · added
+                  label: Backup · added
+                place-1: Google Drive · added
+                  label: Google Drive · added
+                place-2: iCloud Drive · cloud folder
+                  label: iCloud Drive · cloud folder
+                input: 
+                input: 
+            add-backup: Add
+              label: Add
+          backup-key: Backup key
+              title: Backup key
+              backup-key-text: AGE-SECRET-KEY-1EXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE
+              copy-key: Copy
+                label: Copy
+              hide-key: Hide
+                label: Hide
+          text: Keep it in a password manager or on paper. Without it or this machine's copy, no one can open the backups, you included. A copy leaves the clipboard after two minutes.
+          backups-next: Finish makes the first backup to each target; after that every scheduled tick keeps it current.
+        back: Back
+          label: Back
+        next: Next
+          label: Next

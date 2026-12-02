@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-# Build DISTILL.app around a built window binary (macOS only).
+# Build DISTILL.app around a built app binary (macOS only).
 #
-#   scripts/mac-app.sh <distill-gui binary> <output folder> <distill command path>
+#   scripts/mac-app.sh <distill-app binary> <output folder> <distill command path>
 #
-# Writes <output folder>/DISTILL.app: the window as Contents/MacOS/DISTILL (so the menu bar,
-# About and Quit say DISTILL), the icon made from crates/distill-gui/assets/icon.png, and an
-# Info.plist whose LSEnvironment names the distill command, so Finish can install the timer
+# Writes <output folder>/DISTILL.app: the app as Contents/MacOS/DISTILL (so the menu bar,
+# About and Quit say DISTILL), the icon made from crates/distill-app/assets/icon.png, and an
+# Info.plist whose LSEnvironment names the distill command, so Finish can install the schedule
 # when the app is opened from Finder. The bundle is signed ad hoc. install.sh calls this.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-[[ $# -eq 3 ]] || { echo "usage: $0 <distill-gui binary> <output folder> <distill command path>" >&2; exit 2; }
-gui=$1 out=$2 cli=$3
+[[ $# -eq 3 ]] || { echo "usage: $0 <distill-app binary> <output folder> <distill command path>" >&2; exit 2; }
+bin=$1 out=$2 cli=$3
 [[ "$(uname)" == Darwin ]] || { echo "DISTILL.app is macOS only" >&2; exit 1; }
-[[ -x "$gui" ]] || { echo "not an executable: $gui" >&2; exit 1; }
+[[ -x "$bin" ]] || { echo "not an executable: $bin" >&2; exit 1; }
 [[ "$cli" == /* ]] || { echo "the distill command path must be absolute: $cli" >&2; exit 1; }
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 app="$out/DISTILL.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$gui" "$app/Contents/MacOS/DISTILL"
+cp "$bin" "$app/Contents/MacOS/DISTILL"
 
 # The icon: every size iconutil wants, from the 1024 px source.
 iconset=$(mktemp -d)/DISTILL.iconset
 mkdir -p "$iconset"
-src=crates/distill-gui/assets/icon.png
+src=crates/distill-app/assets/icon.png
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$src" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))

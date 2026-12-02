@@ -5,7 +5,7 @@ use super::*;
 use crate::harness::Harness;
 use crate::read::{Filter, Page, Searched};
 use crate::runtime::{FakeRuntime, LocalRuntime, Stored};
-use crate::trust::Reader;
+use crate::trust::Caller;
 use crate::util::sha256_hex;
 
 /// A synthetic Claude Code session: what the owner said, one tool call and its result.
@@ -67,7 +67,7 @@ pub(crate) fn put(home: &Home, x: &S) {
             body.as_bytes(),
         )
         .unwrap();
-    normalize::normalize(home, false).unwrap();
+    parse::parse_all(home, false).unwrap();
 }
 
 pub(crate) fn local() -> LocalRuntime {
@@ -82,7 +82,7 @@ pub(crate) fn found(home: &Home, q: &str, filter: &Filter) -> Vec<(String, Strin
         offset: 0,
         limit: 50,
     };
-    match crate::read::search(home, &local(), &Reader::Owner, q, filter, page).unwrap() {
+    match crate::read::search(home, &local(), &Caller::Owner, q, filter, page).unwrap() {
         Searched::Hits(h) => h
             .hits
             .into_iter()
@@ -117,7 +117,7 @@ fn the_index_is_built_through_the_read_path_as_distill_logged_as_one_line_with_a
     assert_eq!((r.sessions, r.indexed, r.current, r.failed), (2, 2, 0, 0));
     let log = read_log(&home);
     assert_eq!(log.len(), 1, "{log:#?}");
-    assert_eq!(log[0]["reader"], "distill");
+    assert_eq!(log[0]["caller"], "distill");
     assert_eq!(log[0]["result"], "indexed");
     assert_eq!(log[0]["sessions"], 2);
     assert_eq!(log[0]["events"], 6);
@@ -152,7 +152,7 @@ fn an_entry_is_rebuilt_when_its_events_change_and_dropped_when_its_session_goes(
     assert!(keys(&home, "widget").is_empty(), "the old text is gone");
 
     fs::remove_dir_all(home.session_dir(None, Harness::ClaudeCode, "b")).unwrap();
-    normalize::rebuild_session_list(&home).unwrap();
+    parse::rebuild_session_list(&home).unwrap();
     let r = build(&home).unwrap();
     assert_eq!(r.removed, 1);
     assert!(keys(&home, "gadget").is_empty());
@@ -174,7 +174,7 @@ fn an_entry_is_rebuilt_when_its_secret_findings_change() {
         "a placeholder's kind is a word: {before:?}"
     );
     let short = |home: &Home| {
-        let f = crate::findings::load(home, &normalize::read_session_list(home).unwrap()[0]);
+        let f = crate::findings::load(home, &parse::read_session_list(home).unwrap()[0]);
         f.unwrap().findings[0].fingerprint.short().to_string()
     };
     let old = short(&home);
@@ -455,7 +455,7 @@ fn lookups(home: &Home) -> Matches {
 #[test]
 fn a_batch_is_written_once_it_passes_its_byte_budget_not_only_its_session_count() {
     let (_d, home) = home_with(&mixed());
-    let facts = normalize::read_session_list(&home).unwrap();
+    let facts = parse::read_session_list(&home).unwrap();
     crate::util::create_dir_private(&home.words_dir()).unwrap();
     let mut batch = Batch::default();
     let mut m = Manifest::default();

@@ -1,0 +1,111 @@
+        title: DISTILL
+      text: Your session archive
+      nav: Screens
+        nav-setup: Setup
+        text: Setup
+        nav-overview: Overview
+        text: Overview
+        nav-sessions: Sessions
+        text: Sessions
+        nav-findings: Findings
+        text: Findings
+        nav-reveals: Reveals
+        text: Reveals
+        nav-read-log: Read log
+        text: Read log
+        nav-guide: Guide
+        text: Guide
+      text: Overview
+        sweep: No sweep yet
+          last-sweep: No sweep yet
+        refresh: Refresh
+          label: Refresh
+          text: Sessions
+            value: 0
+          text: Raw archive
+            value: 0 B
+          text: Harnesses captured
+            value: 2
+        progress: Progress
+            title: Progress
+          text: Scan for findings
+              value: Not yet available
+            detail: 
+          text: Word index
+              value: Not yet available
+            detail: 
+          text: Cards
+              value: Not yet available
+            detail: Skipped: no card_model is set
+          text: Semantic index
+              value: Not yet available
+            detail: 
+          text: Detail scan
+              value: Not yet available
+            detail: 
+        backups: Backups
+            title: Backups
+            message: No backup target is set up, so this archive is the only copy.
+            set-up-backups: Set up backups
+              label: Set up backups
+        runs: Recent runs
+            title: Recent runs
+            cadence: Hourly · sweep to models
+          message: No runs yet: the schedule's first run will show here.
+        reveals: Reveal requests
+            title: Reveal requests
+            message: No reveal requests are waiting.
+        left: What left this machine
+            title: What left this machine
+            name: Where
+            day: Last day
+            week: Last 7 days
+          left-none: Nothing left this machine in the last 7 days.
+            name: Stayed on this machine
+            day: 0 reads
+            week: 0 reads
+        harnesses: Harnesses
+            title: Harnesses
+            mismatch: No format mismatch
+          text: Harness
+          text: Health
+          text: Sessions
+          text: Captures
+          text: Archive
+          text: Last capture
+          text: Mismatch
+          text: Claude Code
+            health: OK
+            sessions: 0
+            captures: 0
+            size: 0 B
+            last: Not yet
+            mismatch: 0
+          text: Codex
+            health: OK
+            sessions: 0
+            captures: 0
+            size: 0 B
+            last: Not yet
+            mismatch: 0
+          off: Not captured: OpenCode, Droid, Pi, Cursor, Grok, Antigravity, Hermes, T3 Code, Goose.
+        exposure: Exposure
+            title: Exposure
+            outcome: Pass
+            text: Pass
+          text: home is owner-only
+            message: every file and folder in the home is owner-only
+            outcome: Pass
+            text: Pass
+          text: fingerprint key is owner-only
+            message: the fingerprint key is owner-only
+            outcome: Pass
+            text: Pass
+          text: home is not in a synced folder
+            message: the home is not in a synced folder
+            outcome: Not checked
+            text: Not checked
+          text: no network listener
+            message: lsof is not available
+          disk: The disk is encrypted.
+          backups: Backups carry the archive, every secret in it included: keep them encrypted too.

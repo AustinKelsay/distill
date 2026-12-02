@@ -21,7 +21,7 @@ use crate::details;
 use crate::findings;
 use crate::home::Home;
 use crate::index;
-use crate::normalize;
+use crate::parse;
 use crate::runlog::{self, RunEntry, StepOutcome};
 use crate::runtime::LocalRuntime;
 use crate::schedule;
@@ -88,9 +88,9 @@ pub struct Step {
     /// The step calls a model, so it gets a share of the tick's [`model_budget`].
     pub model: bool,
     generation: bool,
-    /// A spoke's tick runs it too: a spoke only captures, and the hub parses what it pulls
-    /// (ADR 0010).
-    pub spoke: bool,
+    /// A linked machine's tick runs it too: a linked machine only captures, and the primary
+    /// machine parses what it pulls (ADR 0010).
+    pub linked: bool,
     pub run: fn(&Home, &Config, &LocalRuntime, Deadline) -> Result<StepOutcome>,
 }
 
@@ -100,63 +100,63 @@ pub const STEPS: &[Step] = &[
         name: "sweep",
         model: false,
         generation: false,
-        spoke: true,
+        linked: true,
         run: sweep_step,
     },
     Step {
         name: "pull",
         model: false,
         generation: false,
-        spoke: false,
+        linked: false,
         run: pull_step,
     },
     Step {
         name: "parse",
         model: false,
         generation: false,
-        spoke: false,
+        linked: false,
         run: parse_step,
     },
     Step {
         name: "scan",
         model: false,
         generation: false,
-        spoke: false,
+        linked: false,
         run: scan_step,
     },
     Step {
         name: "index",
         model: false,
         generation: false,
-        spoke: false,
+        linked: false,
         run: index_step,
     },
     Step {
         name: "backup",
         model: false,
         generation: false,
-        spoke: false,
+        linked: false,
         run: backup_step,
     },
     Step {
         name: "cards",
         model: true,
         generation: true,
-        spoke: false,
+        linked: false,
         run: cards_step,
     },
     Step {
-        name: "vectors",
+        name: "semantic_index",
         model: true,
         generation: false,
-        spoke: false,
-        run: vectors_step,
+        linked: false,
+        run: semantic_index_step,
     },
     Step {
         name: "details",
         model: true,
         generation: true,
-        spoke: false,
+        linked: false,
         run: details_step,
     },
 ];
@@ -185,10 +185,10 @@ pub fn parse_step(
     _: &LocalRuntime,
     _: Deadline,
 ) -> Result<StepOutcome> {
-    parse_outcome(&normalize::normalize(home, false)?)
+    parse_outcome(&parse::parse_all(home, false)?)
 }
 
-pub fn parse_outcome(r: &normalize::NormalizeReport) -> Result<StepOutcome> {
+pub fn parse_outcome(r: &parse::ParseReport) -> Result<StepOutcome> {
     Ok(StepOutcome {
         name: "parse".into(),
         ok: r.failed == 0,
@@ -300,17 +300,18 @@ pub fn cards_step(
     })
 }
 
-/// Embed the sessions whose vectors are missing or out of date, newest first, until the step's
-/// deadline (not limited by `sessions_per_run`); skipped when `embedding_model` is not set or no local runtime can run it.
-pub fn vectors_step(
+/// Embed the sessions whose semantic index entries are missing or out of date, newest first,
+/// until the step's deadline (not limited by `sessions_per_tick`); skipped when `embedding_model`
+/// is not set or no local runtime can run it.
+pub fn semantic_index_step(
     home: &Home,
     config: &Config,
     runtime: &LocalRuntime,
     deadline: Deadline,
 ) -> Result<StepOutcome> {
-    let r = index::vectors::build(home, config, runtime, deadline)?;
+    let r = index::semantic::build(home, config, runtime, deadline)?;
     Ok(StepOutcome {
-        name: "vectors".into(),
+        name: "semantic_index".into(),
         ok: did_its_work(r.embedded, r.failed),
         summary: r.summary(),
         errors: r.errors.clone(),
@@ -434,7 +435,7 @@ fn tick_with_runtimes(
     let fallback = LocalRuntime::ollama();
     let mut steps = Vec::with_capacity(STEPS.len());
     for (i, s) in STEPS.iter().enumerate() {
-        if config.spoke.is_some() && !s.spoke {
+        if config.linked.is_some() && !s.linked {
             continue;
         }
         let deadline = match end {
@@ -476,7 +477,15 @@ mod tests {
         assert_eq!(
             names,
             [
-                "sweep", "pull", "parse", "scan", "index", "backup", "cards", "vectors", "details"
+                "sweep",
+                "pull",
+                "parse",
+                "scan",
+                "index",
+                "backup",
+                "cards",
+                "semantic_index",
+                "details"
             ]
         );
     }
@@ -496,7 +505,7 @@ mod tests {
         let home = Home::new(dir.path().join("home"));
         let mut config = Config {
             harnesses: vec![],
-            spoke: Some(crate::config::Spoke {
+            linked: Some(crate::config::LinkedMachine {
                 machine: "nas".into(),
             }),
             ..Default::default()
@@ -510,7 +519,7 @@ mod tests {
         assert!(r.steps[0].ok && r.steps[0].report["new"] == 1, "{r:?}");
         // Captured, and nothing parsed.
         assert!(home.manifest_path().exists());
-        assert!(normalize::read_session_list(&home).unwrap().is_empty());
+        assert!(parse::read_session_list(&home).unwrap().is_empty());
         assert_eq!(runlog::recent(&home, 9).unwrap().len(), 1);
     }
 
@@ -533,9 +542,13 @@ mod tests {
             assert!(!step.ok);
             assert!(step.summary.contains("must be a trusted remote provider"));
         }
-        let vectors = report.steps.iter().find(|s| s.name == "vectors").unwrap();
-        assert!(vectors.ok);
-        assert_eq!(vectors.report["skipped"], "no embedding_model is set");
+        let semantic = report
+            .steps
+            .iter()
+            .find(|s| s.name == "semantic_index")
+            .unwrap();
+        assert!(semantic.ok);
+        assert_eq!(semantic.report["skipped"], "no embedding_model is set");
     }
 
     #[test]
@@ -567,7 +580,7 @@ mod tests {
     #[test]
     fn a_tick_sends_generation_and_embeddings_to_their_own_runtimes() {
         use crate::runtime::{Call, FakeRuntime, Stored};
-        use crate::trust::Reader;
+        use crate::trust::Caller;
 
         let dir = tempfile::tempdir().unwrap();
         let pi = dir.path().join("pi");
@@ -619,8 +632,8 @@ mod tests {
         let readers: Vec<_> = crate::readlog::list(&home, None, 20)
             .unwrap()
             .into_iter()
-            .filter_map(|e| match e.reader {
-                Reader::Model { .. } => Some(e.reader.to_string()),
+            .filter_map(|e| match e.caller {
+                Caller::Model { .. } => Some(e.caller.to_string()),
                 _ => None,
             })
             .collect();
@@ -660,7 +673,7 @@ mod tests {
                 report
                     .steps
                     .iter()
-                    .find(|s| s.name == "vectors")
+                    .find(|s| s.name == "semantic_index")
                     .unwrap()
                     .ok
             );
@@ -699,7 +712,15 @@ mod tests {
         assert_eq!(
             names,
             [
-                "sweep", "pull", "parse", "scan", "index", "backup", "cards", "vectors", "details"
+                "sweep",
+                "pull",
+                "parse",
+                "scan",
+                "index",
+                "backup",
+                "cards",
+                "semantic_index",
+                "details"
             ]
         );
         assert!(r.steps.iter().all(|s| s.ok), "{r:?}");
@@ -707,7 +728,7 @@ mod tests {
         assert_eq!(r.steps[2].report["sessions"], 1);
         assert_eq!(r.steps[3].report["scanned"], 1);
         assert_eq!(r.steps[4].report["indexed"], 1);
-        assert!(home.meta_path(None, Harness::Pi, "p1").exists());
+        assert!(home.facts_path(None, Harness::Pi, "p1").exists());
         assert!(home.findings_path(None, Harness::Pi, "p1").exists());
 
         let runs = runlog::recent(&home, 10).unwrap();
@@ -738,9 +759,9 @@ mod tests {
         // So is the vectors step, with no embedding_model, and nothing is written for it.
         assert_eq!(
             r.steps[7].summary,
-            "vectors skipped: no embedding_model is set"
+            "semantic index skipped: no embedding_model is set"
         );
-        assert!(!home.vectors_path().exists());
+        assert!(!home.semantic_index_path().exists());
         assert_eq!(
             r.steps[8].summary,
             "model detection skipped: no detail_model or card_model is set"
@@ -800,7 +821,7 @@ mod tests {
         assert!(home.card_path(None, Harness::Pi, "p1").exists());
         // The steps before it all ran and succeeded.
         assert!(r.steps[..5].iter().all(|s| s.ok), "{r:?}");
-        assert_eq!(r.steps[7].name, "vectors");
+        assert_eq!(r.steps[7].name, "semantic_index");
         assert_eq!(r.steps[8].name, "details");
         let runs = runlog::recent(&home, 10).unwrap();
         assert_eq!(runs[0].steps, r.steps);
@@ -928,14 +949,14 @@ mod tests {
             "half the hourly timer"
         );
         let mut config = Config::default();
-        config.schedule.sweep_every_minutes = 1;
+        config.schedule.interval_minutes = 1;
         assert_eq!(
             model_budget(&config),
             Duration::from_secs(150),
             "half of five minutes"
         );
         let model: Vec<_> = STEPS.iter().filter(|s| s.model).map(|s| s.name).collect();
-        assert_eq!(model, ["cards", "vectors", "details"]);
+        assert_eq!(model, ["cards", "semantic_index", "details"]);
         assert!(!Deadline::NONE.passed() && !Deadline::NONE.over());
         assert!(Deadline::after(Duration::ZERO).passed());
         assert!(Deadline::after(Duration::ZERO).over());

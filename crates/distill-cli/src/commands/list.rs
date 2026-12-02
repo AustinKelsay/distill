@@ -4,7 +4,7 @@
 use anyhow::{Result, bail};
 use distill_core::read::{self, Listed, ListedKeys, PAGE_MAX, Page};
 use distill_core::runtime::LocalRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 
 use super::{Ctx, FilterArgs};
 use crate::output::out;
@@ -52,7 +52,7 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             limit,
         })
     };
-    let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
+    let reader = Caller::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
     let mut filter = a.filter.into_filter()?;
     filter.require_detail_scan = a.require_detail_scan;
     let runtime = LocalRuntime::for_home(&ctx.home);

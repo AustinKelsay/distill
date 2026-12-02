@@ -13,10 +13,10 @@ use crate::cards;
 use crate::findings::FingerprintKey;
 use crate::home::Home;
 use crate::model::Originals;
-use crate::normalize;
+use crate::parse;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
-use crate::trust::{Access, Reader, Trust};
+use crate::trust::{Access, Caller, Trust};
 use crate::util::now_rfc3339;
 
 /// One tag and how many of the matching sessions carry it.
@@ -43,7 +43,7 @@ pub enum Tagged {
 pub fn tags(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
 ) -> Result<Tagged> {
     let served = serve(home, runtime, reader, filter);
@@ -61,7 +61,7 @@ pub fn tags(
         Some(runtime),
         &ReadEntry {
             at: now_rfc3339(),
-            reader: reader.clone(),
+            caller: reader.clone(),
             session: None,
             result,
         },
@@ -72,7 +72,7 @@ pub fn tags(
 fn serve(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
 ) -> Result<(Tagged, ReadResult)> {
     let none = ReadResult::Tags {
@@ -83,10 +83,11 @@ fn serve(
     if let Access::Refused(why) = trust.check(reader, runtime) {
         return Ok((Tagged::Refused(why), none));
     }
-    let all = normalize::read_session_list(home)?;
+    let all = parse::read_session_list(home)?;
     let originals = Originals::of(&all);
     let roots = filter.top_level_only.then(|| crate::model::Roots::of(&all));
-    let by_key: std::collections::HashMap<String, &crate::model::SessionMeta> = if roots.is_some() {
+    let by_key: std::collections::HashMap<String, &crate::model::SessionFacts> = if roots.is_some()
+    {
         all.iter().map(|m| (m.key(), m)).collect()
     } else {
         std::collections::HashMap::new()
@@ -135,8 +136,8 @@ fn serve(
         sessions,
     };
     Ok(match reader {
-        Reader::Model { .. } => (Tagged::Text(render(&list, sessions)), counted),
-        Reader::Owner | Reader::Distill => (Tagged::Counts(list), counted),
+        Caller::Model { .. } => (Tagged::Text(render(&list, sessions)), counted),
+        Caller::Owner | Caller::Distill => (Tagged::Counts(list), counted),
     })
 }
 

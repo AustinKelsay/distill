@@ -26,7 +26,7 @@ use crate::home::Home;
 use crate::read;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
-use crate::trust::{Access, Reader, Trust};
+use crate::trust::{Access, Caller, Trust};
 use crate::util::{create_dir_private, write_json_pretty};
 
 /// How long a request lives after it was made, whether or not it was approved.
@@ -44,9 +44,9 @@ pub struct Request {
     /// When it was made, and when it expires.
     pub made_at: String,
     pub expires_at: String,
-    /// Who asked. Only this reader may collect.
+    /// Who asked. Only this caller may collect.
     #[serde(flatten)]
-    pub reader: Reader,
+    pub caller: Caller,
     /// The session's key (`harness/id`).
     pub session: String,
     /// The secrets asked for.
@@ -198,7 +198,7 @@ impl Released {
 pub fn request(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     session: &str,
     fingerprints: &[String],
     reason: &str,
@@ -217,7 +217,7 @@ pub fn request(
 fn request_at(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     session: &str,
     fingerprints: &[String],
     reason: &str,
@@ -264,7 +264,7 @@ fn request_at(
 fn file(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     session: &str,
     fingerprints: &[String],
     reason: &str,
@@ -272,7 +272,7 @@ fn file(
     logged: &mut String,
 ) -> Result<Filed> {
     let refuse = |why: &str| Ok(Filed::Refused(why.to_string()));
-    if !matches!(reader, Reader::Model { .. }) {
+    if !matches!(reader, Caller::Model { .. }) {
         return refuse(
             "only a model files a reveal request; the owner sees every value in DISTILL's window.",
         );
@@ -334,7 +334,7 @@ fn file(
         id: new_id()?,
         made_at: stamp(now),
         expires_at: stamp(now + Duration::hours(LIFETIME_HOURS)),
-        reader: reader.clone(),
+        caller: reader.clone(),
         session: facts.key(),
         secrets: asked.into_iter().collect(),
         reason: reason.to_string(),
@@ -423,7 +423,7 @@ fn answer(home: &Home, id: &str, approved: bool, now: DateTime<Utc>) -> Result<R
         )
     };
     save(home, &r)?;
-    log(home, None, &r.reader, Some(r.session.clone()), result, now)?;
+    log(home, None, &r.caller, Some(r.session.clone()), result, now)?;
     Ok(r)
 }
 
@@ -433,7 +433,7 @@ fn answer(home: &Home, id: &str, approved: bool, now: DateTime<Utc>) -> Result<R
 pub fn collect(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     id: &str,
 ) -> Result<Collected> {
     collect_at(home, runtime, reader, id, Utc::now())
@@ -442,7 +442,7 @@ pub fn collect(
 fn collect_at(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     id: &str,
     now: DateTime<Utc>,
 ) -> Result<Collected> {
@@ -469,7 +469,7 @@ fn collect_at(
 fn release(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     id: &str,
     now: DateTime<Utc>,
     session: &mut Option<String>,
@@ -484,9 +484,9 @@ fn release(
         return refuse("no such reveal request.".into());
     };
     *session = Some(r.session.clone());
-    if !same_reader(&r.reader, reader) {
+    if !same_reader(&r.caller, reader) {
         return refuse(format!(
-            "reveal request {id} was filed by another reader; only that reader collects it."
+            "reveal request {id} was filed by another caller; only that caller collects it."
         ));
     }
     let approved_at = match &r.state {
@@ -494,7 +494,7 @@ fn release(
         State::Pending => {
             return refuse(format!(
                 "reveal request {id} is not approved yet: the owner approves or denies it in \
-                 DISTILL's window. Try again before {}, when it expires.",
+                 the DISTILL app. Try again before {}, when it expires.",
                 r.expires_at
             ));
         }
@@ -552,7 +552,7 @@ fn expire_due(home: &Home, now: DateTime<Utc>) -> Result<Vec<Request>> {
             log(
                 home,
                 None,
-                &r.reader,
+                &r.caller,
                 Some(r.session.clone()),
                 ReadResult::RevealExpired {
                     request: r.id.clone(),
@@ -571,14 +571,14 @@ fn trust(home: &Home) -> Trust {
 }
 
 /// The same model reader: the provider whatever its case, and the same model or none.
-fn same_reader(a: &Reader, b: &Reader) -> bool {
+fn same_reader(a: &Caller, b: &Caller) -> bool {
     match (a, b) {
         (
-            Reader::Model {
+            Caller::Model {
                 provider: pa,
                 model: ma,
             },
-            Reader::Model {
+            Caller::Model {
                 provider: pb,
                 model: mb,
             },
@@ -621,7 +621,7 @@ fn loggable(asked: &str) -> String {
 fn log(
     home: &Home,
     runtime: Option<&LocalRuntime>,
-    reader: &Reader,
+    reader: &Caller,
     session: Option<String>,
     result: ReadResult,
     now: DateTime<Utc>,
@@ -631,7 +631,7 @@ fn log(
         runtime,
         &ReadEntry {
             at: stamp(now),
-            reader: reader.clone(),
+            caller: reader.clone(),
             session,
             result,
         },

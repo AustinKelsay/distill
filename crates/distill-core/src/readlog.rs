@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::home::Home;
 use crate::runtime::LocalRuntime;
-use crate::trust::{Reader, Trust};
+use crate::trust::{Caller, Trust};
 use crate::util::{count, create_dir_private, private_file, read_jsonl, set_private, sync_dir};
 
 /// One line of the read log.
@@ -28,7 +28,7 @@ use crate::util::{count, create_dir_private, private_file, read_jsonl, set_priva
 pub struct ReadEntry {
     pub at: String,
     #[serde(flatten)]
-    pub reader: Reader,
+    pub caller: Caller,
     /// The session read: its key (`harness/id`), or what was asked for when no session matched.
     /// None for a call that lists sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,7 +68,7 @@ pub enum ReadResult {
     /// The reader's request passed its 24 hours before it was answered or collected.
     RevealExpired { request: String },
     /// Findings by fingerprint: this many fingerprints, and the sessions listed for them (none
-    /// for the rotation list, which gives counts). Never a value or session text.
+    /// for exposed secrets / findings, which gives counts). Never a value or session text.
     Findings {
         fingerprints: u64,
         #[serde(default, skip_serializing_if = "is_zero")]
@@ -108,10 +108,10 @@ impl ReadEntry {
     /// Names match whatever their case.
     pub fn is_by(&self, who: &str) -> bool {
         let who = who.trim().to_ascii_lowercase();
-        match &self.reader {
-            Reader::Owner => who == "owner",
-            Reader::Distill => who == "distill",
-            Reader::Model { provider, model } => {
+        match &self.caller {
+            Caller::Owner => who == "owner",
+            Caller::Distill => who == "distill",
+            Caller::Model { provider, model } => {
                 let provider = provider.as_deref().unwrap_or("").to_ascii_lowercase();
                 match who.split_once('/') {
                     Some((p, m)) => p == provider && model.as_deref() == Some(m),
@@ -137,13 +137,13 @@ struct Logged {
 /// `runtime` is given. The read path serves nothing it could not log. Every process that reads
 /// appends here, so the last line is read and the new one written under the `reads` lock.
 pub(crate) fn append(home: &Home, runtime: Option<&LocalRuntime>, entry: &ReadEntry) -> Result<()> {
-    let via = match (&entry.reader, runtime) {
-        (Reader::Model { .. }, Some(rt)) => {
-            if let Some(ollama_via) = Trust::ollama_via(&entry.reader, rt) {
+    let via = match (&entry.caller, runtime) {
+        (Caller::Model { .. }, Some(rt)) => {
+            if let Some(ollama_via) = Trust::ollama_via(&entry.caller, rt) {
                 Some(ollama_via.to_string())
             } else {
                 let (_, trust) = Trust::of(home);
-                trust.provider_for(&entry.reader, rt).map(|p| {
+                trust.provider_for(&entry.caller, rt).map(|p| {
                     match p.kind {
                         crate::config::ProviderKind::Local => "local",
                         crate::config::ProviderKind::Remote => "remote",
@@ -358,7 +358,7 @@ pub fn list(home: &Home, who: Option<&str>, limit: usize) -> Result<Vec<ReadEntr
     find(
         home,
         &LogFilter {
-            reader: who.map(str::to_string),
+            caller: who.map(str::to_string),
             ..LogFilter::default()
         },
         limit,
@@ -368,8 +368,8 @@ pub fn list(home: &Home, who: Option<&str>, limit: usize) -> Result<Vec<ReadEntr
 /// Which lines of the read log. Every filter that is set must match.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogFilter {
-    /// Only this reader's lines (see [`ReadEntry::is_by`]).
-    pub reader: Option<String>,
+    /// Only this caller's lines (see [`ReadEntry::is_by`]).
+    pub caller: Option<String>,
     /// Lines written on or after this day (UTC).
     pub since: Option<NaiveDate>,
     /// Lines written on or before this day (UTC).
@@ -383,7 +383,7 @@ impl LogFilter {
                 .ok()
                 .map(|t| t.with_timezone(&Utc).date_naive())
         };
-        self.reader.as_deref().is_none_or(|w| e.is_by(w))
+        self.caller.as_deref().is_none_or(|w| e.is_by(w))
             && self.since.is_none_or(|s| day().is_some_and(|d| d >= s))
             && self.until.is_none_or(|u| day().is_some_and(|d| d <= u))
     }
@@ -428,12 +428,15 @@ pub struct Place {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaceKind {
-    /// A model at a provider, reading through the read path.
-    Reader,
+    /// A model caller at a provider, reading through the read path.
+    #[serde(alias = "reader")]
+    Caller,
     /// A backup target, which holds the backup set encrypted (ADR 0009).
     Backup,
-    /// The owner's hub, which a spoke's exports carry its raw captures to over SSH (ADR 0010).
-    Hub,
+    /// The owner's primary machine, which a linked machine's capture exports carry its raw
+    /// captures to over SSH (ADR 0010).
+    #[serde(alias = "hub")]
+    Primary,
 }
 
 /// The last day's counts and the last 7 days'.
@@ -515,8 +518,8 @@ pub fn left(
         };
         // An index build reads only for DISTILL itself or an embedding model stored here.
         let built_here = matches!(e.result, ReadResult::Indexed { .. });
-        let tally = match &e.reader {
-            Reader::Model { provider, model } if !built_here => {
+        let tally = match &e.caller {
+            Caller::Model { provider, model } if !built_here => {
                 let mut p = provider
                     .as_deref()
                     .unwrap_or("")
@@ -552,7 +555,7 @@ pub fn left(
                     &mut here
                 } else {
                     let name = model.map_or(p.clone(), |m| format!("{p}/{m}"));
-                    places.entry((name, PlaceKind::Reader)).or_default()
+                    places.entry((name, PlaceKind::Caller)).or_default()
                 }
             }
             _ => &mut here,
@@ -590,15 +593,17 @@ pub fn left(
             }
         }
     }
-    // A spoke's exports, which carry its captures as they are (ADR 0010); likewise an export
-    // that stopped short counts its bytes but not as an export.
+    // A linked machine's capture exports, which carry its captures as they are (ADR 0010);
+    // likewise an export that stopped short counts its bytes but not as a whole export.
     let exports: Vec<crate::machines::ExportEntry> = read_jsonl(&home.export_log_path())?;
     for x in exports
         .iter()
         .filter(|x| x.error.is_none() || x.sent.bytes > 0)
     {
         let Some(t) = when(&x.at) else { continue };
-        let tally = places.entry(("hub".into(), PlaceKind::Hub)).or_default();
+        let tally = places
+            .entry(("primary".into(), PlaceKind::Primary))
+            .or_default();
         for (sent, inside) in [
             (&mut tally.spans.week, true),
             (&mut tally.spans.day, t >= day),
@@ -714,13 +719,13 @@ impl ReadResult {
 mod tests {
     use super::*;
 
-    fn line(home: &Home, at: &str, reader: Reader, result: ReadResult) {
+    fn line(home: &Home, at: &str, reader: Caller, result: ReadResult) {
         append(
             home,
             None,
             &ReadEntry {
                 at: at.into(),
-                reader,
+                caller: reader,
                 session: Some("claude-code/s1".into()),
                 result,
             },
@@ -736,11 +741,11 @@ mod tests {
     fn the_log_is_filtered_by_reader_and_by_the_day_each_line_was_written() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::new(dir.path());
-        let cloud = || Reader::model(Some("example-cloud"), Some("m"));
+        let cloud = || Caller::model(Some("example-cloud"), Some("m"));
         line(
             &home,
             "2026-11-10T23:59:00Z",
-            Reader::Owner,
+            Caller::Owner,
             ReadResult::Served {
                 events: 3,
                 placeholders: None,
@@ -766,7 +771,7 @@ mod tests {
         line(
             &home,
             "2026-11-13T00:00:00Z",
-            Reader::Owner,
+            Caller::Owner,
             ReadResult::Listed { sessions: 2 },
         );
 
@@ -775,7 +780,7 @@ mod tests {
         assert_eq!(all[0].at, "2026-11-13T00:00:00Z", "newest first");
 
         let f = LogFilter {
-            reader: Some("example-cloud".into()),
+            caller: Some("example-cloud".into()),
             ..LogFilter::default()
         };
         assert_eq!(find(&home, &f, 100).unwrap().len(), 2);
@@ -793,7 +798,7 @@ mod tests {
         assert_eq!(got, ["2026-11-12T08:00:00Z", "2026-11-11T08:00:00Z"]);
 
         let f = LogFilter {
-            reader: Some("owner".into()),
+            caller: Some("owner".into()),
             since: Some(day("2026-11-11")),
             until: None,
         };
@@ -810,7 +815,7 @@ mod tests {
             line(
                 &home,
                 at,
-                Reader::Owner,
+                Caller::Owner,
                 ReadResult::Served {
                     events: 1,
                     placeholders: None,
@@ -918,7 +923,7 @@ mod tests {
         let rt = fake.runtime();
         let put_by = |rt: Option<&LocalRuntime>,
                       hours: i64,
-                      reader: Reader,
+                      reader: Caller,
                       session: Option<&str>,
                       result: ReadResult| {
             append(
@@ -926,7 +931,7 @@ mod tests {
                 rt,
                 &ReadEntry {
                     at: ago(hours),
-                    reader,
+                    caller: reader,
                     session: session.map(str::to_string),
                     result,
                 },
@@ -935,7 +940,7 @@ mod tests {
         };
         let put =
             |hours, reader, session, result| put_by(Some(&rt), hours, reader, session, result);
-        let cloud = || Reader::model(Some("Example-Cloud"), Some("m"));
+        let cloud = || Caller::model(Some("Example-Cloud"), Some("m"));
         let served = || ReadResult::Served {
             events: 3,
             placeholders: None,
@@ -955,14 +960,14 @@ mod tests {
         put(200, cloud(), Some("codex/c"), served());
         put(
             5,
-            Reader::model(Some("ollama"), Some("small:8b")),
+            Caller::model(Some("ollama"), Some("small:8b")),
             Some("codex/b"),
             served(),
         );
         // A model Ollama doesn't have here, it serves from a cloud.
         put(
             8,
-            Reader::model(Some("ollama"), Some("big:cloud")),
+            Caller::model(Some("ollama"), Some("big:cloud")),
             Some("codex/b"),
             served(),
         );
@@ -971,7 +976,7 @@ mod tests {
         put_by(
             None,
             9,
-            Reader::model(Some("ollama"), Some("embed:latest")),
+            Caller::model(Some("ollama"), Some("embed:latest")),
             None,
             ReadResult::Indexed {
                 sessions: 2,
@@ -982,14 +987,14 @@ mod tests {
         put_by(
             None,
             30,
-            Reader::model(Some("ollama"), Some("old:7b")),
+            Caller::model(Some("ollama"), Some("old:7b")),
             Some("codex/b"),
             served(),
         );
-        put(6, Reader::Owner, Some("codex/b"), served());
+        put(6, Caller::Owner, Some("codex/b"), served());
         put(
             7,
-            Reader::Distill,
+            Caller::Distill,
             None,
             ReadResult::Indexed {
                 sessions: 9,
@@ -998,7 +1003,7 @@ mod tests {
         );
         put(
             30,
-            Reader::model(Some("example-agent"), None),
+            Caller::model(Some("example-agent"), None),
             Some("codex/b"),
             ReadResult::RevealCollected {
                 request: "ab".into(),
@@ -1022,13 +1027,13 @@ mod tests {
         // Built-in `local` and owner-declared local providers also stay on this machine.
         put(
             5,
-            Reader::model(Some("local"), None),
+            Caller::model(Some("local"), None),
             Some("codex/b"),
             served(),
         );
         put(
             5,
-            Reader::model(Some("lmstudio"), Some("qwen3")),
+            Caller::model(Some("lmstudio"), Some("qwen3")),
             Some("codex/b"),
             served(),
         );
@@ -1057,7 +1062,7 @@ mod tests {
                 )
             })
             .collect();
-        let reader = PlaceKind::Reader;
+        let reader = PlaceKind::Caller;
         assert_eq!(
             places,
             [
@@ -1125,7 +1130,7 @@ mod tests {
                 Some(&rt),
                 &ReadEntry {
                     at: at.clone(),
-                    reader: Reader::model(Some(provider), Some("m")),
+                    caller: Caller::model(Some(provider), Some("m")),
                     session: Some(session.into()),
                     result: ReadResult::Served {
                         events: 2,
@@ -1185,7 +1190,10 @@ mod tests {
         let [hub] = &got.places[..] else {
             panic!("{:?}", got.places)
         };
-        assert_eq!((hub.name.as_str(), hub.kind), ("hub", PlaceKind::Hub));
+        assert_eq!(
+            (hub.name.as_str(), hub.kind),
+            ("primary", PlaceKind::Primary)
+        );
         let sent = |times, bytes| Sent {
             times,
             bytes,
@@ -1208,7 +1216,7 @@ mod tests {
                         line(
                             &home,
                             "2026-11-01T00:00:00Z",
-                            Reader::Owner,
+                            Caller::Owner,
                             ReadResult::Served {
                                 events: 1,
                                 placeholders: None,
@@ -1346,13 +1354,13 @@ mod tests {
         home.ensure().unwrap();
         let now_str = "2026-11-27T12:00:00Z";
         let now: DateTime<Utc> = now_str.parse().unwrap();
-        let reader = Reader::model(Some("ollama"), Some("small:8b"));
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
         append(
             &home,
             None,
             &ReadEntry {
                 at: now_str.into(),
-                reader: reader.clone(),
+                caller: reader.clone(),
                 session: None,
                 result: ReadResult::StreamStarted {
                     batch_id: "empty1".into(),
@@ -1367,7 +1375,7 @@ mod tests {
             None,
             &ReadEntry {
                 at: now_str.into(),
-                reader: reader.clone(),
+                caller: reader.clone(),
                 session: None,
                 result: ReadResult::StreamCompleted {
                     batch_id: "empty1".into(),
@@ -1389,7 +1397,7 @@ mod tests {
             None,
             &ReadEntry {
                 at: now_str.into(),
-                reader,
+                caller: reader,
                 session: None,
                 result: ReadResult::StreamCompleted {
                     batch_id: "real1".into(),
@@ -1411,7 +1419,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::new(dir.path());
         home.ensure().unwrap();
-        let reader = Reader::model(Some("ollama"), Some("small:8b"));
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
 
         // Case 1: torn first line with no newline at all.
         create_dir_private(&home.log_dir()).unwrap();
@@ -1421,7 +1429,7 @@ mod tests {
             None,
             &ReadEntry {
                 at: "2026-11-27T12:00:00Z".into(),
-                reader: reader.clone(),
+                caller: reader.clone(),
                 session: None,
                 result: ReadResult::StreamStarted {
                     batch_id: "b1".into(),
@@ -1451,7 +1459,7 @@ mod tests {
             None,
             &ReadEntry {
                 at: "2026-11-27T12:00:01Z".into(),
-                reader,
+                caller: reader,
                 session: None,
                 result: ReadResult::StreamStarted {
                     batch_id: "b2".into(),

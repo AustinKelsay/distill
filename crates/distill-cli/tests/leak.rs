@@ -202,9 +202,9 @@ fn a_planted_secret_is_only_in_the_raw_archive_and_its_sessions_events() {
     );
     step(&m, &mut printed, &["reads"], true);
 
-    // No local runtime: the model detection pass is skipped, and status says why.
+    // No local runtime: the detail scan is skipped, and status says why.
     let status = &printed.iter().find(|(c, _)| c == "status").unwrap().1;
-    assert!(status.contains("model detection: skipped ("), "{status}");
+    assert!(status.contains("detail scan: skipped ("), "{status}");
 
     // The reads served placeholders in their place.
     let served = printed

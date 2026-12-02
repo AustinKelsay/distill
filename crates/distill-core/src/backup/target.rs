@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 
 use super::BackupKey;
 use super::run::{last_run, read_record};
-use super::store;
+use super::storage as store;
 use crate::config::{BackupTarget, Config};
 use crate::home::Home;
 
@@ -36,7 +36,7 @@ pub fn add_folder(config: &mut Config, name: &str, path: &str) -> Result<()> {
         kind: "folder".into(),
         path: Some(path),
         cards: false,
-        vectors: false,
+        semantic_index: false,
         settings: Default::default(),
     });
     Ok(())

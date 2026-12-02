@@ -21,7 +21,7 @@ impl Tool for ListTags {
              a tool, a project, a kind of task), each with how many sessions carry it, most \
              used first. Takes the same filters as list_sessions; with a tag, it lists the tags \
              that go with it. Use a tag from here as list_sessions' or search_sessions' tag \
-             filter. Mirrors and sessions the previous build's steward ran are left out unless \
+             filter. Mirrors and legacy automated sessions from DISTILL v1 are left out unless \
              asked for. {ARCHIVED_DATA} The tags come between a notice that opens and one that \
              closes them."
         )
@@ -37,10 +37,10 @@ impl Tool for ListTags {
 
     fn call(&self, server: &Server, args: &Value) -> Result<String, String> {
         let filter = filter(args)?;
-        match read::tags(&server.home, &server.runtime, &server.reader, &filter) {
+        match read::tags(&server.home, &server.runtime, &server.caller, &filter) {
             Ok(Tagged::Text(text)) => Ok(text),
             Ok(Tagged::Refused(why)) => Err(format!("refused: {why}")),
-            Ok(Tagged::Counts(_)) => Err("this reader is not served by the MCP server".into()),
+            Ok(Tagged::Counts(_)) => Err("this caller is not served by the MCP server".into()),
             Err(e) => Err(format!("the tag list failed: {e:#}")),
         }
     }

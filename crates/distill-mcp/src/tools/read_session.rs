@@ -48,14 +48,14 @@ impl Tool for ReadSession {
         match read::read(
             &server.home,
             &server.runtime,
-            &server.reader,
+            &server.caller,
             &session,
             range,
         ) {
             Ok(Read::Text(text)) => Ok(text),
             Ok(Read::Refused(why)) => Err(format!("refused: {why}")),
             // Only the owner and DISTILL itself get events, and neither reads from here.
-            Ok(Read::Events(_)) => Err("this reader is not served by the MCP server".into()),
+            Ok(Read::Events(_)) => Err("this caller is not served by the MCP server".into()),
             Err(e) => Err(format!("the read failed: {e:#}")),
         }
     }

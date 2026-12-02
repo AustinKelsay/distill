@@ -5,7 +5,7 @@
 
 use std::io::Write;
 
-use distill_core::{Harness, Home, archive::Archive, normalize};
+use distill_core::{Harness, Home, archive::Archive, parse};
 
 fn peak_rss_mb() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -102,11 +102,11 @@ fn a_full_parse_of_giant_captures_stays_bounded() {
         }
     }
     let before = peak_rss_mb();
-    let r = normalize::normalize(&home, true).unwrap();
+    let r = parse::parse_all(&home, true).unwrap();
     println!(
         "captures={captures} decompressed~{mb}MB each: peak RSS {} MB (before parse {before} MB); {r:?}",
         peak_rss_mb()
     );
-    assert_eq!(r.normalized as usize, captures);
+    assert_eq!(r.parsed as usize, captures);
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -14,7 +14,7 @@
 
 use distill_core::archive::Archive;
 use distill_core::runtime::{FakeRuntime, Stored};
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 use distill_core::{Harness, Home};
 use distill_mcp::Server;
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ fn no_tool_serves_a_planted_secret() {
             session.as_bytes(),
         )
         .unwrap();
-    distill_core::normalize::normalize(&home, false).unwrap();
+    distill_core::parse::parse_all(&home, false).unwrap();
     distill_core::findings::scan_all(&home, &home.load_config().unwrap_or_default()).unwrap();
     let mut c = home.load_config().unwrap_or_default();
     distill_core::trust::add(&mut c, "example-cloud", true).unwrap();
@@ -158,7 +158,7 @@ fn no_tool_serves_a_planted_secret() {
             assert!(!held(text), "embedded: {text}");
             vec![1.0, text.len() as f32]
         });
-    let r = distill_core::index::vectors::build(
+    let r = distill_core::index::semantic::build(
         &home,
         &config,
         &embedder.runtime(),
@@ -169,13 +169,13 @@ fn no_tool_serves_a_planted_secret() {
 
     let mut last_read = String::new();
     for reader in [
-        Reader::model(Some("ollama"), Some("small:8b")),
-        Reader::model(Some("example-cloud"), Some("m")),
+        Caller::model(Some("ollama"), Some("small:8b")),
+        Caller::model(Some("example-cloud"), Some("m")),
     ] {
         let s = Server {
             home: home.clone(),
             runtime: embedder.runtime(),
-            reader: reader.clone(),
+            caller: reader.clone(),
         };
         let mut texts = Vec::new();
         // Each fingerprint's short form, as `list_findings` shows it, looked up in turn.
@@ -271,7 +271,7 @@ fn no_tool_serves_a_planted_secret() {
     let s = Server {
         home: home.clone(),
         runtime: FakeRuntime::stopped().runtime(),
-        reader: Reader::model(Some("example-cloud"), Some("m")),
+        caller: Caller::model(Some("example-cloud"), Some("m")),
     };
     let call = |tool: &str, args: Value| -> (bool, String, String) {
         let r = s
@@ -318,10 +318,10 @@ fn no_tool_serves_a_planted_secret() {
         1 + 2 * 2,
         "the session, then two searches per reader"
     );
-    assert!(home.vectors_path().exists());
+    assert!(home.semantic_index_path().exists());
 
     // On disk, only the raw archive and the session's events hold a value: not its card, its
-    // findings, the index, the vectors, the logs or the reveal request.
+    // findings, the word index, the semantic index, the logs or the reveal request.
     let session = home.session_dir(None, Harness::ClaudeCode, "s1");
     let (mut stack, mut in_events) = (vec![home.root.clone()], false);
     while let Some(dir) = stack.pop() {
@@ -348,7 +348,7 @@ fn no_tool_serves_a_planted_secret() {
                 continue;
             }
             let events = p.parent() == Some(session.as_path())
-                && !["card.json", "findings.json", "meta.json"]
+                && !["card.json", "findings.json", "facts.json", "meta.json"]
                     .iter()
                     .any(|n| p.ends_with(n));
             assert!(

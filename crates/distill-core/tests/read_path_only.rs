@@ -19,7 +19,7 @@ const DIRECT_READERS: [&str; 7] = [
     "events.jsonl",
     "read_blob",
     "blob_path",
-    "normalize::parse",
+    "parse::parse",
     "raw_dir",
 ];
 
@@ -28,7 +28,7 @@ const DIRECT_READERS: [&str; 7] = [
 const CORE_ALLOWED: [&str; 6] = [
     "home.rs",
     "archive.rs",
-    "normalize/",
+    "parse/",
     "read.rs",
     "findings.rs",
     "findings/",
@@ -104,7 +104,7 @@ fn a_face_that_reads_events_by_hand_is_caught() {
         r#"fn peek(d: &std::path::Path) { let _ = std::fs::read(d.join("events.jsonl")); }"#,
     );
     write(
-        "distill-gui/src/screen.rs",
+        "distill-app/src/screen.rs",
         "fn s() { home.events_path(h, id) }",
     );
     write("distill-core/src/read.rs", "fn a() { read_events() }");
@@ -112,14 +112,14 @@ fn a_face_that_reads_events_by_hand_is_caught() {
     write("distill-core/tests/t.rs", "fn c() { read_events() }");
     write(
         "distill-cli/src/x.rs",
-        "fn d() { normalize::parser_version(k) }",
+        "fn d() { parse::parser_version(k) }",
     );
 
     assert_eq!(
         violations(tmp.path()),
         [
+            "distill-app/src/screen.rs: events_path",
             "distill-core/src/search.rs: read_events",
-            "distill-gui/src/screen.rs: events_path",
             "distill-mcp/src/tools/peek.rs: events.jsonl",
         ]
     );

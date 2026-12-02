@@ -36,7 +36,7 @@ fn home_with_secrets() -> (tempfile::TempDir, Home) {
             body.as_bytes(),
         )
         .unwrap();
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     let mut c = home.load_config().unwrap_or_default();
     crate::trust::add(&mut c, "example-cloud", true).unwrap();
     crate::trust::add(&mut c, "other-cloud", false).unwrap();
@@ -50,8 +50,8 @@ fn runtime() -> LocalRuntime {
         .runtime()
 }
 
-fn cloud() -> Reader {
-    Reader::model(Some("example-cloud"), Some("m"))
+fn cloud() -> Caller {
+    Caller::model(Some("example-cloud"), Some("m"))
 }
 
 /// The short fingerprints a model reads in the session's placeholders, key first.
@@ -137,7 +137,7 @@ fn a_trusted_model_files_a_request_and_gets_an_id_and_no_value() {
         .unwrap(),
     );
     assert_eq!(r.session, "claude-code/s1");
-    assert_eq!(r.reader, cloud());
+    assert_eq!(r.caller, cloud());
     assert_eq!(r.reason, "rotate the deploy key");
     assert_eq!(r.secrets.len(), 1);
     assert_eq!(r.secrets[0].fingerprint.short(), fps[0]);
@@ -164,27 +164,27 @@ fn an_untrusted_or_unnamed_reader_and_a_vague_request_are_refused_and_logged() {
     let (_d, home) = home_with_secrets();
     let rt = runtime();
     let fp = shorts(&home, &rt)[0].clone();
-    let ask = |reader: &Reader, session: &str, fps: &[&str], reason: &str| {
+    let ask = |reader: &Caller, session: &str, fps: &[&str], reason: &str| {
         let fps: Vec<String> = fps.iter().map(|s| s.to_string()).collect();
         refused_filing(request(&home, &rt, reader, session, &fps, reason).unwrap())
     };
     let s = "claude-code/s1";
     for (reader, says) in [
         (
-            Reader::model(Some("other-cloud"), None),
+            Caller::model(Some("other-cloud"), None),
             "distill providers trust other-cloud",
         ),
         (
-            Reader::model(Some("unheard-of"), Some("m")),
+            Caller::model(Some("unheard-of"), Some("m")),
             "distill providers add unheard-of",
         ),
-        (Reader::model(None, Some("m")), "names no provider"),
+        (Caller::model(None, Some("m")), "names no provider"),
         (
-            Reader::model(Some("ollama"), Some("big:cloud")),
+            Caller::model(Some("ollama"), Some("big:cloud")),
             "ollama-cloud",
         ),
-        (Reader::Owner, "only a model"),
-        (Reader::Distill, "only a model"),
+        (Caller::Owner, "only a model"),
+        (Caller::Distill, "only a model"),
     ] {
         let why = ask(&reader, s, &[&fp], "rotate it");
         assert!(why.contains(says), "{reader:?}: {why}");
@@ -303,18 +303,18 @@ fn after_approval_the_same_reader_collects_the_values_once() {
 
     // Another reader, even at the same provider, gets nothing.
     for other in [
-        Reader::model(Some("example-cloud"), Some("other-model")),
-        Reader::model(Some("example-cloud"), None),
-        Reader::model(Some("ollama"), Some("small:8b")),
+        Caller::model(Some("example-cloud"), Some("other-model")),
+        Caller::model(Some("example-cloud"), None),
+        Caller::model(Some("ollama"), Some("small:8b")),
     ] {
         let why = refused_collect(collect(&home, &rt, &other, &r.id).unwrap());
-        assert!(why.contains("another reader"), "{other:?}: {why}");
+        assert!(why.contains("another caller"), "{other:?}: {why}");
     }
-    let why = refused_collect(collect(&home, &rt, &Reader::model(None, None), &r.id).unwrap());
+    let why = refused_collect(collect(&home, &rt, &Caller::model(None, None), &r.id).unwrap());
     assert!(why.contains("names no provider"), "{why}");
 
     // The reader that filed it, its provider in any case: the values, once.
-    let same = Reader::model(Some("Example-Cloud"), Some("m"));
+    let same = Caller::model(Some("Example-Cloud"), Some("m"));
     let got = released(collect(&home, &rt, &same, &r.id).unwrap());
     let mut values: Vec<&str> = got.values.iter().map(|v| v.value.as_str()).collect();
     values.sort();
