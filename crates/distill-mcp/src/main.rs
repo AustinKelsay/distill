@@ -9,9 +9,11 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
+    let home = Home::resolve(None)?;
+    let runtime = LocalRuntime::live(home.clone());
     let server = distill_mcp::Server {
-        home: Home::resolve(None)?,
-        runtime: LocalRuntime::ollama(),
+        home,
+        runtime,
         reader,
     };
     let stdin = std::io::stdin();

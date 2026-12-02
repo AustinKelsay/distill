@@ -36,8 +36,9 @@ pub const HOW: [(&str, &str); 4] = [
     (
         "Organize (optional)",
         "A card model you choose, here or at an AI service you trust, writes your sessions' \
-         cards: a title, summary, tags and outcome. An embedding model, always run here in Ollama, adds search \
-         by meaning. Without either, search by words still works.",
+         cards: a title, summary, tags and outcome. An embedding model, run on this machine (in \
+         Ollama or a local OpenAI-compatible server), builds the Semantic index for search by \
+         meaning. Without either, search by words still works.",
     ),
     (
         "Search",

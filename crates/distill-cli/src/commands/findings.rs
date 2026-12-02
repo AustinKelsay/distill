@@ -41,7 +41,7 @@ pub struct Args {
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
-    let runtime = LocalRuntime::ollama();
+    let runtime = LocalRuntime::for_home(&ctx.home);
     if let Some(asked) = &a.fingerprint {
         return match read::where_found(&ctx.home, &runtime, &Reader::Owner, asked)? {
             Answer::Served(l) => out(ctx.json, &l, || print!("{}", l.text())),

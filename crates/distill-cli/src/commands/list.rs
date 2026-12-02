@@ -55,10 +55,11 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
     let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
     let mut filter = a.filter.into_filter()?;
     filter.require_detail_scan = a.require_detail_scan;
+    let runtime = LocalRuntime::for_home(&ctx.home);
     if a.keys {
         return match read::list_keys(
             &ctx.home,
-            &LocalRuntime::ollama(),
+            &runtime,
             &reader,
             &filter,
             a.offset,
@@ -77,14 +78,8 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
         };
     }
     let listed = match page {
-        Some(p) => read::list(&ctx.home, &LocalRuntime::ollama(), &reader, &filter, p)?,
-        None => read::list_all(
-            &ctx.home,
-            &LocalRuntime::ollama(),
-            &reader,
-            &filter,
-            a.offset,
-        )?,
+        Some(p) => read::list(&ctx.home, &runtime, &reader, &filter, p)?,
+        None => read::list_all(&ctx.home, &runtime, &reader, &filter, a.offset)?,
     };
     match listed {
         Listed::Text(text) => out(ctx.json, &serde_json::json!({ "text": text }), || {

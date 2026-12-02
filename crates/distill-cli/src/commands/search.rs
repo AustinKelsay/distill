@@ -43,14 +43,8 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
         limit: a.limit,
     };
     let query = a.words.join(" ");
-    match read::search(
-        &ctx.home,
-        &LocalRuntime::ollama(),
-        &reader,
-        &query,
-        &filter,
-        page,
-    )? {
+    let runtime = LocalRuntime::for_home(&ctx.home);
+    match read::search(&ctx.home, &runtime, &reader, &query, &filter, page)? {
         Searched::Text(text) => out(ctx.json, &serde_json::json!({ "text": text }), || {
             print!("{text}")
         }),

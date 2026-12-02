@@ -38,6 +38,12 @@
         text: Trusting a service lets two things read your sessions: your agents that run at it, when they search or read through DISTILL, and DISTILL's own models when they run there (the next step). Each gets every secret replaced by a placeholder, and personal details as written. Anything not trusted is refused.
           this-machine: This machine
               title: This machine
+            provider-local: local local trusted
+            text: Local programs
+            text: local
+            text: Local scripts and tools on this machine
+              trust: Always trusted
+              text: Always trusted
             provider-ollama: ollama local trusted
             text: Ollama
             text: qwen-small:4b
@@ -87,6 +93,8 @@
                 input: 
             add-provider: Add
               label: Add
+            add-local-provider: Add local
+              label: Add local
         text: An agent names its service itself (`--provider`), and DISTILL cannot check it. Name a service for an agent only if every service that agent can use is trusted.
         back: Back
           label: Back

@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use distill_core::backup::{self, BackupKey, Place};
-use distill_core::config::{GenerationConfig, MachineConfig, ProviderKind};
+use distill_core::config::{GenerationConfig, LocalRuntimeConfig, MachineConfig, ProviderKind};
 use distill_core::harness::{self, Detection};
 use distill_core::runtime::{RuntimeState, Stored};
-use distill_core::trust::{self, OLLAMA, OLLAMA_CLOUD, Provider, Trust};
+use distill_core::trust::{self, LOCAL, OLLAMA, OLLAMA_CLOUD, Provider, Trust};
 use distill_core::{Config, Harness, machines, schedule};
 use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{
@@ -76,8 +76,14 @@ pub const SWEEPS: [(u32, &str); 4] = [
     (180, "3 hours"),
 ];
 
-/// The "run on" choice for running models on this machine.
+/// The "run on" choice for running models on Ollama on this machine.
 const HERE: &str = "This machine (Ollama)";
+/// The "Semantic index on" choice when embeddings follow the default local runtime.
+const SAME_LOCAL: &str = "Same local runtime";
+
+fn is_ollama(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(OLLAMA)
+}
 
 /// The three model settings, as (select key, name, what it does, what "not set" means).
 const MODELS: [(&str, &str, &str, &str); 3] = [
@@ -107,8 +113,10 @@ pub struct SetupState {
     pub draft: Config,
     /// Per harness, what detection found; None until it answers.
     pub detections: Option<Vec<Detection>>,
-    /// What the local runtime is doing, with its models; None until it answers.
+    /// What Ollama on this machine is doing, with its models; None until it answers.
     pub runtime: Option<RuntimeState>,
+    /// The active configured non-Ollama local runtime probe, if any (`(provider, state)`).
+    pub active_runtime: Option<(String, RuntimeState)>,
     pub timer_installed: Option<bool>,
     pub provider: TextEdit,
     pub term: TextEdit,
@@ -120,6 +128,19 @@ pub struct SetupState {
     /// What that service listed when last asked: its models, or why it couldn't.
     pub remote_models: Option<Result<Vec<String>, String>>,
     pub checking: bool,
+    service_check_id: u64,
+    /// Address and optional key file for a local OpenAI-compatible server (`[steward.local]`).
+    pub local_base_url: TextEdit,
+    pub local_key_file: TextEdit,
+    pub local_models_result: Option<Result<Vec<String>, String>>,
+    pub checking_local: bool,
+    local_check_id: u64,
+    /// Address and optional key file for a separate local embedding server (`[steward.embeddings]`).
+    pub emb_base_url: TextEdit,
+    pub emb_key_file: TextEdit,
+    pub emb_models_result: Option<Result<Vec<String>, String>>,
+    pub checking_emb: bool,
+    emb_check_id: u64,
     /// The model menu that is open, by key.
     pub open: Option<&'static str>,
     pub finishing: bool,
@@ -169,6 +190,8 @@ impl SetupState {
     pub fn new(config: Option<&Config>) -> SetupState {
         let mut draft = config.cloned().unwrap_or_default();
         let generation = draft.steward.generation.clone();
+        let local = draft.steward.local.clone();
+        let embeddings = draft.steward.embeddings.clone();
         // Every harness gets a row, even one an older config doesn't list.
         for kind in Harness::ALL {
             if draft.harness(kind).is_none() {
@@ -180,6 +203,7 @@ impl SetupState {
             draft,
             detections: None,
             runtime: None,
+            active_runtime: None,
             timer_installed: None,
             provider: TextEdit::new(""),
             term: TextEdit::new(""),
@@ -193,6 +217,37 @@ impl SetupState {
             ),
             remote_models: None,
             checking: false,
+            service_check_id: 0,
+            local_base_url: TextEdit::new(
+                local
+                    .as_ref()
+                    .and_then(|l| l.base_url.as_deref())
+                    .unwrap_or(""),
+            ),
+            local_key_file: TextEdit::new(
+                local
+                    .as_ref()
+                    .and_then(|l| l.api_key_file.as_ref())
+                    .map_or(String::new(), |p| p.display().to_string()),
+            ),
+            local_models_result: None,
+            checking_local: false,
+            local_check_id: 0,
+            emb_base_url: TextEdit::new(
+                embeddings
+                    .as_ref()
+                    .and_then(|e| e.base_url.as_deref())
+                    .unwrap_or(""),
+            ),
+            emb_key_file: TextEdit::new(
+                embeddings
+                    .as_ref()
+                    .and_then(|e| e.api_key_file.as_ref())
+                    .map_or(String::new(), |p| p.display().to_string()),
+            ),
+            emb_models_result: None,
+            checking_emb: false,
+            emb_check_id: 0,
             open: None,
             finishing: false,
             error: None,
@@ -325,8 +380,14 @@ impl SetupState {
         h.enabled = !h.enabled;
     }
 
-    /// The models the steward may use: those stored on this machine.
-    fn local_models(&self) -> Vec<String> {
+    /// Whether `ollama` and `ollama-cloud` should be shown in Setup (ADR 0012): when Ollama is
+    /// installed on this machine or explicitly configured.
+    fn ollama_visible(&self, trust: &Trust) -> bool {
+        trust.ollama_explicit() || !matches!(&self.runtime, Some(RuntimeState::NotInstalled))
+    }
+
+    /// The models reported by Ollama on this machine (`self.runtime`).
+    fn probed_local_models(&self) -> Vec<String> {
         match &self.runtime {
             Some(RuntimeState::Running(models)) => models
                 .iter()
@@ -337,39 +398,166 @@ impl SetupState {
         }
     }
 
-    /// Where the card and detail models run: a trusted service's name, or None for this machine.
-    pub fn runs_at(&self) -> Option<&str> {
-        self.draft
-            .steward
-            .generation
-            .as_ref()
-            .map(|g| g.provider.as_str())
+    /// Models available for the default local runtime (`[steward.local]` or Ollama).
+    fn local_models(&self) -> Vec<String> {
+        match &self.draft.steward.local {
+            Some(l) if !is_ollama(&l.provider) => self
+                .local_models_result
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+                .unwrap_or_default(),
+            _ => self.probed_local_models(),
+        }
     }
 
-    /// Run the card and detail models at `provider`, or on this machine. Their models are
-    /// cleared, since another runtime serves other models.
+    /// Models available for the Semantic index (`[steward.embeddings]`, else `[steward.local]`,
+    /// else Ollama).
+    fn embedding_models(&self) -> Vec<String> {
+        match &self.draft.steward.embeddings {
+            Some(e) if is_ollama(&e.provider) => self.probed_local_models(),
+            Some(_) => self
+                .emb_models_result
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+                .unwrap_or_default(),
+            None => self.local_models(),
+        }
+    }
+
+    /// Where the card and detail models run: a remote service's name, a configured local
+    /// OpenAI-compatible provider's name, or None for Ollama on this machine.
+    pub fn runs_at(&self) -> Option<&str> {
+        if let Some(g) = &self.draft.steward.generation {
+            return Some(g.provider.as_str());
+        }
+        self.draft
+            .steward
+            .local
+            .as_ref()
+            .filter(|l| !is_ollama(&l.provider))
+            .map(|l| l.provider.as_str())
+    }
+
+    /// Whether cards/details are configured to run at a remote service (`[steward.generation]`).
+    fn runs_remotely(&self) -> bool {
+        self.draft.steward.generation.is_some()
+    }
+
+    /// Where the Semantic index runs when overridden (`[steward.embeddings]`), or None to follow
+    /// the default local runtime.
+    pub fn embeddings_at(&self) -> Option<&str> {
+        self.draft
+            .steward
+            .embeddings
+            .as_ref()
+            .map(|e| e.provider.as_str())
+    }
+
+    /// Run the card and detail models at `provider` (remote or local OpenAI-compatible), or on
+    /// Ollama on this machine (`None`). Models are cleared, since another runtime serves other
+    /// models.
     fn run_at(&mut self, provider: Option<&str>) {
         if provider == self.runs_at() {
             return;
         }
+        let is_local = provider.is_some_and(|p| Trust::new(&self.draft).is_local(p));
         let st = &mut self.draft.steward;
         st.card_model = None;
         st.detail_model = None;
-        st.generation = provider.map(|p| GenerationConfig {
-            provider: p.to_string(),
-            base_url: String::new(),
-            api_key_file: Default::default(),
-        });
-        self.remote_models = None;
-        self.sync_generation();
+        match provider {
+            None => {
+                st.generation = None;
+                st.local = None;
+                if st.embeddings.is_none() {
+                    st.embedding_model = None;
+                }
+                self.remote_models = None;
+                self.checking = false;
+                self.service_check_id += 1;
+                self.local_models_result = None;
+                self.checking_local = false;
+                self.local_check_id += 1;
+            }
+            Some(p) if is_local => {
+                st.generation = None;
+                st.local = Some(LocalRuntimeConfig {
+                    provider: p.to_string(),
+                    base_url: None,
+                    api_key_file: None,
+                });
+                if st.embeddings.is_none() {
+                    st.embedding_model = None;
+                }
+                self.remote_models = None;
+                self.checking = false;
+                self.service_check_id += 1;
+                self.local_models_result = None;
+                self.checking_local = false;
+                self.local_check_id += 1;
+            }
+            Some(p) => {
+                st.generation = Some(GenerationConfig {
+                    provider: p.to_string(),
+                    base_url: String::new(),
+                    api_key_file: Default::default(),
+                });
+                self.remote_models = None;
+                self.checking = false;
+                self.service_check_id += 1;
+            }
+        }
+        self.sync_runtimes();
     }
 
-    /// Copy the address and key file fields into the draft's `[steward.generation]`.
-    fn sync_generation(&mut self) {
+    /// Set the optional `[steward.embeddings]` override, or clear it to share the default local
+    /// runtime.
+    fn set_embeddings_at(&mut self, provider: Option<&str>) {
+        if provider == self.embeddings_at() {
+            return;
+        }
+        let st = &mut self.draft.steward;
+        st.embedding_model = None;
+        st.embeddings = provider.map(|p| LocalRuntimeConfig {
+            provider: p.to_string(),
+            base_url: None,
+            api_key_file: None,
+        });
+        self.emb_models_result = None;
+        self.checking_emb = false;
+        self.emb_check_id += 1;
+        self.sync_runtimes();
+    }
+
+    /// Copy the address and key file fields into `[steward.generation]`, `[steward.local]`, and
+    /// `[steward.embeddings]`.
+    fn sync_runtimes(&mut self) {
         if let Some(g) = &mut self.draft.steward.generation {
             g.base_url = self.base_url.text.trim().to_string();
             g.api_key_file = self.key_file.text.trim().into();
         }
+        if let Some(l) = &mut self.draft.steward.local
+            && !is_ollama(&l.provider)
+        {
+            let url = self.local_base_url.text.trim();
+            l.base_url = (!url.is_empty()).then(|| url.to_string());
+            let key = self.local_key_file.text.trim();
+            l.api_key_file = (!key.is_empty()).then(|| key.into());
+        }
+        if let Some(e) = &mut self.draft.steward.embeddings
+            && !is_ollama(&e.provider)
+        {
+            let url = self.emb_base_url.text.trim();
+            e.base_url = (!url.is_empty()).then(|| url.to_string());
+            let key = self.emb_key_file.text.trim();
+            e.api_key_file = (!key.is_empty()).then(|| key.into());
+        }
+    }
+
+    /// Whether `[steward.local]` is actually used by either generation or embeddings.
+    fn local_in_use(&self) -> bool {
+        self.draft.steward.generation.is_none() || self.draft.steward.embeddings.is_none()
     }
 
     /// Why the draft can't be finished as it is, if it can't.
@@ -380,6 +568,25 @@ impl SetupState {
             return Some(format!(
                 "Models: give {}'s address and key file, or run models on this machine",
                 g.provider
+            ));
+        }
+        if self.local_in_use()
+            && let Some(l) = &self.draft.steward.local
+            && !is_ollama(&l.provider)
+            && l.base_url.as_deref().unwrap_or("").is_empty()
+        {
+            return Some(format!(
+                "Models: give {}'s loopback address, or choose Ollama",
+                l.provider
+            ));
+        }
+        if let Some(e) = &self.draft.steward.embeddings
+            && !is_ollama(&e.provider)
+            && e.base_url.as_deref().unwrap_or("").is_empty()
+        {
+            return Some(format!(
+                "Models: give {}'s loopback address for the Semantic index, or use the same local runtime",
+                e.provider
             ));
         }
         // Finish backs up to each folder, and a backup needs the key.
@@ -404,6 +611,20 @@ impl SetupState {
             return;
         }
         match trust::add(&mut self.draft, &name, false) {
+            Ok(()) => {
+                self.provider.clear();
+                self.provider_error = None;
+            }
+            Err(e) => self.provider_error = Some(jobs::line(e)),
+        }
+    }
+
+    fn add_local_provider(&mut self) {
+        let name = self.provider.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match trust::add_local(&mut self.draft, &name) {
             Ok(()) => {
                 self.provider.clear();
                 self.provider_error = None;
@@ -449,6 +670,8 @@ impl SetupState {
 /// could go.
 pub fn open(s: &mut State) {
     check_service(s);
+    check_local(s);
+    check_embeddings(s);
     // Shown only after a press on the Backups step, never on coming back to Setup.
     s.setup.hide_recovery();
     let roots: Vec<_> = Harness::ALL
@@ -464,7 +687,17 @@ pub fn open(s: &mut State) {
     }));
     s.ask(Job::new("local runtime", |core| {
         let state = core.runtime.state();
-        Box::new(move |s: &mut State| s.setup.runtime = Some(state))
+        let provider = core.runtime.provider().into_owned();
+        let ollama_state = if is_ollama(&provider) {
+            state.clone()
+        } else {
+            core.runtime.ollama_state()
+        };
+        let active = (!is_ollama(&provider)).then_some((provider, state));
+        Box::new(move |s: &mut State| {
+            s.setup.runtime = Some(ollama_state);
+            s.setup.active_runtime = active;
+        })
     }));
     s.ask(Job::new("timer", |core| {
         let on = (core.timer.installed)();
@@ -641,20 +874,84 @@ fn show_key(s: &mut State) {
 
 /// Ask the service the models run at for its models, when they run at one.
 fn check_service(s: &mut State) {
-    s.setup.sync_generation();
+    s.setup.sync_runtimes();
     let Some(g) = s.setup.draft.steward.generation.clone() else {
         return;
     };
     if g.base_url.is_empty() || g.api_key_file.as_os_str().is_empty() {
         return;
     }
+    s.setup.service_check_id += 1;
+    let check_id = s.setup.service_check_id;
     s.setup.checking = true;
     let config = s.setup.draft.clone();
+    let expected = g.clone();
     s.ask(Job::new("service models", move |_| {
         let listed = distill_core::tick::generation_models(&config, &g).map_err(jobs::line);
         Box::new(move |s: &mut State| {
-            s.setup.checking = false;
-            s.setup.remote_models = Some(listed);
+            if s.setup.service_check_id == check_id {
+                s.setup.checking = false;
+                s.setup.sync_runtimes();
+                if s.setup.draft.steward.generation.as_ref() == Some(&expected) {
+                    s.setup.remote_models = Some(listed);
+                }
+            }
+        })
+    }));
+}
+
+/// Ask the configured local OpenAI-compatible server (`[steward.local]`) for its models.
+fn check_local(s: &mut State) {
+    s.setup.sync_runtimes();
+    let Some(local) = s.setup.draft.steward.local.clone() else {
+        return;
+    };
+    if is_ollama(&local.provider) || local.base_url.as_deref().unwrap_or("").is_empty() {
+        return;
+    }
+    s.setup.local_check_id += 1;
+    let check_id = s.setup.local_check_id;
+    s.setup.checking_local = true;
+    let config = s.setup.draft.clone();
+    let expected = local.clone();
+    s.ask(Job::new("local server models", move |_| {
+        let listed = distill_core::tick::local_models(&config, &local).map_err(jobs::line);
+        Box::new(move |s: &mut State| {
+            if s.setup.local_check_id == check_id {
+                s.setup.checking_local = false;
+                s.setup.sync_runtimes();
+                if s.setup.draft.steward.local.as_ref() == Some(&expected) {
+                    s.setup.local_models_result = Some(listed);
+                }
+            }
+        })
+    }));
+}
+
+/// Ask the configured Semantic index server (`[steward.embeddings]`) for its models.
+fn check_embeddings(s: &mut State) {
+    s.setup.sync_runtimes();
+    let Some(emb) = s.setup.draft.steward.embeddings.clone() else {
+        return;
+    };
+    if is_ollama(&emb.provider) || emb.base_url.as_deref().unwrap_or("").is_empty() {
+        return;
+    }
+    s.setup.emb_check_id += 1;
+    let check_id = s.setup.emb_check_id;
+    s.setup.checking_emb = true;
+    let config = s.setup.draft.clone();
+    let expected = emb.clone();
+    s.ask(Job::new("embedding server models", move |_| {
+        let listed = distill_core::tick::local_models(&config, &emb).map_err(jobs::line);
+        Box::new(move |s: &mut State| {
+            if s.setup.emb_check_id == check_id {
+                s.setup.checking_emb = false;
+                s.setup.sync_runtimes();
+                if s.setup.draft.steward.embeddings.as_ref() == Some(&expected) {
+                    s.setup.emb_models_result = Some(listed);
+                }
+            }
         })
     }));
 }
@@ -665,14 +962,23 @@ fn finish(s: &mut State) {
     if s.setup.finishing {
         return;
     }
-    s.setup.sync_generation();
+    s.setup.sync_runtimes();
     if let Some(e) = s.setup.unfinished() {
         s.setup.error = Some(e);
         return;
     }
     s.setup.finishing = true;
     s.setup.error = None;
-    let config = s.setup.draft.clone();
+    let mut config = s.setup.draft.clone();
+    // Drop an unused, address-less non-Ollama `[steward.local]` left behind after switching
+    // generation to a remote provider while embeddings use their own override.
+    if !s.setup.local_in_use()
+        && config.steward.local.as_ref().is_some_and(|l| {
+            !is_ollama(&l.provider) && l.base_url.as_deref().unwrap_or("").is_empty()
+        })
+    {
+        config.steward.local = None;
+    }
     // On its own thread: the name check may look in a folder on a share that went away.
     s.ask(Job::apart("finish setup", move |core| {
         // Checked before anything is saved. The folders with no backup yet get their first one
@@ -1050,30 +1356,55 @@ fn provider_label(pr: &Provider) -> String {
     )
 }
 
-/// The local runtime's state under `ollama`, worded as `distill providers` words it.
-fn runtime_lines(state: Option<&RuntimeState>) -> Vec<(String, String)> {
+/// The local runtime's state, worded as `distill providers` words it.
+fn runtime_lines(state: Option<&RuntimeState>, is_ollama: bool) -> Vec<(String, String)> {
     match state {
-        None => vec![("Asking Ollama…".into(), String::new())],
-        Some(RuntimeState::NotInstalled) => {
-            vec![(
-                "Ollama is not installed on this machine".into(),
-                String::new(),
-            )]
-        }
-        Some(RuntimeState::NotRunning) => vec![(
-            "Ollama is installed but not running (start the Ollama app or `ollama serve`)".into(),
+        None => vec![(
+            if is_ollama {
+                "Asking Ollama…".into()
+            } else {
+                "Asking local server…".into()
+            },
             String::new(),
         )],
-        Some(RuntimeState::Running(models)) if models.is_empty() => {
-            vec![("running, with no models installed".into(), String::new())]
-        }
+        Some(RuntimeState::NotInstalled) => vec![(
+            if is_ollama {
+                "Ollama is not installed on this machine".into()
+            } else {
+                "not installed on this machine".into()
+            },
+            String::new(),
+        )],
+        Some(RuntimeState::NotRunning) => vec![(
+            if is_ollama {
+                "Ollama is installed but not running (start the Ollama app or `ollama serve`)"
+                    .into()
+            } else {
+                "configured local server is not running".into()
+            },
+            String::new(),
+        )],
+        Some(RuntimeState::Running(models)) if models.is_empty() => vec![(
+            if is_ollama {
+                "running, with no models installed".into()
+            } else {
+                "running, with no models available".into()
+            },
+            String::new(),
+        )],
         Some(RuntimeState::Running(models)) => models
             .iter()
             .map(|m| {
                 (
                     m.name.clone(),
                     match m.stored {
-                        Stored::Here => "stored on this machine".to_string(),
+                        Stored::Here => {
+                            if is_ollama {
+                                "stored on this machine".to_string()
+                            } else {
+                                "available on this machine".to_string()
+                            }
+                        }
                         Stored::Cloud => format!("served from a cloud (reads as {OLLAMA_CLOUD})"),
                     },
                 )
@@ -1136,27 +1467,59 @@ fn service_row(p: &Paint, key: String, label: String, name: &str, control: El) -
 
 fn providers(d: &SetupState, p: &Paint) -> El {
     let trust = Trust::new(&d.draft);
-    let mut here = p.section("this-machine", "This machine", None);
+    let show_ollama = d.ollama_visible(&trust);
+    let mut here = p.section("this-machine", "This machine", None).gap(0.0);
     let mut services = p.section("services", "AI services", None).gap(0.0);
+    let mut local_listed = 0;
     let mut listed = 0;
     for pr in trust.providers() {
+        if !show_ollama && (pr.name == OLLAMA || pr.name == OLLAMA_CLOUD) {
+            continue;
+        }
         match pr.kind {
             ProviderKind::Local => {
-                let mut about = col().gap(2.0).grow(1.0).shrink().child(
-                    text(if pr.name == OLLAMA {
-                        "Ollama"
-                    } else {
-                        &pr.name
+                if local_listed > 0 {
+                    here = here.child(p.separator());
+                }
+                local_listed += 1;
+                let mut title = row().gap(8.0).center_y().child(
+                    text(match pr.name.as_str() {
+                        OLLAMA => "Ollama",
+                        LOCAL => "Local programs",
+                        other => other,
                     })
                     .font(p.k.ty.ui_medium)
                     .color(p.ink()),
                 );
-                for (name, where_) in runtime_lines(d.runtime.as_ref()) {
+                if pr.name == LOCAL {
+                    title = title.child(text(LOCAL).font(p.mono()).color(p.faint()));
+                }
+                let mut about = col().gap(2.0).grow(1.0).shrink().child(title);
+                if pr.name == OLLAMA {
+                    for (name, where_) in runtime_lines(d.runtime.as_ref(), true) {
+                        about = about.child(
+                            row()
+                                .gap(10.0)
+                                .child(text(name).font(p.mono()).color(p.muted()))
+                                .child(text(where_).font(p.caption()).color(p.faint())),
+                        );
+                    }
+                } else if let Some((active_name, active_state)) = &d.active_runtime
+                    && active_name.eq_ignore_ascii_case(&pr.name)
+                {
+                    for (name, where_) in runtime_lines(Some(active_state), false) {
+                        about = about.child(
+                            row()
+                                .gap(10.0)
+                                .child(text(name).font(p.mono()).color(p.muted()))
+                                .child(text(where_).font(p.caption()).color(p.faint())),
+                        );
+                    }
+                } else if pr.name == LOCAL {
                     about = about.child(
-                        row()
-                            .gap(10.0)
-                            .child(text(name).font(p.mono()).color(p.muted()))
-                            .child(text(where_).font(p.caption()).color(p.faint())),
+                        text("Local scripts and tools on this machine")
+                            .font(p.caption())
+                            .color(p.faint()),
                     );
                 }
                 here = here.child(
@@ -1164,6 +1527,7 @@ fn providers(d: &SetupState, p: &Paint) -> El {
                         .key(format!("provider-{}", pr.name))
                         .label(provider_label(pr))
                         .w_full()
+                        .py(8.0)
                         .px(4.0)
                         .gap(16.0)
                         .center_y()
@@ -1195,11 +1559,17 @@ fn providers(d: &SetupState, p: &Paint) -> El {
     }
     // Common services the config doesn't list yet, ready to trust.
     for (id, shown) in SERVICES {
-        if trust.provider(id).is_some() {
+        if (!show_ollama && id == OLLAMA_CLOUD) || trust.provider(id).is_some() {
             continue;
         }
         let control = trust_switch(p, shown, false, move |s| s.setup.trust_service(id));
-        services = services.child(p.separator()).child(service_row(
+        services = services.child(if listed == 0 {
+            el_spacer()
+        } else {
+            p.separator()
+        });
+        listed += 1;
+        services = services.child(service_row(
             p,
             format!("service-{id}"),
             format!("{id} remote not trusted"),
@@ -1208,8 +1578,8 @@ fn providers(d: &SetupState, p: &Paint) -> El {
         ));
     }
     let field = TextInput::new(&d.provider)
-        .label("Another service")
-        .placeholder("another service, by the name its agents pass with --provider")
+        .label("Another provider")
+        .placeholder("provider name passed with --provider (e.g. lmstudio or openrouter)")
         .width(None)
         .on_edit(|s: &mut State| &mut s.setup.provider)
         .on_submit(|s: &mut State, _: &mut Tx| s.setup.add_provider())
@@ -1222,6 +1592,12 @@ fn providers(d: &SetupState, p: &Paint) -> El {
         .on_press(|s: &mut State| s.setup.add_provider())
         .build(&p.k)
         .key("add-provider");
+    let add_local = Button::new("Add local")
+        .variant(ButtonVariant::Ghost)
+        .disabled(d.provider.text.trim().is_empty())
+        .on_press(|s: &mut State| s.setup.add_local_provider())
+        .build(&p.k)
+        .key("add-local-provider");
     services = services.child(
         row()
             .w_full()
@@ -1229,7 +1605,8 @@ fn providers(d: &SetupState, p: &Paint) -> El {
             .gap(8.0)
             .center_y()
             .child(field)
-            .child(add),
+            .child(add)
+            .child(add_local),
     );
     let mut c = col()
         .gap(16.0)
@@ -1264,11 +1641,20 @@ fn el_spacer() -> El {
     rune::el().h(4.0)
 }
 
-/// Where the card and detail models run: this machine, or a trusted service with its address,
-/// key file and what it listed.
+/// Where the card, detection, and Semantic index models run: Ollama on this machine, a local
+/// OpenAI-compatible server (`[steward.local]` / `[steward.embeddings]`), or a trusted remote
+/// service (`[steward.generation]`).
 fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     let trust = Trust::new(&d.draft);
+    let show_ollama = d.ollama_visible(&trust);
     let mut options = vec![HERE.to_string()];
+    options.extend(
+        trust
+            .providers()
+            .iter()
+            .filter(|pr| pr.kind == ProviderKind::Local && pr.name != OLLAMA)
+            .map(|pr| pr.name.clone()),
+    );
     options.extend(
         trust
             .providers()
@@ -1276,7 +1662,7 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
             .filter(|pr| pr.kind == ProviderKind::Remote && pr.trusted)
             .map(|pr| pr.name.clone()),
     );
-    // A service set before but no longer trusted: shown, and refused at the next tick.
+    // A provider set before but no longer trusted: shown, and refused at the next tick.
     if let Some(at) = d.runs_at()
         && !options.iter().any(|o| o == at)
     {
@@ -1306,13 +1692,10 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
         p,
         "runs-at",
         "Run models on",
-        "Where the card and detection models run. A service must be trusted (the Trusted AI \
-         step) and OpenAI-compatible.",
+        "Where the card and detection models run: Ollama, a local OpenAI-compatible server on \
+         loopback, or a trusted remote service.",
         select,
     ));
-    let Some(at) = d.runs_at() else {
-        return card;
-    };
     let field =
         |edit: &TextEdit, label: &str, hint: &str, pick: fn(&mut State) -> &mut TextEdit| {
             TextInput::new(edit)
@@ -1322,61 +1705,237 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
                 .on_edit(pick)
                 .build(&p.k)
         };
-    card = card
-        .child(p.separator())
-        .child(setting(
-            p,
-            "base-url",
-            "Address",
-            "The service's HTTPS API address, with its version path.",
-            field(&d.base_url, "Address", "https://…/v1", |s| {
-                &mut s.setup.base_url
-            }),
-        ))
-        .child(p.separator())
-        .child(setting(
-            p,
-            "key-file",
-            "API key file",
-            "A file holding the key on its first line, readable by you alone.",
-            field(&d.key_file, "API key file", "/path/to/key", |s| {
-                &mut s.setup.key_file
-            }),
-        ));
-    let status = match (&d.remote_models, d.checking) {
-        (_, true) => text(format!("Asking {at}…")).color(p.muted()),
-        (Some(Ok(m)), _) if m.is_empty() => text(format!("{at} lists no models")).color(p.warn()),
-        (Some(Ok(m)), _) => {
-            text(format!("{at} serves {}", count(m.len() as u64, "model"))).color(p.good())
-        }
-        (Some(Err(e)), _) => text(e.clone()).color(p.bad()),
-        (None, _) => text("Check lists the models it serves.").color(p.muted()),
-    };
-    let check = Button::new("Check")
-        .disabled(
-            d.checking || d.base_url.text.trim().is_empty() || d.key_file.text.trim().is_empty(),
-        )
-        .on_press(check_service)
-        .build(&p.k)
-        .key("check");
-    card.child(
-        row()
-            .key("service-status")
-            .w_full()
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(check)
-            .child(status.font(p.caption()).wrap().shrink()),
-    )
+    if let Some(g) = &d.draft.steward.generation {
+        let at = g.provider.as_str();
+        card = card
+            .child(p.separator())
+            .child(setting(
+                p,
+                "base-url",
+                "Address",
+                "The service's HTTPS API address, with its version path.",
+                field(&d.base_url, "Address", "https://…/v1", |s| {
+                    &mut s.setup.base_url
+                }),
+            ))
+            .child(p.separator())
+            .child(setting(
+                p,
+                "key-file",
+                "API key file",
+                "A file holding the key on its first line, readable by you alone.",
+                field(&d.key_file, "API key file", "/path/to/key", |s| {
+                    &mut s.setup.key_file
+                }),
+            ));
+        let status = match (&d.remote_models, d.checking) {
+            (_, true) => text(format!("Asking {at}…")).color(p.muted()),
+            (Some(Ok(m)), _) if m.is_empty() => {
+                text(format!("{at} lists no models")).color(p.warn())
+            }
+            (Some(Ok(m)), _) => {
+                text(format!("{at} serves {}", count(m.len() as u64, "model"))).color(p.good())
+            }
+            (Some(Err(e)), _) => text(e.clone()).color(p.bad()),
+            (None, _) => text("Check lists the models it serves.").color(p.muted()),
+        };
+        let check = Button::new("Check")
+            .disabled(
+                d.checking
+                    || d.base_url.text.trim().is_empty()
+                    || d.key_file.text.trim().is_empty(),
+            )
+            .on_press(check_service)
+            .build(&p.k)
+            .key("check");
+        card = card.child(
+            row()
+                .key("service-status")
+                .w_full()
+                .py(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(check)
+                .child(status.font(p.caption()).wrap().shrink()),
+        );
+    } else if let Some(l) = &d.draft.steward.local
+        && !is_ollama(&l.provider)
+    {
+        let at = l.provider.as_str();
+        card = card
+            .child(p.separator())
+            .child(setting(
+                p,
+                "local-base-url",
+                "Local server address",
+                "Loopback HTTP OpenAI-compatible address, with its version path.",
+                field(
+                    &d.local_base_url,
+                    "Local server address",
+                    "http://127.0.0.1:1234/v1",
+                    |s| &mut s.setup.local_base_url,
+                ),
+            ))
+            .child(p.separator())
+            .child(setting(
+                p,
+                "local-key-file",
+                "API key file (optional)",
+                "Optional file holding a bearer token on its first line.",
+                field(
+                    &d.local_key_file,
+                    "API key file (optional)",
+                    "/path/to/key (optional)",
+                    |s| &mut s.setup.local_key_file,
+                ),
+            ));
+        let status = match (&d.local_models_result, d.checking_local) {
+            (_, true) => text(format!("Asking {at}…")).color(p.muted()),
+            (Some(Ok(m)), _) if m.is_empty() => {
+                text(format!("{at} lists no models")).color(p.warn())
+            }
+            (Some(Ok(m)), _) => {
+                text(format!("{at} serves {}", count(m.len() as u64, "model"))).color(p.good())
+            }
+            (Some(Err(e)), _) => text(e.clone()).color(p.bad()),
+            (None, _) => text("Check lists the models this local server serves.").color(p.muted()),
+        };
+        let check = Button::new("Check")
+            .disabled(d.checking_local || d.local_base_url.text.trim().is_empty())
+            .on_press(check_local)
+            .build(&p.k)
+            .key("check-local");
+        card = card.child(
+            row()
+                .key("local-service-status")
+                .w_full()
+                .py(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(check)
+                .child(status.font(p.caption()).wrap().shrink()),
+        );
+    }
+
+    // Optional separate local runtime for the Semantic index (`[steward.embeddings]`).
+    let mut emb_options = vec![SAME_LOCAL.to_string()];
+    if show_ollama || d.draft.steward.local.is_some() {
+        emb_options.push(OLLAMA.to_string());
+    }
+    emb_options.extend(
+        trust
+            .providers()
+            .iter()
+            .filter(|pr| pr.kind == ProviderKind::Local && pr.name != OLLAMA)
+            .map(|pr| pr.name.clone()),
+    );
+    if let Some(at) = d.embeddings_at()
+        && !emb_options.iter().any(|o| o == at)
+    {
+        emb_options.push(at.to_string());
+    }
+    let emb_shown = d.embeddings_at().unwrap_or(SAME_LOCAL).to_string();
+    let emb_select = Select::new("embeddings-at", &emb_options)
+        .label("Semantic index on")
+        .appearance(SelectAppearance::Field)
+        .width(240.0)
+        .current(Some(&emb_shown))
+        .open(d.open == Some("embeddings-at"))
+        .on_toggle(|s: &mut State| {
+            s.setup.open = if s.setup.open == Some("embeddings-at") {
+                None
+            } else {
+                Some("embeddings-at")
+            }
+        })
+        .on_close(|s: &mut State| s.setup.open = None)
+        .on_choose(|s: &mut State, v: &str, _: &mut Tx| {
+            s.setup.set_embeddings_at((v != SAME_LOCAL).then_some(v));
+            s.setup.open = None;
+        })
+        .build(&p.k, layer);
+    card = card.child(p.separator()).child(setting(
+        p,
+        "embeddings-at",
+        "Semantic index on",
+        "Always runs on this machine. Leave on Same local runtime, or pick a second local server \
+         for embeddings.",
+        emb_select,
+    ));
+    if let Some(e) = &d.draft.steward.embeddings
+        && !is_ollama(&e.provider)
+    {
+        let at = e.provider.as_str();
+        card = card
+            .child(p.separator())
+            .child(setting(
+                p,
+                "emb-base-url",
+                "Embedding server address",
+                "Loopback HTTP OpenAI-compatible address for embeddings.",
+                field(
+                    &d.emb_base_url,
+                    "Embedding server address",
+                    "http://127.0.0.1:8081/v1",
+                    |s| &mut s.setup.emb_base_url,
+                ),
+            ))
+            .child(p.separator())
+            .child(setting(
+                p,
+                "emb-key-file",
+                "Embedding API key file (optional)",
+                "Optional file holding a bearer token on its first line.",
+                field(
+                    &d.emb_key_file,
+                    "Embedding API key file (optional)",
+                    "/path/to/key (optional)",
+                    |s| &mut s.setup.emb_key_file,
+                ),
+            ));
+        let status = match (&d.emb_models_result, d.checking_emb) {
+            (_, true) => text(format!("Asking {at}…")).color(p.muted()),
+            (Some(Ok(m)), _) if m.is_empty() => {
+                text(format!("{at} lists no models")).color(p.warn())
+            }
+            (Some(Ok(m)), _) => {
+                text(format!("{at} serves {}", count(m.len() as u64, "model"))).color(p.good())
+            }
+            (Some(Err(e)), _) => text(e.clone()).color(p.bad()),
+            (None, _) => {
+                text("Check lists the models this embedding server serves.").color(p.muted())
+            }
+        };
+        let check = Button::new("Check")
+            .disabled(d.checking_emb || d.emb_base_url.text.trim().is_empty())
+            .on_press(check_embeddings)
+            .build(&p.k)
+            .key("check-embeddings");
+        card = card.child(
+            row()
+                .key("emb-service-status")
+                .w_full()
+                .py(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(check)
+                .child(status.font(p.caption()).wrap().shrink()),
+        );
+    }
+    card
 }
 
 fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
-    let installed = d.local_models();
-    let served = match (d.runs_at(), &d.remote_models) {
-        (None, _) => installed.clone(),
-        (Some(_), Some(Ok(m))) => m.clone(),
-        (Some(_), _) => Vec::new(),
+    let local_list = d.local_models();
+    let emb_list = d.embedding_models();
+    let served = if d.runs_remotely() {
+        d.remote_models
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        local_list.clone()
     };
     let mut card = p.card().key("models").gap(0.0).py(4.0);
     for (i, (key, name, help, unset)) in MODELS.into_iter().enumerate() {
@@ -1389,10 +1948,10 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
             _ => d.draft.steward.detail_model.clone(),
         };
         let mut options = vec![unset.to_string()];
-        // Embeddings always run in Ollama on this machine.
+        // Embeddings always run on this machine (configured local runtime or Ollama).
         options.extend(
             (if key == "embedding-model" {
-                &installed
+                &emb_list
             } else {
                 &served
             })
@@ -1427,24 +1986,40 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
             .build(&p.k, layer);
         card = card.child(setting(p, key, name, help, select));
     }
-    let note = match &d.runtime {
-        Some(RuntimeState::Running(_)) if installed.is_empty() => {
-            "Ollama has no models stored on this machine: pull one (`ollama pull <model>`), then \
-             open Setup again."
-                .to_string()
+    let note = if let Some(l) = &d.draft.steward.local
+        && !is_ollama(&l.provider)
+    {
+        match &d.local_models_result {
+            Some(Ok(m)) if m.is_empty() => format!("{} listed no models.", l.provider),
+            Some(Ok(m)) => format!("Available from {}: {}.", l.provider, m.join(", ")),
+            Some(Err(e)) => e.clone(),
+            None => format!(
+                "Enter {}'s loopback address and press Check to list its models.",
+                l.provider
+            ),
         }
-        Some(RuntimeState::Running(_)) => format!(
-            "Stored on this machine: {}. Models Ollama serves from a cloud are not offered.",
-            installed.join(", ")
-        ),
-        Some(RuntimeState::NotRunning) => {
-            "Ollama is installed but not running: start it, then open Setup again.".to_string()
+    } else {
+        let probed = d.probed_local_models();
+        match &d.runtime {
+            Some(RuntimeState::Running(_)) if probed.is_empty() => {
+                "Ollama has no models stored on this machine: pull one (`ollama pull <model>`), \
+                 then open Setup again."
+                    .to_string()
+            }
+            Some(RuntimeState::Running(_)) => format!(
+                "Stored on this machine: {}. Models Ollama serves from a cloud are not offered.",
+                probed.join(", ")
+            ),
+            Some(RuntimeState::NotRunning) => {
+                "Ollama is installed but not running: start it, then open Setup again.".to_string()
+            }
+            Some(RuntimeState::NotInstalled) => {
+                "Ollama is not installed. You can pick a local OpenAI-compatible server above, or \
+                 skip models: capture, findings and word search work without one."
+                    .to_string()
+            }
+            None => "Asking Ollama for its models…".to_string(),
         }
-        Some(RuntimeState::NotInstalled) => {
-            "Ollama is not installed. Capture, findings and word search work without a model."
-                .to_string()
-        }
-        None => "Asking Ollama for its models…".to_string(),
     };
     let per_run = d.draft.steward.sessions_per_run;
     let labels: Vec<String> = PER_RUN.iter().map(|n| n.to_string()).collect();
@@ -1472,15 +2047,25 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
         pace,
     ));
     // What leaves this machine, said where the choice is made (issue #163).
-    let leaves = match d.runs_at() {
-        Some(provider) => format!(
-            "Each run sends the text of up to {per_run} sessions to {provider} for cards, and up \
+    let leaves = if let Some(g) = &d.draft.steward.generation {
+        format!(
+            "Each run sends the text of up to {per_run} sessions to {} for cards, and up \
              to {per_run} for the detection pass. Secrets are replaced with placeholders; \
-             personal details are not."
-        ),
-        None => "Cards, the detection pass and embeddings run in Ollama on this machine: no \
-                 session text leaves it."
-            .to_string(),
+             personal details are not.",
+            g.provider
+        )
+    } else if let Some(l) = &d.draft.steward.local
+        && !is_ollama(&l.provider)
+    {
+        format!(
+            "Cards, the detection pass and the Semantic index run locally on {}: no session text \
+             leaves this machine.",
+            l.provider
+        )
+    } else {
+        "Cards, the detection pass and embeddings run in Ollama on this machine: no \
+         session text leaves it."
+            .to_string()
     };
     col()
         .gap(12.0)
@@ -1491,8 +2076,8 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
         .child(p.note(note).key("models-note"))
         .child(p.note(
             "A model that is not set means its step is skipped; the detection pass falls back to \
-             the card model. Embeddings always run \
-             in Ollama on this machine.",
+             the card model. The Semantic index always runs on this machine (Ollama or a local \
+             OpenAI-compatible server).",
         ))
 }
 

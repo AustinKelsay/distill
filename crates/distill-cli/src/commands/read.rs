@@ -97,9 +97,10 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             if a.sessions.len() != 1 {
                 bail!("provide one session key (or use --format jsonl for multiple sessions)");
             }
+            let runtime = LocalRuntime::for_home(&ctx.home);
             match read::read_with(
                 &ctx.home,
-                &LocalRuntime::ollama(),
+                &runtime,
                 &reader,
                 &a.sessions[0],
                 range,
@@ -135,9 +136,10 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             }
             let stdout = std::io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
+            let runtime = LocalRuntime::for_home(&ctx.home);
             let streamed = read::stream(
                 &ctx.home,
-                &LocalRuntime::ollama(),
+                &runtime,
                 &reader,
                 &keys,
                 &StreamOptions {

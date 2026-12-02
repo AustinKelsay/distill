@@ -419,7 +419,8 @@ pub fn write(
     r.pending = pending.len() as u64;
     r.stale = stale.len() as u64;
     let stale_keys: BTreeSet<String> = stale.iter().map(|f| f.key()).collect();
-    let reader = Reader::model(Some(runtime.provider()), Some(&model));
+    let provider = runtime.provider();
+    let reader = Reader::model(Some(provider.as_ref()), Some(&model));
     let ran = model_step::run(
         &home.card_failures_path(),
         &all,

@@ -43,11 +43,13 @@ pub struct Core {
 }
 
 impl Core {
-    /// The window's own: Ollama on this machine and the real timer.
+    /// The app's own: a live local runtime that reloads from `config.toml` when Setup saves, and
+    /// the real timer.
     pub fn system(home: Home) -> Core {
+        let runtime = LocalRuntime::live(home.clone());
         Core {
             home,
-            runtime: LocalRuntime::ollama(),
+            runtime,
             timer: Timer {
                 install: Arc::new(distill_core::setup::install_timer),
                 installed: Arc::new(distill_core::schedule::is_installed),

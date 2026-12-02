@@ -82,20 +82,39 @@ fn providers_are_listed_added_trusted_and_unmarked() {
     let m = Machine::new();
     m.ok(&["init"]);
 
-    // With no local runtime installed, it says so; ollama is still trusted.
+    // With no Ollama installed or configured, built-in `local` is listed and Ollama stays hidden.
     let out = m.ok(&["providers"]);
-    let ollama = out.lines().find(|l| l.starts_with("ollama ")).unwrap();
+    let local = out.lines().find(|l| l.starts_with("local ")).unwrap();
     assert!(
-        ollama.contains("local") && ollama.contains("trusted"),
+        local.contains("local") && local.contains("trusted"),
         "{out}"
     );
-    assert!(out.contains("not installed"), "{out}");
+    assert!(!out.contains("ollama"), "{out}");
+    let l = m.json(&["providers"]);
+    assert_eq!(row(&l, "local")["kind"], "local");
+    assert_eq!(row(&l, "local")["trusted"], true);
+    assert!(
+        l["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "ollama" && p["name"] != "ollama-cloud"),
+        "{l}"
+    );
+
+    // Trusting built-in ollama-cloud explicitly surfaces Ollama and its cloud in the listing.
+    m.ok(&["providers", "trust", "ollama-cloud"]);
     let l = m.json(&["providers"]);
     assert_eq!(row(&l, "ollama")["kind"], "local");
     assert_eq!(row(&l, "ollama")["trusted"], true);
     assert_eq!(row(&l, "ollama")["runtime"]["state"], "not_installed");
     assert_eq!(row(&l, "ollama-cloud")["kind"], "remote");
-    assert_eq!(row(&l, "ollama-cloud")["trusted"], false);
+    assert_eq!(row(&l, "ollama-cloud")["trusted"], true);
+    m.ok(&["providers", "untrust", "ollama-cloud"]);
+    assert_eq!(
+        row(&m.json(&["providers"]), "ollama-cloud")["trusted"],
+        false
+    );
 
     // Add a remote provider: listed, untrusted.
     m.ok(&["providers", "add", "example-cloud"]);
@@ -140,17 +159,149 @@ fn providers_are_listed_added_trusted_and_unmarked() {
 }
 
 #[test]
-fn an_ignored_local_provider_is_warned_about() {
+fn an_owner_declared_local_provider_is_listed_and_trusted() {
     let m = Machine::new();
     m.ok(&["init"]);
     let cfg =
-        m.config() + "\n[[providers]]\nname = \"llama-box\"\nkind = \"local\"\ntrusted = true\n";
+        m.config() + "\n[[providers]]\nname = \"llama-box\"\nkind = \"local\"\ntrusted = false\n";
     fs::write(m.home.join("config.toml"), cfg).unwrap();
     let (ok, out, err) = m.run(&["providers"]);
     assert!(ok, "{err}");
-    assert!(!out.contains("llama-box"), "{out}");
+    assert!(out.contains("llama-box"), "{out}");
+    assert!(err.is_empty(), "{err}");
+    let l = m.json(&["providers"]);
+    assert_eq!(row(&l, "llama-box")["kind"], "local");
+    assert_eq!(row(&l, "llama-box")["trusted"], true);
+    let (ok, _, err) = m.run(&["providers", "untrust", "llama-box"]);
+    assert!(!ok && err.contains("always trusted"), "{err}");
+}
+
+#[test]
+fn a_loopback_openai_compatible_local_runtime_works_through_cli_without_ollama() {
+    use std::io::{Read, Write};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let request = loop {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |n| n.parse().unwrap());
+                    if body.len() >= len || n == 0 {
+                        break text;
+                    }
+                }
+            };
+            let path = request.split_whitespace().nth(1).unwrap_or("");
+            let body = match path {
+                "/v1/models" => r#"{"data":[{"id":"qwen-local"},{"id":"embed-local"}]}"#.to_string(),
+                "/v1/chat/completions" => {
+                    r#"{"choices":[{"message":{"content":"{\"title\":\"Loopback card\",\"summary\":\"Summarized locally without Ollama.\",\"tags\":[\"local\"],\"outcome\":\"done\"}"}}]}"#.to_string()
+                }
+                "/v1/embeddings" => {
+                    let req: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    let n = req["input"].as_array().map_or(1, Vec::len);
+                    let data: Vec<Value> = (0..n)
+                        .map(|i| serde_json::json!({"index": i, "embedding": [1.0, 0.0]}))
+                        .collect();
+                    serde_json::json!({"data": data}).to_string()
+                }
+                _ => "{}".to_string(),
+            };
+            write!(
+                conn,
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+
+    let m = Machine::new();
+    m.ok(&["init"]);
+    m.ok(&["providers", "add", "lmstudio", "--local"]);
+
+    // Point [steward.local] at the loopback server and enable a synthetic Claude Code root.
+    let claude = m.user.join("claude");
+    fs::create_dir_all(&claude).unwrap();
+    let sample = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "sessionId": "s-cli-local",
+        "timestamp": "2026-11-20T10:00:00Z",
+        "cwd": "/tmp/demo",
+        "message": {"role": "user", "content": "configure loopback server"}
+    });
+    fs::write(claude.join("s-cli-local.jsonl"), format!("{sample}\n")).unwrap();
+    let mut cfg = distill_core::Config::load(&m.home.join("config.toml")).unwrap();
+    for h in &mut cfg.harnesses {
+        h.enabled = h.kind == distill_core::Harness::ClaudeCode;
+        if h.enabled {
+            h.roots = vec![claude.clone()];
+        }
+    }
+    cfg.steward.card_model = Some("qwen-local".into());
+    cfg.steward.embedding_model = Some("embed-local".into());
+    cfg.steward.local = Some(distill_core::config::LocalRuntimeConfig {
+        provider: "lmstudio".into(),
+        base_url: Some(format!("http://{addr}/v1")),
+        api_key_file: None,
+    });
+    cfg.save(&m.home.join("config.toml")).unwrap();
+
+    // `distill providers` lists lmstudio + its models, and hides Ollama when absent.
+    let out = m.ok(&["providers"]);
     assert!(
-        err.contains("llama-box") && err.contains("ignored"),
-        "{err}"
+        out.contains("lmstudio") && out.contains("qwen-local"),
+        "{out}"
+    );
+    assert!(out.contains("available on this machine"), "{out}");
+    assert!(!out.contains("ollama"), "{out}");
+
+    // Tick writes the card and vectors via lmstudio, then `--provider local` reads and searches.
+    m.ok(&["tick"]);
+    let jsonl = m.ok(&[
+        "read",
+        "claude-code/s-cli-local",
+        "--format",
+        "jsonl",
+        "--provider",
+        "local",
+    ]);
+    assert!(jsonl.contains("Loopback card"), "{jsonl}");
+    let search = m.ok(&["search", "loopback", "--provider", "local"]);
+    assert!(search.contains("Loopback card"), "{search}");
+    assert!(!search.contains("search by meaning skipped"), "{search}");
+}
+
+#[test]
+fn distill_providers_surfaces_invalid_local_runtime_config_error() {
+    let m = Machine::new();
+    m.ok(&["init"]);
+    let cfg = m.config() + "\n[steward.local]\nprovider = \"local\"\n";
+    fs::write(m.home.join("config.toml"), cfg).unwrap();
+
+    let out = m.ok(&["providers"]);
+    assert!(out.contains("error:"), "{out}");
+    assert!(out.contains("base_url"), "{out}");
+    assert!(
+        !out.contains("configured local server is not running"),
+        "{out}"
+    );
+    let l = m.json(&["providers"]);
+    assert!(
+        row(&l, "local")["runtime_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("base_url")),
+        "{l}"
     );
 }

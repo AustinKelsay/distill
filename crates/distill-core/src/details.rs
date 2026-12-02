@@ -297,7 +297,8 @@ pub fn find(
         }
     }
     r.pending = pending.len() as u64;
-    let reader = Reader::model(Some(runtime.provider()), Some(&model));
+    let provider = runtime.provider();
+    let reader = Reader::model(Some(provider.as_ref()), Some(&model));
     let ran = model_step::run(
         &home.detail_failures_path(),
         &all,

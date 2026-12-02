@@ -36,11 +36,20 @@ Models are optional. With none set, DISTILL captures, parses, scans and finds by
 ```toml
 [steward]
 card_model = "…"          # writes a card per session (title, summary, tags, outcome)
-embedding_model = "…"     # search by meaning, run in Ollama on this machine
+embedding_model = "…"     # Semantic index (search by meaning), always run on this machine
 detail_model = "…"        # finds names, addresses, phone numbers and companies; defaults to card_model
 sessions_per_run = 25     # sessions the card and detail steps take per tick
 
-[steward.generation]      # optional: run cards and details at a trusted remote provider
+[steward.local]           # optional (ADR 0012): loopback OpenAI-compatible server instead of Ollama
+provider = "lmstudio"     # built-in `local`, `ollama`, or `distill providers add <name> --local`
+base_url = "http://127.0.0.1:1234/v1" # loopback HTTP only; lists /models, /chat/completions, /embeddings
+# api_key_file = "/…/key" # optional; the first line is the bearer token
+
+[steward.embeddings]      # optional: split the Semantic index onto a second loopback local server
+provider = "llama-embed"  # register first: distill providers add llama-embed --local
+base_url = "http://127.0.0.1:8081/v1"
+
+[steward.generation]      # optional (ADR 0008): run cards and details at a trusted remote provider
 provider = "…"            # must be trusted: distill providers add <name> --trusted
 base_url = "https://…/v1" # OpenAI-compatible: lists models at /models, takes JSON mode at /chat/completions
 api_key_file = "/…/key"   # an absolute path; the first line is the key
@@ -88,13 +97,13 @@ Agents on several machines (ADR 0010, `docs/machines.md`): on each other machine
 | `distill findings` | The rotation list: each secret by fingerprint, where it appears and when; never a value. |
 | `distill reveal` | A model asks for specific secrets; the owner approves in the window; the model collects them once. |
 | `distill exposure` | Whether the home is owner-only, outside known synced folders and unlistened; `--fix` repairs file modes. |
-| `distill providers` | Providers, which are trusted, and the local runtime's models; `add <name> --trusted`, `trust` and `untrust` manage remote ones. |
+| `distill providers` | Providers, which are trusted, and the active local runtime's models; `add <name> --local` adds a local provider, and `add <name> --trusted`, `trust` and `untrust` manage remote ones. |
 | `distill pull [machine]` | On a hub, pull each `[[machines]]` spoke's new captures over SSH now; the tick does it on every run. |
 | `distill export --since BYTES` | On a spoke, what the hub runs over SSH: its raw captures from that byte of its manifest on. `--ssh` takes it from a forced command (`docs/machines.md`). |
 | `distill reads`, `distill runs` | The read log (every read, refusal and reveal) and the run log. |
 | `distill init`, `harnesses`, `sweep`, `parse`, `scan`, `verify`, `schedule`, `gui` | Setup, and each step on its own. |
 
-`distill <command> --help` lists every flag. `search`, `tags` and `read` answer only a reader named with `--provider` (or `DISTILL_PROVIDER`). Session text and secret values reach a reader only through the read path: `read`, `search`, `tags`, `reveal collect`, the window, the MCP tools, and the tick's model steps. Two other ways out of the home are not reads, and no reader gets text from them: a backup carries the archive encrypted on this machine (ADR 0009), and a spoke's export carries its raw captures to its hub over SSH (ADR 0010).
+`distill <command> --help` lists every flag. `search`, `tags` and `read` answer only a reader named with `--provider` (or `DISTILL_PROVIDER`; local programs with no remote model use `--provider local`). Session text and secret values reach a reader only through the read path: `read`, `search`, `tags`, `reveal collect`, the window, the MCP tools, and the tick's model steps. Two other ways out of the home are not reads, and no reader gets text from them: a backup carries the archive encrypted on this machine (ADR 0009), and a spoke's export carries its raw captures to its hub over SSH (ADR 0010).
 
 ## The MCP server
 
@@ -121,7 +130,7 @@ DISTILL must be no more exposed than the harness folders it copies from (ADR 000
 
 DISTILL makes outbound connections only to what you set:
 
-- **Ollama on this machine:** embeddings, and cards and details unless generation is set.
+- **Your local runtime on this machine (Ollama by default, or loopback OpenAI-compatible servers in `[steward.local]` / `[steward.embeddings]`, ADR 0012):** the Semantic index (embeddings), and cards and details unless `[steward.generation]` is set.
 - **The trusted generation provider,** when `[steward.generation]` is set: cards and details (ADR 0008). It reads sessions with secrets as placeholders, but personal details are not masked for a trusted reader.
 - **Your backup targets,** for `[[backup]]` entries that are adapters: ciphertext only, under keyed names (ADR 0009).
 - **Your spokes, over SSH,** on a hub with `[[machines]]`: each pull runs the export there and takes its new raw captures (ADR 0010).
