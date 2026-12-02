@@ -664,7 +664,7 @@ mod tests {
             .unwrap();
 
         let report = crate::tick::tick(&home, &cfg).unwrap();
-        for name in ["cards", "vectors"] {
+        for name in ["cards", "semantic_index"] {
             let step = report.steps.iter().find(|s| s.name == name).unwrap();
             assert!(step.ok, "{name} failed: {step:?}");
         }
@@ -679,7 +679,7 @@ mod tests {
         let searched = crate::read::search(
             &home,
             &rt,
-            &crate::trust::Reader::model(Some("local"), None),
+            &crate::trust::Caller::model(Some("local"), None),
             "workspace",
             &crate::read::Filter::default(),
             crate::read::Page::default(),

@@ -255,10 +255,10 @@ fn owner_only(home: &Home) -> RuleResult {
 fn key_owner_only(home: &Home) -> RuleResult {
     let path = home.fingerprint_key_path();
     let Ok(meta) = fs::metadata(&path) else {
-        if home.spoke().is_ok_and(|s| s.is_some()) {
+        if home.linked().is_ok_and(|s| s.is_some()) {
             return pass(
                 Rule::KeyOwnerOnly,
-                "A spoke has no fingerprint key: it never scans, and the hub fingerprints what it pulls.",
+                "A linked machine has no fingerprint key: it never scans, and the primary machine fingerprints what it pulls.",
             );
         }
         return pass(
@@ -414,8 +414,8 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-/// Network listeners held by DISTILL's processes (`distill`, `distill-mcp`, `distill-gui`, and
-/// `DISTILL`, the window inside DISTILL.app), from `lsof`. None when `lsof` is not on this machine.
+/// Network listeners held by DISTILL's processes (`distill`, `distill-mcp`, `distill-app`, and
+/// `DISTILL`, the app inside DISTILL.app), from `lsof`. None when `lsof` is not on this machine.
 fn system_listeners() -> Option<Vec<String>> {
     let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof", "/bin/lsof"]
         .into_iter()

@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use distill_core::read::{self, Tagged};
 use distill_core::runtime::LocalRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 
 use super::{Ctx, FilterArgs};
 use crate::output::out;
@@ -23,7 +23,7 @@ pub struct Args {
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
-    let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
+    let reader = Caller::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
     let filter = a.filter.into_filter()?;
     let runtime = LocalRuntime::for_home(&ctx.home);
     match read::tags(&ctx.home, &runtime, &reader, &filter)? {

@@ -15,11 +15,11 @@ use crate::detect::Detector;
 use crate::findings::{self, Field, Finding, Findings, FingerprintKey};
 use crate::harness::Harness;
 use crate::home::Home;
-use crate::model::{Event, EventKind, Originals, Roots, SessionMeta};
-use crate::normalize;
+use crate::model::{Event, EventKind, Originals, Roots, SessionFacts};
+use crate::parse;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
-use crate::trust::{Access, Reader, Trust};
+use crate::trust::{Access, Caller, Trust};
 use crate::util::{clip, count, now_rfc3339};
 
 /// The most rows one call returns.
@@ -121,7 +121,7 @@ pub struct Rows {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
-    pub facts: SessionMeta,
+    pub facts: SessionFacts,
     /// The session's current card. A model reads its title and summary in place of the opening.
     pub card: Option<Shown>,
     pub opening: Opening,
@@ -171,7 +171,7 @@ pub enum ListedKeys {
 pub fn list(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
     page: Page,
 ) -> Result<Listed> {
@@ -183,7 +183,7 @@ pub fn list(
 pub fn list_all(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
     offset: usize,
 ) -> Result<Listed> {
@@ -193,7 +193,7 @@ pub fn list_all(
 fn list_inner(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
     page: Option<Page>,
     offset: usize,
@@ -224,7 +224,7 @@ fn list_inner(
         Some(runtime),
         &ReadEntry {
             at: now_rfc3339(),
-            reader: reader.clone(),
+            caller: reader.clone(),
             session: None,
             result,
         },
@@ -238,7 +238,7 @@ fn list_inner(
 pub fn list_keys(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
     offset: usize,
     limit: Option<usize>,
@@ -269,7 +269,7 @@ pub fn list_keys(
         Some(runtime),
         &ReadEntry {
             at: now_rfc3339(),
-            reader: reader.clone(),
+            caller: reader.clone(),
             session: None,
             result,
         },
@@ -278,17 +278,17 @@ pub fn list_keys(
 }
 
 struct MatchedSessions {
-    all: Vec<SessionMeta>,
+    all: Vec<SessionFacts>,
     originals: Originals,
     roots: Roots,
-    matching: Vec<SessionMeta>,
+    matching: Vec<SessionFacts>,
 }
 
 fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<MatchedSessions> {
-    let all = normalize::read_session_list(home)?;
+    let all = parse::read_session_list(home)?;
     let originals = Originals::of(&all);
     let roots = Roots::of(&all);
-    let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
+    let by_key: HashMap<String, &SessionFacts> = all.iter().map(|m| (m.key(), m)).collect();
     let visible = |k: &str| {
         by_key
             .get(k)
@@ -315,7 +315,7 @@ fn matching_sessions(home: &Home, config: &Config, filter: &Filter) -> Result<Ma
 fn serve_keys(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
     offset: usize,
     limit: Option<usize>,
@@ -346,7 +346,7 @@ fn serve_keys(
 fn serve(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &Filter,
     page: Option<Page>,
     offset: usize,
@@ -362,7 +362,7 @@ fn serve(
         roots,
         matching,
     } = matching_sessions(home, &config, filter)?;
-    let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
+    let by_key: HashMap<String, &SessionFacts> = all.iter().map(|m| (m.key(), m)).collect();
     let visible_child = |k: &str| {
         by_key
             .get(k)
@@ -374,7 +374,7 @@ fn serve(
         None => (offset, None),
     };
     let iter = matching.into_iter().skip(start);
-    let selected: Vec<SessionMeta> = match limit {
+    let selected: Vec<SessionFacts> = match limit {
         Some(n) => iter.take(n).collect(),
         None => iter.collect(),
     };
@@ -405,12 +405,12 @@ fn serve(
         total,
     };
     Ok(match reader {
-        Reader::Model { .. } => {
+        Caller::Model { .. } => {
             let detector = Detector::new(&findings::owner(&config));
             let key = FingerprintKey::existing(home).ok().flatten();
             Listed::Text(render(&rows, start, &detector, key.as_ref()))
         }
-        Reader::Owner | Reader::Distill => Listed::Rows(Box::new(rows)),
+        Caller::Owner | Caller::Distill => Listed::Rows(Box::new(rows)),
     })
 }
 
@@ -422,8 +422,8 @@ const OPENING_CHARS: usize = 200;
 fn opening(
     home: &Home,
     config: &Config,
-    reader: &Reader,
-    facts: &SessionMeta,
+    reader: &Caller,
+    facts: &SessionFacts,
 ) -> (Option<Shown>, (Opening, Vec<Finding>)) {
     let (events, scan) = match scanned(home, config, facts) {
         Ok(Ok(scanned)) => scanned,
@@ -433,22 +433,22 @@ fn opening(
             return (None, (Opening::Withheld(why), Vec::new()));
         }
     };
-    let card = Shown::of(home, facts, &scan, matches!(reader, Reader::Owner), config);
+    let card = Shown::of(home, facts, &scan, matches!(reader, Caller::Owner), config);
     (card, first_opening(events, &scan, reader, facts))
 }
 
 fn first_opening(
     events: Vec<Event>,
     scan: &Findings,
-    reader: &Reader,
-    facts: &SessionMeta,
+    reader: &Caller,
+    facts: &SessionFacts,
 ) -> (Opening, Vec<Finding>) {
     let Some(first) = events.into_iter().find(is_opening) else {
         return (Opening::None, Vec::new());
     };
     match reader {
-        Reader::Owner => opening_of(&[first], Some(scan)),
-        Reader::Model { .. } | Reader::Distill => match mask(vec![first], scan) {
+        Caller::Owner => opening_of(&[first], Some(scan)),
+        Caller::Model { .. } | Caller::Distill => match mask(vec![first], scan) {
             Ok(masked) => opening_of(&masked, None),
             Err(e) => (
                 Opening::Withheld(format!(
@@ -531,7 +531,7 @@ pub(super) fn opening_of(events: &[Event], findings: Option<&Findings>) -> (Open
 }
 
 impl Filter {
-    pub(super) fn matches(&self, m: &SessionMeta, originals: &Originals) -> bool {
+    pub(super) fn matches(&self, m: &SessionFacts, originals: &Originals) -> bool {
         let day = m
             .started_at
             .as_deref()
@@ -544,14 +544,14 @@ impl Filter {
             && on_machine(self.machine.as_deref(), m)
             && self.session.as_deref().is_none_or(|k| m.key() == k)
             && self.project.as_deref().is_none_or(|p| {
-                m.cwd
+                m.project
                     .as_deref()
                     .is_some_and(|cwd| Path::new(cwd).starts_with(p.trim()))
             })
             && !self.exclude_projects.iter().any(|p| {
                 let p = p.trim();
                 !p.is_empty()
-                    && m.cwd
+                    && m.project
                         .as_deref()
                         .is_some_and(|cwd| Path::new(cwd).starts_with(p))
             })
@@ -573,7 +573,7 @@ impl Filter {
     }
 
     /// Whether `m` is visible under this filter's mirror and steward flags.
-    pub(super) fn is_visible(&self, m: &SessionMeta, originals: &Originals) -> bool {
+    pub(super) fn is_visible(&self, m: &SessionFacts, originals: &Originals) -> bool {
         (self.mirrors || !m.is_duplicate(originals)) && (self.steward || !m.steward)
     }
 
@@ -581,7 +581,7 @@ impl Filter {
     /// session whose parent is hidden (duplicate mirror or steward) is promoted rather than lost.
     pub(super) fn tree_matches(
         &self,
-        m: &SessionMeta,
+        m: &SessionFacts,
         roots: &Roots,
         visible: impl Fn(&str) -> bool,
     ) -> bool {
@@ -602,7 +602,7 @@ impl Filter {
         home: &Home,
         config: &Config,
         key: Option<&FingerprintKey>,
-        m: &SessionMeta,
+        m: &SessionFacts,
         finds: &dyn Fn(&str) -> bool,
     ) -> bool {
         if !self.wants_card() {
@@ -621,7 +621,7 @@ impl Filter {
         home: &Home,
         config: &Config,
         key: Option<&FingerprintKey>,
-        m: &SessionMeta,
+        m: &SessionFacts,
     ) -> bool {
         !self.require_detail_scan
             || key.as_ref().is_some_and(|k| {
@@ -702,13 +702,16 @@ fn render(rows: &Rows, offset: usize, detector: &Detector, key: Option<&Fingerpr
     format!("{head}{NOTICE_START}\n{}\n{NOTICE_END}\n", defuse(&body))
 }
 
-/// Whether `m` is on the machine `want` names, if it names one: a spoke by its name, or
-/// [`crate::home::HUB`] for this home's own sessions, either way ignoring case.
-pub(super) fn on_machine(want: Option<&str>, m: &SessionMeta) -> bool {
-    want.map(str::trim).is_none_or(|want| match &m.machine {
-        None => want.eq_ignore_ascii_case(crate::home::HUB),
-        Some(have) => {
-            !want.eq_ignore_ascii_case(crate::home::HUB) && have.eq_ignore_ascii_case(want)
+/// Whether `m` is on the machine `want` names, if it names one: a linked machine by its name, or
+/// [`crate::home::PRIMARY`] (or legacy [`crate::home::LEGACY_HUB`]) for this primary machine's own
+/// sessions, either way ignoring case.
+pub(super) fn on_machine(want: Option<&str>, m: &SessionFacts) -> bool {
+    want.map(str::trim).is_none_or(|want| {
+        let is_primary = want.eq_ignore_ascii_case(crate::home::PRIMARY)
+            || want.eq_ignore_ascii_case(crate::home::LEGACY_HUB);
+        match &m.machine {
+            None => is_primary,
+            Some(have) => !is_primary && have.eq_ignore_ascii_case(want),
         }
     })
 }
@@ -716,7 +719,7 @@ pub(super) fn on_machine(want: Option<&str>, m: &SessionMeta) -> bool {
 /// A session's facts on one line, for a model, replacing detected secrets in project paths and
 /// git branch names with placeholders.
 pub(super) fn facts_line_for_model(
-    f: &SessionMeta,
+    f: &SessionFacts,
     detector: &Detector,
     key: Option<&FingerprintKey>,
 ) -> String {
@@ -724,7 +727,7 @@ pub(super) fn facts_line_for_model(
     if let Some(m) = &f.machine {
         line += &format!(" · on {m}");
     }
-    if let Some(cwd) = &f.cwd {
+    if let Some(cwd) = &f.project {
         line += &format!(" · project {}", replace_fact_secrets(cwd, detector, key));
     }
     if let Some(branch) = &f.git_branch {
@@ -822,11 +825,11 @@ mod tests {
             for (i, e) in events.iter_mut().enumerate() {
                 e.seq = i as u64;
             }
-            let facts = SessionMeta {
+            let facts = SessionFacts {
                 machine: s.machine.map(str::to_string),
                 harness: s.harness,
                 session_id: s.id.into(),
-                cwd: Some(s.cwd.into()),
+                project: Some(s.cwd.into()),
                 git_branch: Some("main".into()),
                 models: s.models.iter().map(|m| m.to_string()).collect(),
                 harness_version: None,
@@ -842,7 +845,7 @@ mod tests {
                     size: 1,
                     attached: Vec::new(),
                 },
-                normalizer: Producer {
+                parser: Producer {
                     name: s.harness.id().into(),
                     version: 1,
                 },
@@ -862,7 +865,7 @@ mod tests {
             let dir = home.session_dir(s.machine, s.harness, s.id);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
-                home.meta_path(s.machine, s.harness, s.id),
+                home.facts_path(s.machine, s.harness, s.id),
                 serde_json::to_string(&facts).unwrap(),
             )
             .unwrap();
@@ -876,7 +879,7 @@ mod tests {
             )
             .unwrap();
         }
-        crate::normalize::rebuild_session_list(&home).unwrap();
+        crate::parse::rebuild_session_list(&home).unwrap();
         (dir, home)
     }
 
@@ -886,8 +889,8 @@ mod tests {
             .runtime()
     }
 
-    fn ollama() -> Reader {
-        Reader::model(Some("ollama"), Some("small:8b"))
+    fn ollama() -> Caller {
+        Caller::model(Some("ollama"), Some("small:8b"))
     }
 
     fn text(l: Listed) -> String {
@@ -1151,7 +1154,7 @@ mod tests {
         let Listed::Rows(rows) = list(
             &home,
             &local(),
-            &Reader::Owner,
+            &Caller::Owner,
             &Filter::default(),
             Page {
                 offset: 0,
@@ -1175,9 +1178,9 @@ mod tests {
     fn untrusted_and_unnamed_providers_get_the_refusal_and_no_facts_or_counts() {
         let (_d, home) = home_with(&many(3));
         for reader in [
-            Reader::model(None, None),
-            Reader::model(Some("unheard-of"), Some("m")),
-            Reader::model(Some("ollama"), Some("big:cloud")),
+            Caller::model(None, None),
+            Caller::model(Some("unheard-of"), Some("m")),
+            Caller::model(Some("ollama"), Some("big:cloud")),
         ] {
             let Listed::Refused(why) = list(
                 &home,
@@ -1204,7 +1207,7 @@ mod tests {
         list(
             &home,
             &local(),
-            &Reader::model(None, None),
+            &Caller::model(None, None),
             &f,
             Page::default(),
         )
@@ -1237,7 +1240,7 @@ mod tests {
         // A fingerprint key that is not a key: no session can be scanned.
         std::fs::create_dir_all(home.keys_dir()).unwrap();
         std::fs::write(home.fingerprint_key_path(), "not a key").unwrap();
-        let reader = Reader::model(Some("example-cloud"), None);
+        let reader = Caller::model(Some("example-cloud"), None);
         let t = text(
             list(
                 &home,
@@ -1264,7 +1267,7 @@ mod tests {
         let mut c = home.load_config().unwrap_or_default();
         crate::trust::add(&mut c, "example-cloud", true).unwrap();
         c.save(&home.config_path()).unwrap();
-        let reader = Reader::model(Some("example-cloud"), None);
+        let reader = Caller::model(Some("example-cloud"), None);
         let t = text(
             list(
                 &home,
@@ -1292,7 +1295,7 @@ mod tests {
         let Listed::Rows(rows) = list(
             &home,
             &local(),
-            &Reader::Owner,
+            &Caller::Owner,
             &Filter::default(),
             Page::default(),
         )
@@ -1317,7 +1320,7 @@ mod tests {
         let Listed::Text(_) = list(
             &home,
             &local(),
-            &Reader::model(Some("example-cloud"), None),
+            &Caller::model(Some("example-cloud"), None),
             &Filter::default(),
             Page::default(),
         )
@@ -1337,7 +1340,7 @@ mod tests {
         let Listed::Rows(rows) = list(
             &home,
             &local(),
-            &Reader::Owner,
+            &Caller::Owner,
             &Filter::default(),
             Page::default(),
         )
@@ -1419,11 +1422,11 @@ mod tests {
                 for (i, e) in events.iter_mut().enumerate() {
                     e.seq = i as u64;
                 }
-                let facts = SessionMeta {
+                let facts = SessionFacts {
                     machine: None,
                     harness,
                     session_id: id.into(),
-                    cwd: Some(cwd.into()),
+                    project: Some(cwd.into()),
                     git_branch: Some("main".into()),
                     models: vec!["claude-sonnet".into()],
                     harness_version: None,
@@ -1439,7 +1442,7 @@ mod tests {
                         size: 1,
                         attached: Vec::new(),
                     },
-                    normalizer: Producer {
+                    parser: Producer {
                         name: harness.id().into(),
                         version: 1,
                     },
@@ -1452,7 +1455,7 @@ mod tests {
                 let sdir = home.session_dir(None, harness, id);
                 std::fs::create_dir_all(&sdir).unwrap();
                 std::fs::write(
-                    home.meta_path(None, harness, id),
+                    home.facts_path(None, harness, id),
                     serde_json::to_string(&facts).unwrap(),
                 )
                 .unwrap();
@@ -1513,11 +1516,11 @@ mod tests {
             ],
         );
 
-        crate::normalize::rebuild_session_list(&home).unwrap();
+        crate::parse::rebuild_session_list(&home).unwrap();
         crate::findings::scan_all(&home, &Config::default()).unwrap();
 
         // Write current cards for s1 and s2 (leave s3 uncarded).
-        let write_card = |meta: &SessionMeta, tags: &[&str]| {
+        let write_card = |meta: &SessionFacts, tags: &[&str]| {
             let scan = crate::findings::load(&home, meta).unwrap();
             let card = crate::cards::Card {
                 format: crate::cards::CARD_FORMAT,
@@ -1553,7 +1556,7 @@ mod tests {
 
         let only = |f: Filter| -> Vec<String> {
             let Listed::Rows(rows) =
-                list(&home, &local(), &Reader::Owner, &f, Page::default()).unwrap()
+                list(&home, &local(), &Caller::Owner, &f, Page::default()).unwrap()
             else {
                 panic!("owner gets rows");
             };
@@ -1654,11 +1657,11 @@ mod tests {
                              text: &str| {
             let mut ev = Event::text(EventKind::User, text);
             ev.seq = 1;
-            let facts = SessionMeta {
+            let facts = SessionFacts {
                 harness,
                 machine: None,
                 session_id: id.into(),
-                cwd: Some(cwd.into()),
+                project: Some(cwd.into()),
                 git_branch: branch.map(String::from),
                 models: Vec::new(),
                 harness_version: None,
@@ -1674,7 +1677,7 @@ mod tests {
                     size: 10,
                     attached: Vec::new(),
                 },
-                normalizer: crate::model::Producer {
+                parser: crate::model::Producer {
                     name: harness.id().into(),
                     version: 1,
                 },
@@ -1687,7 +1690,7 @@ mod tests {
             let sdir = home.session_dir(None, harness, id);
             std::fs::create_dir_all(&sdir).unwrap();
             std::fs::write(
-                home.meta_path(None, harness, id),
+                home.facts_path(None, harness, id),
                 serde_json::to_string(&facts).unwrap(),
             )
             .unwrap();
@@ -1724,7 +1727,7 @@ mod tests {
         let fake_rt = crate::runtime::FakeRuntime::running()
             .with_model("small:8b", crate::runtime::Stored::Here);
         let runtime = fake_rt.runtime();
-        let reader = Reader::model(Some("ollama"), Some("small:8b"));
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
 
         let ListedKeys::Keys { keys, total, next } =
             list_keys(&home, &runtime, &reader, &Filter::default(), 0, None).unwrap()

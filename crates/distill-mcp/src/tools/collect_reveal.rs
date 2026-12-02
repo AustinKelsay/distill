@@ -37,7 +37,7 @@ impl Tool for CollectReveal {
 
     fn call(&self, server: &Server, args: &Value) -> Result<String, String> {
         let request = string(args, "request")?.unwrap_or_default();
-        match reveal::collect(&server.home, &server.runtime, &server.reader, &request) {
+        match reveal::collect(&server.home, &server.runtime, &server.caller, &request) {
             Ok(Collected::Released(r)) => Ok(r.text()),
             Ok(Collected::Refused(why)) => Err(format!("refused: {why}")),
             Err(e) => Err(format!("the collection failed: {e:#}")),

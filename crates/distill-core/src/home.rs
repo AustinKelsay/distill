@@ -15,24 +15,24 @@ use crate::util::{create_dir_private, private_file, safe_component, set_private}
 /// <home>/
 ///   config.toml                  config_path
 ///   raw/                         raw_dir, manifest_path: captures and their manifest
-///   machines/<machine>/raw/      raw_dir_of, manifest_path_of: a spoke's (ADR 0010)
+///   machines/<machine>/raw/      raw_dir_of, manifest_path_of: a linked machine's (ADR 0010)
 ///   sessions/index.jsonl         session_list_path: every session's facts
 ///   sessions/<harness>/<id>/     session_dir
-///   sessions/machines/<machine>/<harness>/<id>/   session_dir, for a spoke's session
-///     meta.json                  meta_path: session facts
+///   sessions/machines/<machine>/<harness>/<id>/   session_dir, for a linked machine's session
+///     facts.json                 facts_path: session facts
 ///     events.jsonl               events_path
 ///     findings.json              findings_path
 ///     card.json                  card_path
-///   index/                       index_dir: word index and vectors
+///   index/                       index_dir: word index and semantic index
 ///     words/                     words_dir: the word index
 ///       manifest.json            words_manifest_path
 ///       seg-<n>.bin              words_segment_path
-///     vectors.bin                vectors_path: vectors for search by meaning
+///     semantic.bin               semantic_index_path: semantic index for search by meaning
 ///   state/                       state_dir: locks and progress markers
-///   state/machines/<machine>/    state_dir_of: a spoke's archive's progress markers
+///   state/machines/<machine>/    state_dir_of: a linked machine's archive's progress markers
 ///   log/reads.jsonl              read_log_path
 ///   log/backups.jsonl            backup_log_path
-///   log/exports.jsonl            export_log_path: on a spoke, what each pull took
+///   log/exports.jsonl            export_log_path: on a linked machine, what each pull took
 ///   runs/                        runs_dir: the run log
 ///   reveals/                     reveals_dir: one file per reveal request (reveal_path)
 ///   keys/fingerprint.key         fingerprint_key_path
@@ -41,7 +41,7 @@ use crate::util::{create_dir_private, private_file, safe_component, set_private}
 /// ```
 ///
 /// `sessions/`, `index/` and `state/` can be deleted and rebuilt from the raw archives (`raw/`
-/// and each spoke's). What a backup holds
+/// and each linked machine's). What a backup holds
 /// is [`Home::keep`]'s answer for each path (ADR 0009). Folders a previous
 /// build left in a home ([`Home::PREVIOUS_BUILD`]) are ignored, never deleted.
 /// Whether a backup holds a file of the home (ADR 0009).
@@ -51,8 +51,8 @@ pub enum Keep {
     Always,
     /// Only when the target carries cards: rebuildable, but at the cost of model time.
     Cards,
-    /// Only when the target carries vectors: rebuildable, but at the cost of embedding again.
-    Vectors,
+    /// Only when the target carries the semantic index: rebuildable, but at the cost of embedding again.
+    SemanticIndex,
     /// Never: rebuilt from `raw/`, not needed (locks, the run log), or the backup key itself.
     Never,
 }
@@ -181,9 +181,9 @@ impl Home {
             .join(safe_component(session_id))
     }
     /// A session's facts.
-    pub fn meta_path(&self, machine: Option<&str>, harness: Harness, session_id: &str) -> PathBuf {
+    pub fn facts_path(&self, machine: Option<&str>, harness: Harness, session_id: &str) -> PathBuf {
         self.session_dir(machine, harness, session_id)
-            .join("meta.json")
+            .join("facts.json")
     }
     /// Read only by the read path (`crate::read`), so it is not public.
     pub(crate) fn events_path(
@@ -229,9 +229,9 @@ impl Home {
             .into_iter()
             .map(|name| (name, self.root.join(name)))
     }
-    /// The vectors for search by meaning: one flat file, searched directly.
-    pub fn vectors_path(&self) -> PathBuf {
-        self.index_dir().join("vectors.bin")
+    /// The semantic index for search by meaning: one flat file, searched directly.
+    pub fn semantic_index_path(&self) -> PathBuf {
+        self.index_dir().join("semantic.bin")
     }
     /// Progress markers for one raw archive: this home's own with no machine, else a spoke's.
     pub fn state_dir_of(&self, machine: Option<&str>) -> PathBuf {
@@ -301,7 +301,7 @@ impl Home {
             ["sessions", "machines", _, _, _, "card.json"] => Keep::Cards,
             ["sessions", _, _, "card.json"] => Keep::Cards,
             ["sessions", _, ..] => Keep::Never,
-            ["index", "vectors.bin"] => Keep::Vectors,
+            ["index", "semantic.bin" | "vectors.bin"] => Keep::SemanticIndex,
             ["index", _, ..] | ["state", _, ..] | ["runs", _, ..] => Keep::Never,
             [dir, ..] if Self::PREVIOUS_BUILD.contains(dir) => Keep::Never,
             _ => return None,
@@ -310,15 +310,15 @@ impl Home {
 
     /// The machine whose raw archive's manifest is at `rel` (`machines/<machine>/raw/
     /// manifest.jsonl`), a path as [`Home::keep`] takes it.
-    pub fn spoke_manifest(rel: &str) -> Option<&str> {
+    pub fn linked_manifest(rel: &str) -> Option<&str> {
         match rel.split('/').collect::<Vec<_>>().as_slice() {
             ["machines", m, "raw", "manifest.jsonl"] => Some(m),
             _ => None,
         }
     }
 
-    /// Whether `rel` is in a spoke's raw archive (`machines/<machine>/raw/`).
-    pub fn in_spoke_raw(rel: &str) -> bool {
+    /// Whether `rel` is in a linked machine's raw archive (`machines/<machine>/raw/`).
+    pub fn in_linked_raw(rel: &str) -> bool {
         matches!(
             rel.split('/').collect::<Vec<_>>().as_slice(),
             ["machines", _, "raw", _, ..]
@@ -387,15 +387,15 @@ impl Home {
         )
     }
 
-    /// This home's `[spoke]`, if it is one (ADR 0010); none with no config. A config that is
-    /// there but can't be read is an error, since it may name a spoke.
-    pub fn spoke(&self) -> Result<Option<crate::config::Spoke>> {
+    /// This home's `[linked]` table, if it is a linked machine (ADR 0010); none with no config. A
+    /// config that is there but can't be read is an error, since it may name a linked machine.
+    pub fn linked(&self) -> Result<Option<crate::config::LinkedMachine>> {
         if !self.has_config() {
             return Ok(None);
         }
         Ok(Config::load(&self.config_path())
-            .context("can't tell whether this home is a spoke")?
-            .spoke)
+            .context("can't tell whether this home is a linked machine")?
+            .linked)
     }
 
     /// The config, with the owner's tag edits from `tags.json` (`crate::tags::OwnerTags`);
@@ -415,9 +415,15 @@ impl Home {
     }
 }
 
-/// What a filter calls the hub's own sessions, which carry no machine. A spoke named so is not
-/// picked by it.
-pub const HUB: &str = "hub";
+/// What a filter calls the primary machine's own sessions, which carry no machine.
+pub const PRIMARY: &str = "primary";
+/// Legacy alias accepted for [`PRIMARY`] in machine filters.
+pub const LEGACY_HUB: &str = "hub";
+
+/// Whether a machine filter value selects the primary machine's own sessions.
+pub fn is_primary_filter(name: &str) -> bool {
+    name == PRIMARY || name == LEGACY_HUB
+}
 
 /// Refuse a machine name that isn't lowercase letters, digits and `-` (ADR 0010).
 pub fn machine_name(name: &str) -> Result<()> {
@@ -430,13 +436,13 @@ pub fn machine_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse [`HUB`] for a machine being named now, by `init --spoke` or by adding a spoke: a
-/// machine filter takes it for this hub's own sessions. A machine already named `hub` keeps its
-/// name.
-pub fn not_hub(name: &str) -> Result<()> {
-    if name == HUB {
+/// Refuse [`PRIMARY`] or [`LEGACY_HUB`] for a linked machine being named now, by `init --linked`
+/// or by adding a linked machine: a machine filter takes them for the primary machine's own
+/// sessions.
+pub fn not_reserved_machine(name: &str) -> Result<()> {
+    if is_primary_filter(name) {
         anyhow::bail!(
-            "\"{HUB}\" can't name a spoke: a machine filter takes it for the hub's own sessions"
+            "\"{name}\" can't name a linked machine: a machine filter takes it for the primary machine's own sessions"
         );
     }
     Ok(())
@@ -475,8 +481,8 @@ mod tests {
         let (k, id) = (Harness::Codex, "s1");
         assert_eq!(p(h.session_dir(None, k, id)), "/h/sessions/codex/s1");
         assert_eq!(
-            p(h.meta_path(None, k, id)),
-            "/h/sessions/codex/s1/meta.json"
+            p(h.facts_path(None, k, id)),
+            "/h/sessions/codex/s1/facts.json"
         );
         assert_eq!(
             p(h.events_path(None, k, id)),
@@ -500,7 +506,7 @@ mod tests {
             "/h/sessions/machines/nas/codex/s1/card.json"
         );
         assert_eq!(p(h.index_dir()), "/h/index");
-        assert_eq!(p(h.vectors_path()), "/h/index/vectors.bin");
+        assert_eq!(p(h.semantic_index_path()), "/h/index/semantic.bin");
         assert_eq!(p(h.card_failures_path()), "/h/state/cards.json");
         assert_eq!(p(h.detail_failures_path()), "/h/state/details.json");
         assert_eq!(p(h.state_dir()), "/h/state");
@@ -561,11 +567,13 @@ mod tests {
             ("machines/nas/raw/manifest.jsonl", Some(Always)),
             ("machines/nas/other", None),
             ("sessions/machines/nas/codex/s1/card.json", Some(Cards)),
+            ("sessions/machines/nas/codex/s1/facts.json", Some(Never)),
             ("sessions/machines/nas/codex/s1/meta.json", Some(Never)),
             ("sessions/codex/s1/card.json", Some(Cards)),
             ("sessions/codex/s1/events.jsonl", Some(Never)),
             ("sessions/index.jsonl", Some(Never)),
-            ("index/vectors.bin", Some(Vectors)),
+            ("index/semantic.bin", Some(SemanticIndex)),
+            ("index/vectors.bin", Some(SemanticIndex)),
             ("index/words/seg-1.bin", Some(Never)),
             ("state/cards.json", Some(Never)),
             ("runs/2026-11-22.jsonl", Some(Never)),

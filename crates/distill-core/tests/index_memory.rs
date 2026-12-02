@@ -6,7 +6,7 @@
 
 use std::io::Write;
 
-use distill_core::{Harness, Home, archive::Archive, index, normalize};
+use distill_core::{Harness, Home, archive::Archive, index, parse};
 
 fn peak_rss_mb() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -89,7 +89,7 @@ fn building_the_index_over_big_sessions_stays_bounded() {
                 .unwrap();
         }
     }
-    normalize::normalize(&home, true).unwrap();
+    parse::parse_all(&home, true).unwrap();
     let before = peak_rss_mb();
     let t = std::time::Instant::now();
     let r = index::build(&home).unwrap();

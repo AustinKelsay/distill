@@ -1,0 +1,102 @@
+        title: DISTILL
+      text: Your session archive
+      nav: Screens
+        nav-setup: Setup
+        text: Setup
+        nav-overview: Overview
+        text: Overview
+        nav-sessions: Sessions
+        text: Sessions
+        nav-findings: Findings
+        text: Findings
+        nav-reveals: Reveals
+        text: Reveals
+        nav-read-log: Read log
+        text: Read log
+        nav-guide: Guide
+        text: Guide
+        steps: Setup steps
+          step-0: Harnesses
+          text: 1 Harnesses
+          step-1: Home folder
+          text: 2 Home folder
+          step-2: Trusted providers
+          text: 3 Trusted providers
+          step-3: Models
+          text: 4 Models
+          step-4: Privacy
+          text: 5 Privacy
+          step-5: Backups
+          text: 6 Backups
+          step-6: Machines
+          text: 7 Machines
+          step-7: Schedule
+          text: 8 Schedule
+        text: Step 3 of 8
+          step-title: Trusted providers
+        text: Who may read your sessions
+        text: Trusting a provider lets two things read your sessions: callers that run at it, when they search or read through DISTILL, and DISTILL's own models when they run there (the next step). Each gets every secret replaced by a placeholder, and personal details as written. Anything not trusted is refused.
+          this-machine: This machine
+              title: This machine
+            provider-local: local local trusted
+            text: Local programs
+            text: local
+            text: Local scripts and tools on this machine
+              trust: Always trusted
+              text: Always trusted
+            provider-ollama: ollama local trusted
+            text: Ollama
+            text: qwen-small:4b
+            text: stored on this machine
+            text: embed-text:v1
+            text: stored on this machine
+            text: big-model:cloud
+            text: served from a cloud (reads as ollama-cloud)
+              trust: Always trusted
+              text: Always trusted
+          services: Providers
+              title: Providers
+            provider-ollama-cloud: ollama-cloud remote not trusted
+            text: Ollama cloud
+            text: ollama-cloud
+            text: Not trusted
+              switch: Trust Ollama cloud
+            provider-example-cloud: example-cloud remote trusted
+            text: example-cloud
+            text: Trusted
+              switch: Trust example-cloud
+            service-anthropic: anthropic remote not trusted
+            text: Anthropic
+            text: anthropic
+            text: Not trusted
+              switch: Trust Anthropic
+            service-openai: openai remote not trusted
+            text: OpenAI
+            text: openai
+            text: Not trusted
+              switch: Trust OpenAI
+            service-google: google remote not trusted
+            text: Google
+            text: google
+            text: Not trusted
+              switch: Trust Google
+            service-xai: xai remote not trusted
+            text: xAI
+            text: xai
+            text: Not trusted
+              switch: Trust xAI
+            service-openrouter: openrouter remote not trusted
+            text: OpenRouter
+            text: openrouter
+            text: Not trusted
+              switch: Trust OpenRouter
+                input: 
+            add-provider: Add
+              label: Add
+            add-local-provider: Add local
+              label: Add local
+        text: A caller names its provider itself (`--provider`), and DISTILL cannot check it. Name a provider for a caller only if every provider that caller can use is trusted.
+        back: Back
+          label: Back
+        next: Next
+          label: Next

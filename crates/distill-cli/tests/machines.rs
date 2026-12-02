@@ -109,7 +109,7 @@ fn a_spokes_captures_are_sessions_keyed_by_its_machine() {
     assert_eq!(before.len(), 2);
     assert!(before.iter().any(|(m, _)| m == "nas"), "{before:?}");
     fs::remove_dir_all(home.join("sessions")).unwrap();
-    fs::remove_file(home.join("state/normalize.json")).unwrap();
+    fs::remove_file(home.join("state/parse.json")).unwrap();
     fs::remove_dir_all(home.join("state/machines")).unwrap();
     let parsed = json(&user, &home, &["parse"]);
     assert_eq!(parsed["sessions"], 2, "{parsed}");
@@ -240,7 +240,7 @@ fn a_hub_pulls_a_spokes_new_captures_over_ssh() {
     assert_eq!(t["steps"][1]["report"]["machines"][0]["lines"], 1, "{t}");
     assert_eq!(t["steps"][2]["report"]["sessions"], 1, "{t}");
     assert!(
-        home.join("sessions/machines/nas/claude-code/s1/meta.json")
+        home.join("sessions/machines/nas/claude-code/s1/facts.json")
             .exists()
     );
     let tagged = json(
@@ -293,26 +293,26 @@ fn a_hub_pulls_a_spokes_new_captures_over_ssh() {
     assert_eq!(findings("NAS"), 1);
     assert_eq!(findings("hub"), 0);
 
-    // A new spoke can't take the name the filter keeps for the hub's own.
+    // A new linked machine can't take the reserved name for the primary machine's own sessions.
     let (ok, out) = distill(
         &tmp.path().join("u2"),
         &tmp.path().join("h2"),
-        &["init", "--spoke", "hub"],
+        &["init", "--linked", "primary"],
     );
-    assert!(!ok && out.contains("can't name a spoke"), "{out}");
+    assert!(!ok && out.contains("can't name a linked machine"), "{out}");
 
-    // Through a forced command the same; and the spoke logged every export.
+    // Through a forced command the same; and the linked machine logged every export.
     let forced = tmp.path().join("forced");
     let (ok, out) = pull(&[("FAKE_FORCED", forced.as_path())]);
     assert!(ok, "{out}");
     let exports = fs::read_to_string(spoke.join("log/exports.jsonl")).unwrap();
     assert_eq!(exports.lines().count(), 3, "{exports}");
-    // The spoke counts them as what left it.
+    // The linked machine counts them as what left it.
     let s = json(&spoke_user, &spoke, &["status"]);
-    let hub = &s["left"]["places"][0];
+    let primary = &s["left"]["places"][0];
     assert_eq!(
-        (&hub["kind"], &hub["week"]["times"]),
-        (&"hub".into(), &3.into()),
+        (&primary["kind"], &primary["week"]["times"]),
+        (&"primary".into(), &3.into()),
         "{s}"
     );
 

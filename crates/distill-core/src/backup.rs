@@ -16,7 +16,7 @@ mod adapter;
 pub mod restore;
 pub mod run;
 pub mod status;
-pub mod store;
+pub mod storage;
 pub mod target;
 
 pub use restore::{BackupCheck, RestoreReport, restore, restore_target, verify};
@@ -24,9 +24,9 @@ pub use run::{BackupReport, run};
 pub use status::{TargetStatus, TickBackups, targets};
 pub use target::{Place, add_folder, places, reused_name, synced, test};
 
-/// The backup key's text, for a face to show the owner.
-pub fn expose(recovery: &SecretString) -> &str {
-    recovery.expose_secret()
+/// The backup key's text, for the app or CLI to show the owner.
+pub fn expose(key_text: &SecretString) -> &str {
+    key_text.expose_secret()
 }
 
 use std::fs;
@@ -71,7 +71,7 @@ impl BackupKey {
                 .create_new(true)
                 .open(&tmp)
                 .with_context(|| format!("create {}", tmp.display()))?;
-            f.write_all(self.recovery().expose_secret().as_bytes())?;
+            f.write_all(self.key_text().expose_secret().as_bytes())?;
             f.sync_all()?;
             // The `keys/` entry must be durable before the key is put in place: a crash must not
             // lose the key the owner is about to be shown, and a failure here leaves no key.
@@ -121,7 +121,7 @@ impl BackupKey {
                 .create_new(true)
                 .open(&tmp)
                 .with_context(|| format!("create {}", tmp.display()))?;
-            f.write_all(key.recovery().expose_secret().as_bytes())?;
+            f.write_all(key.key_text().expose_secret().as_bytes())?;
             f.sync_all()?;
             // Logged first: a new key the log doesn't name would leave every target refusing
             // the tick (a target that had runs and holds none under the key), while a logged one
@@ -157,7 +157,7 @@ impl BackupKey {
     pub fn existing(home: &Home) -> Result<Option<Self>> {
         let path = home.backup_key_path();
         match fs::read_to_string(&path).map(SecretString::from) {
-            Ok(text) => Self::from_recovery(text.expose_secret())
+            Ok(text) => Self::from_key_text(text.expose_secret())
                 .map(Some)
                 .with_context(|| format!("{} is not a backup key", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -166,7 +166,7 @@ impl BackupKey {
     }
 
     /// The key from its recovery text, as the owner kept it.
-    pub fn from_recovery(text: &str) -> Result<Self> {
+    pub fn from_key_text(text: &str) -> Result<Self> {
         let identity = text
             .trim()
             .parse::<age::x25519::Identity>()
@@ -186,7 +186,7 @@ impl BackupKey {
 
     /// The key as text, for the owner to keep somewhere other than this machine. Kept secret
     /// (no `Debug`, wiped when dropped) until a caller exposes it to write or show it.
-    pub fn recovery(&self) -> SecretString {
+    pub fn key_text(&self) -> SecretString {
         self.identity.to_string()
     }
 
@@ -263,12 +263,12 @@ mod tests {
 
         let again = BackupKey::existing(&home).unwrap().unwrap();
         let recovered =
-            BackupKey::from_recovery(&format!("  {}\n", key.recovery().expose_secret())).unwrap();
+            BackupKey::from_key_text(&format!("  {}\n", key.key_text().expose_secret())).unwrap();
         for k in [&again, &recovered] {
-            assert_eq!(k.recovery().expose_secret(), key.recovery().expose_secret());
+            assert_eq!(k.key_text().expose_secret(), key.key_text().expose_secret());
             assert_eq!(k.name("blob/ab12"), key.name("blob/ab12"));
         }
-        assert!(BackupKey::from_recovery("not a key").is_err());
+        assert!(BackupKey::from_key_text("not a key").is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! What `distill init` and the GUI's setup do: create the home, write a config and, when setup
-//! finishes, install the timer.
+//! What `distill init` and the app's setup do: create the home, write a config and, when setup
+//! finishes, install the schedule.
 
 use std::path::{Path, PathBuf};
 
@@ -28,29 +28,29 @@ pub fn initialize(home: &Home, config: &Config, force: bool) -> Result<()> {
             home.config_path().display()
         );
     }
-    // A spoke keeps its name and stays a spoke: its hub knows its sessions by that name
-    // (ADR 0010).
-    let was = home.spoke()?;
+    // A linked machine keeps its name and stays a linked machine: its primary machine knows its
+    // sessions by that name (ADR 0010).
+    let was = home.linked()?;
     if let Some(was) = &was
-        && config.spoke.as_ref() != Some(was)
+        && config.linked.as_ref() != Some(was)
     {
         bail!(
-            "this home is the spoke \"{0}\", and a machine keeps its name: run it again with \
-             --spoke {0}",
+            "this home is the linked machine \"{0}\", and a machine keeps its name: run it again \
+             with --linked {0}",
             was.machine
         );
     }
-    if let Some(spoke) = &config.spoke
+    if let Some(linked) = &config.linked
         && was.is_none()
     {
-        crate::home::not_hub(&spoke.machine)?;
+        crate::home::not_reserved_machine(&linked.machine)?;
     }
     home.ensure()?;
     config.save(&home.config_path())
 }
 
-/// Finish setup: create the home, write `config` over any config there, then install the timer
-/// with `install`. Returns where the timer was installed. The GUI passes [`install_timer`];
+/// Finish setup: create the home, write `config` over any config there, then install the schedule
+/// with `install`. Returns where the schedule was installed. The app passes [`install_schedule`];
 /// tests pass a stand-in, because installing replaces the live `dev.distill.tick` job whatever
 /// `HOME` is.
 pub fn finish(
@@ -62,10 +62,10 @@ pub fn finish(
     install(home, config)
 }
 
-/// The `distill` binary the timer runs: `named` when given (`DISTILL_CLI`, which DISTILL.app's
-/// Info.plist and `distill gui` set, since the app's window has no `distill` beside it), else
-/// the one beside `exe`, where the window ships next to it.
-pub fn timer_cli(exe: &Path, named: Option<PathBuf>) -> Result<PathBuf> {
+/// The `distill` binary the schedule runs: `named` when given (`DISTILL_CLI`, which DISTILL.app's
+/// Info.plist and `distill app` set, since the app bundle has no `distill` beside it), else the
+/// one beside `exe`, where `distill-app` ships next to it.
+pub fn schedule_cli(exe: &Path, named: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(cli) = named {
         return cli.is_file().then_some(cli.clone()).with_context(|| {
             format!(
@@ -84,10 +84,10 @@ pub fn timer_cli(exe: &Path, named: Option<PathBuf>) -> Result<PathBuf> {
         .with_context(|| format!("the distill command was not found beside {}", exe.display()))
 }
 
-/// Install the timer to run the `distill` binary [`timer_cli`] finds.
-pub fn install_timer(home: &Home, config: &Config) -> Result<PathBuf> {
+/// Install the schedule to run the `distill` binary [`schedule_cli`] finds.
+pub fn install_schedule(home: &Home, config: &Config) -> Result<PathBuf> {
     let named = std::env::var_os("DISTILL_CLI").map(PathBuf::from);
-    let cli = timer_cli(&std::env::current_exe()?, named)?;
+    let cli = schedule_cli(&std::env::current_exe()?, named)?;
     schedule::install(&cli, home, config)
 }
 
@@ -96,45 +96,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_timer_runs_the_named_distill_else_the_one_beside_the_window() {
+    fn the_schedule_runs_the_named_distill_else_the_one_beside_the_app() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("DISTILL.app/Contents/MacOS");
         std::fs::create_dir_all(&app).unwrap();
-        let window = app.join("DISTILL");
+        let bundle = app.join("DISTILL");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let cli = bin.join("distill");
         std::fs::write(&cli, "").unwrap();
 
-        // Inside the app nothing is beside the window, so DISTILL_CLI names the command.
-        assert!(timer_cli(&window, None).is_err());
-        assert_eq!(timer_cli(&window, Some(cli.clone())).unwrap(), cli);
-        let missing = timer_cli(&window, Some(bin.join("gone"))).unwrap_err();
+        // Inside the app bundle nothing is beside the binary, so DISTILL_CLI names the command.
+        assert!(schedule_cli(&bundle, None).is_err());
+        assert_eq!(schedule_cli(&bundle, Some(cli.clone())).unwrap(), cli);
+        let missing = schedule_cli(&bundle, Some(bin.join("gone"))).unwrap_err();
         assert!(missing.to_string().contains("DISTILL_CLI"), "{missing}");
 
-        // A window installed beside the command finds it there.
-        assert_eq!(timer_cli(&bin.join("distill-gui"), None).unwrap(), cli);
+        // An app binary installed beside the command finds it there.
+        assert_eq!(schedule_cli(&bin.join("distill-app"), None).unwrap(), cli);
     }
 
     #[test]
-    fn a_new_spoke_cant_be_named_hub_but_one_already_named_so_keeps_it() {
+    fn a_new_linked_machine_cant_use_a_reserved_name_but_an_existing_one_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
-        let spoke = |machine: &str| Config {
-            spoke: Some(crate::config::Spoke {
+        let linked = |machine: &str| Config {
+            linked: Some(crate::config::LinkedMachine {
                 machine: machine.into(),
             }),
             ..Config::default()
         };
         let home = Home::new(dir.path().join("new"));
-        let e = initialize(&home, &spoke("hub"), false).unwrap_err();
-        assert!(format!("{e:#}").contains("can't name a spoke"), "{e:#}");
+        for reserved in ["primary", "hub"] {
+            let e = initialize(&home, &linked(reserved), false).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("can't name a linked machine"),
+                "{e:#}"
+            );
+        }
         assert!(!home.config_path().exists());
-        initialize(&home, &spoke("nas"), false).unwrap();
+        initialize(&home, &linked("nas"), false).unwrap();
 
-        // A spoke an older build named hub is set up again under its name.
+        // A linked machine an older build named hub is set up again under its name.
         let old = Home::new(dir.path().join("old"));
         old.ensure().unwrap();
-        spoke("hub").save(&old.config_path()).unwrap();
-        initialize(&old, &spoke("hub"), true).unwrap();
+        linked("hub").save(&old.config_path()).unwrap();
+        initialize(&old, &linked("hub"), true).unwrap();
     }
 }

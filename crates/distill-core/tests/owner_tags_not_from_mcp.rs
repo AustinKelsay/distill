@@ -1,6 +1,6 @@
-//! Only the owner adds or hides a tag on a session, from the GUI or the command line (issue
+//! Only the owner adds or hides a tag on a session, from the app or the command line (issue
 //! #158): an agent that read a session through the MCP server must not be able to relabel the
-//! archive, for the same reason only the GUI approves a reveal (ADR 0004). The MCP server's code
+//! archive, for the same reason only the app approves a reveal (ADR 0004). The MCP server's code
 //! never names `tag_session`, `OwnerTags` or `owner_tags_path`, by any path.
 
 use std::fs;
@@ -48,7 +48,7 @@ fn no_mcp_tool_adds_or_hides_a_tag() {
     let found = violations(crates);
     assert!(
         found.is_empty(),
-        "only the owner edits tags, from the GUI or the command line (#158):\n{}",
+        "only the owner edits tags, from the app or the command line (#158):\n{}",
         found.join("\n")
     );
 }

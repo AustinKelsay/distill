@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::detect::{self, Class, Detector, Kind};
 use crate::findings::{self, Field, Finding, Findings, FingerprintKey};
-use crate::model::{Event, SessionMeta};
+use crate::model::{Event, SessionFacts};
 
 /// Which detected findings are replaced by placeholders on the read path (ADR 0011).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,7 +125,7 @@ impl PathNormalizer {
     /// `/Users/<name>` / `/home/<name>` prefixes for the owner's username. Bare filesystem roots
     /// (`/` or `C:\`) are never registered as rewrite prefixes.
     pub(super) fn of(
-        facts: &SessionMeta,
+        facts: &SessionFacts,
         events: &[Event],
         scan: &Findings,
         owner_username: Option<&str>,
@@ -134,7 +134,7 @@ impl PathNormalizer {
         let mut rules = Vec::new();
         let mut homes: Vec<String> = Vec::new();
 
-        if let Some(cwd) = facts.cwd.as_deref() {
+        if let Some(cwd) = facts.project.as_deref() {
             if let Some(proj) = clean_project_prefix(cwd) {
                 if let Some(home) = extract_home_prefix(&proj) {
                     push_unique_path(&mut homes, home);
@@ -1024,14 +1024,14 @@ mod tests {
         (dir, key)
     }
 
-    fn meta(cwd: Option<&str>) -> SessionMeta {
-        SessionMeta {
+    fn meta(cwd: Option<&str>) -> SessionFacts {
+        SessionFacts {
             session_id: "s1".into(),
             harness: Harness::ClaudeCode,
             machine: None,
             harness_version: None,
             models: vec![],
-            cwd: cwd.map(str::to_string),
+            project: cwd.map(str::to_string),
             git_branch: None,
             started_at: None,
             ended_at: None,
@@ -1050,7 +1050,7 @@ mod tests {
                 size: 0,
                 attached: vec![],
             },
-            normalizer: Producer {
+            parser: Producer {
                 name: "test".into(),
                 version: 1,
             },

@@ -1,8 +1,8 @@
-//! Trust: the list of providers, which are local, which are trusted, and what a given reader may
+//! Trust: the list of providers, which are local, which are trusted, and what a given caller may
 //! read (issue #72, "Trust"; ADR 0003).
 
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::{Config, ProviderConfig, ProviderKind};
 use crate::home::Home;
@@ -13,7 +13,7 @@ pub const LOCAL: &str = "local";
 /// Built-in local provider for Ollama on this machine, always trusted for models whose weights
 /// are stored here.
 pub const OLLAMA: &str = "ollama";
-/// Where a reader naming `ollama` with a model Ollama serves from a cloud is placed: a remote
+/// Where a caller naming `ollama` with a model Ollama serves from a cloud is placed: a remote
 /// provider, untrusted until the owner marks it.
 pub const OLLAMA_CLOUD: &str = "ollama-cloud";
 
@@ -33,13 +33,13 @@ fn runtime_error_message(runtime: &LocalRuntime) -> Option<String> {
 }
 
 /// Whoever asks DISTILL for session text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reader", rename_all = "snake_case")]
-pub enum Reader {
-    /// The owner, reading in the GUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "caller", rename_all = "snake_case")]
+pub enum Caller {
+    /// The owner, reading in the app.
     Owner,
     /// A model at a named provider, with its model when it knows it. DISTILL cannot verify
-    /// either; a reader that names no provider is refused.
+    /// either; a caller that names no provider is refused.
     Model {
         provider: Option<String>,
         model: Option<String>,
@@ -48,8 +48,37 @@ pub enum Reader {
     Distill,
 }
 
-impl Reader {
-    /// A model reader. A blank provider or model counts as not named.
+impl<'de> Deserialize<'de> for Caller {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawCaller {
+            caller: Option<String>,
+            reader: Option<String>,
+            provider: Option<String>,
+            model: Option<String>,
+        }
+        let raw = RawCaller::deserialize(deserializer)?;
+        let kind = raw
+            .caller
+            .or(raw.reader)
+            .ok_or_else(|| serde::de::Error::missing_field("caller"))?;
+        match kind.as_str() {
+            "owner" => Ok(Self::Owner),
+            "distill" => Ok(Self::Distill),
+            "model" => Ok(Self::Model {
+                provider: raw.provider,
+                model: raw.model,
+            }),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["owner", "model", "distill"],
+            )),
+        }
+    }
+}
+
+impl Caller {
+    /// A model caller. A blank provider or model counts as not named.
     pub fn model(provider: Option<&str>, model: Option<&str>) -> Self {
         let named = |s: Option<&str>| {
             s.map(str::trim)
@@ -62,7 +91,7 @@ impl Reader {
         }
     }
 
-    /// A model reader as a face names it: `provider` and `model` as given (`--provider`,
+    /// A model caller as an interface names it: `provider` and `model` as given (`--provider`,
     /// `--model`), each falling back to `DISTILL_PROVIDER` and `DISTILL_MODEL`.
     pub fn from_flags_or_env(provider: Option<&str>, model: Option<&str>) -> Self {
         let env = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
@@ -74,7 +103,7 @@ impl Reader {
     }
 }
 
-impl std::fmt::Display for Reader {
+impl std::fmt::Display for Caller {
     /// `owner`, `distill`, `provider/model`, `provider`, or `no provider`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -90,7 +119,7 @@ impl std::fmt::Display for Reader {
     }
 }
 
-/// What a reader may do: read, or nothing, with a reason the owner can act on.
+/// What a caller may do: read, or nothing, with a reason the owner can act on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "access", content = "reason", rename_all = "snake_case")]
 pub enum Access {
@@ -133,8 +162,8 @@ pub struct ListedProvider {
 pub struct Trust {
     providers: Vec<Provider>,
     warnings: Vec<String>,
-    /// Why no reader is served at all: on a spoke, since nothing reads there (ADR 0010), or
-    /// when the config is there but can't be read, since it may name a spoke.
+    /// Why no caller is served at all: on a linked machine, since nothing reads there (ADR 0010),
+    /// or when the config is there but can't be read, since it may name a linked machine.
     refused: Option<String>,
     /// Whether `ollama` or `ollama-cloud` was explicitly named in the config, so `listing` shows
     /// them even when Ollama is not installed on this machine (ADR 0012).
@@ -211,10 +240,10 @@ impl Trust {
         Self {
             providers,
             warnings,
-            refused: config.spoke.as_ref().map(|s| {
+            refused: config.linked.as_ref().map(|s| {
                 format!(
-                    "this home is the spoke \"{}\": it only captures, and its sessions are \
-                     read on the hub that pulls from it.",
+                    "this home is the linked machine \"{}\": it only captures, and its sessions \
+                     are read on the primary machine that pulls from it.",
                     s.machine
                 )
             }),
@@ -224,7 +253,7 @@ impl Trust {
 
     /// The home's config, and the trust it sets: what every read starts from. With no config,
     /// only the built-in providers count. A config that is there but can't be read serves no
-    /// reader, since what it says can't be told.
+    /// caller, since what it says can't be told.
     pub fn of(home: &Home) -> (Config, Self) {
         if !home.has_config() {
             let config = Config::default();
@@ -236,13 +265,13 @@ impl Trust {
                 let trust = Self::new(&config);
                 (config, trust)
             }
-            // Not why: the parser's message can quote the config's lines, which a reader and
+            // Not why: the parser's message can quote the config's lines, which a caller and
             // the read log must not get. `distill tick` shows the owner why.
             Err(_) => {
                 let config = Config::default();
                 let mut trust = Self::new(&config);
                 trust.refused = Some(
-                    "the config can't be read, so no reader is served until the owner fixes it \
+                    "the config can't be read, so no caller is served until the owner fixes it \
                      (`distill tick` says why)."
                         .into(),
                 );
@@ -251,7 +280,7 @@ impl Trust {
         }
     }
 
-    /// Why no reader is served at all, if none is.
+    /// Why no caller is served at all, if none is.
     pub fn refused(&self) -> Option<&str> {
         self.refused.as_deref()
     }
@@ -340,17 +369,17 @@ impl Trust {
         }
     }
 
-    /// Whether `reader` may read session text. `runtime` tells a model stored on this machine
+    /// Whether `caller` may read session text. `runtime` tells a model stored on this machine
     /// from one Ollama serves from a cloud; it need not be running.
-    pub fn check(&self, reader: &Reader, runtime: &LocalRuntime) -> Access {
+    pub fn check(&self, caller: &Caller, runtime: &LocalRuntime) -> Access {
         if let Some(why) = &self.refused {
             return Access::Refused(why.clone());
         }
-        let Some((provider, via)) = Self::resolve(reader, runtime) else {
-            return match reader {
-                Reader::Owner | Reader::Distill => Access::Allowed,
-                Reader::Model { .. } => Access::Refused(
-                    "this reader names no provider. Name the provider the model runs at with \
+        let Some((provider, via)) = Self::resolve(caller, runtime) else {
+            return match caller {
+                Caller::Owner | Caller::Distill => Access::Allowed,
+                Caller::Model { .. } => Access::Refused(
+                    "this caller names no provider. Name the provider the model runs at with \
                      --provider or DISTILL_PROVIDER; `distill providers` lists the trusted ones, \
                      and the owner can trust one with `distill providers trust <name>`."
                         .into(),
@@ -370,24 +399,24 @@ impl Trust {
         }
     }
 
-    /// The listed provider whose rules apply to `reader`: `ollama-cloud` for a model Ollama
+    /// The listed provider whose rules apply to `caller`: `ollama-cloud` for a model Ollama
     /// serves from a cloud. `None` for the owner, DISTILL itself, and a model at a provider that
     /// is unnamed or not listed.
-    pub fn provider_for(&self, reader: &Reader, runtime: &LocalRuntime) -> Option<&Provider> {
-        let (name, _) = Self::resolve(reader, runtime)?;
+    pub fn provider_for(&self, caller: &Caller, runtime: &LocalRuntime) -> Option<&Provider> {
+        let (name, _) = Self::resolve(caller, runtime)?;
         self.provider(&name)
     }
 
-    /// Where Ollama serves `reader` from when it reads as Ollama: [`OLLAMA`] for a model stored on
-    /// this machine, [`OLLAMA_CLOUD`] for one served from a cloud. `None` for any other reader.
-    pub fn ollama_via(reader: &Reader, runtime: &LocalRuntime) -> Option<&'static str> {
-        let (name, _) = Self::resolve(reader, runtime)?;
+    /// Where Ollama serves `caller` from when it reads as Ollama: [`OLLAMA`] for a model stored on
+    /// this machine, [`OLLAMA_CLOUD`] for one served from a cloud. `None` for any other caller.
+    pub fn ollama_via(caller: &Caller, runtime: &LocalRuntime) -> Option<&'static str> {
+        let (name, _) = Self::resolve(caller, runtime)?;
         [OLLAMA, OLLAMA_CLOUD].into_iter().find(|n| *n == name)
     }
 
-    /// The provider a model reader reads as, with why when that is not the one it named.
-    fn resolve(reader: &Reader, runtime: &LocalRuntime) -> Option<(String, String)> {
-        let Reader::Model { provider, model } = reader else {
+    /// The provider a model caller reads as, with why when that is not the one it named.
+    fn resolve(caller: &Caller, runtime: &LocalRuntime) -> Option<(String, String)> {
+        let Caller::Model { provider, model } = caller else {
             return None;
         };
         let provider = provider
@@ -561,8 +590,8 @@ mod tests {
         assert!(t.warnings()[0].contains("local"), "{:?}", t.warnings());
     }
 
-    fn model(provider: Option<&str>, model: Option<&str>) -> Reader {
-        Reader::model(provider, model)
+    fn model(provider: Option<&str>, model: Option<&str>) -> Caller {
+        Caller::model(provider, model)
     }
 
     fn refused(access: Access) -> String {
@@ -573,22 +602,22 @@ mod tests {
     }
 
     #[test]
-    fn on_a_spoke_no_reader_may_read() {
+    fn on_a_linked_machine_no_caller_may_read() {
         let c = Config {
-            spoke: Some(crate::config::Spoke {
+            linked: Some(crate::config::LinkedMachine {
                 machine: "nas".into(),
             }),
             ..Config::default()
         };
         let t = Trust::new(&c);
         let rt = FakeRuntime::not_installed().runtime();
-        for reader in [
-            Reader::Owner,
-            Reader::Distill,
+        for caller in [
+            Caller::Owner,
+            Caller::Distill,
             model(Some("ollama"), Some("m")),
         ] {
-            let why = refused(t.check(&reader, &rt));
-            assert!(why.contains("spoke \"nas\""), "{why}");
+            let why = refused(t.check(&caller, &rt));
+            assert!(why.contains("linked machine \"nas\""), "{why}");
         }
     }
 
@@ -596,8 +625,8 @@ mod tests {
     fn the_owner_and_distill_itself_may_read() {
         let t = Trust::new(&Config::default());
         let rt = FakeRuntime::not_installed().runtime();
-        assert_eq!(t.check(&Reader::Owner, &rt), Access::Allowed);
-        assert_eq!(t.check(&Reader::Distill, &rt), Access::Allowed);
+        assert_eq!(t.check(&Caller::Owner, &rt), Access::Allowed);
+        assert_eq!(t.check(&Caller::Distill, &rt), Access::Allowed);
     }
 
     #[test]
@@ -825,7 +854,7 @@ mod tests {
             t.check(&model(Some("Ollama"), Some("big:cloud")), &rt),
             Access::Refused(_)
         ));
-        let blank_model = Reader::Model {
+        let blank_model = Caller::Model {
             provider: Some("ollama".into()),
             model: Some(" ".into()),
         };
@@ -834,5 +863,32 @@ mod tests {
         assert!(err.contains("built in"), "{err}");
         set_trusted(&mut c, "EXAMPLE-CLOUD", false).unwrap();
         assert!(!Trust::new(&c).provider("example-cloud").unwrap().trusted);
+    }
+
+    #[test]
+    fn caller_serializes_as_caller_and_deserializes_legacy_reader() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Wrap {
+            #[serde(flatten)]
+            caller: Caller,
+            n: u32,
+        }
+        let w = Wrap {
+            caller: Caller::model(Some("anthropic"), Some("claude")),
+            n: 1,
+        };
+        let json = serde_json::to_string(&w).unwrap();
+        assert!(json.contains("\"caller\":\"model\""), "{json}");
+        assert_eq!(serde_json::from_str::<Wrap>(&json).unwrap(), w);
+        let legacy = r#"{"reader":"model","provider":"anthropic","model":"claude","n":1}"#;
+        assert_eq!(serde_json::from_str::<Wrap>(legacy).unwrap(), w);
+        let legacy_owner = r#"{"reader":"owner","n":2}"#;
+        assert_eq!(
+            serde_json::from_str::<Wrap>(legacy_owner).unwrap(),
+            Wrap {
+                caller: Caller::Owner,
+                n: 2
+            }
+        );
     }
 }

@@ -29,12 +29,12 @@ fn home_with_sessions(said: &[&str]) -> (tempfile::TempDir, Home) {
         )
         .unwrap();
     }
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     (dir, home)
 }
 
-fn facts(home: &Home, id: &str) -> SessionMeta {
-    normalize::read_session_list(home)
+fn facts(home: &Home, id: &str) -> SessionFacts {
+    parse::read_session_list(home)
         .unwrap()
         .into_iter()
         .find(|m| m.session_id == id)
@@ -52,7 +52,7 @@ fn findings_place_each_secret_and_never_hold_its_value() {
     let s0 = facts(&home, "s0");
     let f = load(&home, &s0).unwrap();
     assert_eq!(f.session, "claude-code/s0");
-    let events = normalize::read_events(&home, &s0).unwrap();
+    let events = parse::read_events(&home, &s0).unwrap();
     let mut seen = Vec::new();
     for x in &f.findings {
         let e = events.iter().find(|e| e.seq == x.event).unwrap();
@@ -101,7 +101,7 @@ fn findings_place_each_secret_and_never_hold_its_value() {
     let stored: serde_json::Value = serde_json::from_str(&file).unwrap();
     assert_eq!(stored["made_from"]["detector"], DETECTOR_VERSION);
     assert_eq!(stored["made_from"]["capture_hash"], s0.raw.sha256);
-    assert_eq!(stored["made_from"]["parser"], s0.normalizer.version);
+    assert_eq!(stored["made_from"]["parser"], s0.parser.version);
     assert_eq!(stored["findings"][0]["field"], "text");
     assert_eq!(stored["findings"][1]["field"], "input");
     assert_eq!(stored["findings"][1]["path"], serde_json::json!([0]));
@@ -259,7 +259,7 @@ fn personal_details_are_stored_beside_the_secrets_with_their_own_kinds() {
 
     let s0 = facts(&home, "s0");
     let f = load(&home, &s0).unwrap();
-    let text = normalize::read_events(&home, &s0).unwrap()[0]
+    let text = parse::read_events(&home, &s0).unwrap()[0]
         .text
         .clone()
         .unwrap();

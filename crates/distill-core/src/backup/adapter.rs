@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::store::{Store, object_name};
+use super::storage::{Store, object_name};
 use crate::config::BackupTarget;
 use crate::util::private_file;
 

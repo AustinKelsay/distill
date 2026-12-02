@@ -26,7 +26,7 @@
 //! words found in one session each, nearly the whole index, and nobody searches for them.
 
 pub mod segment;
-pub mod vectors;
+pub mod semantic;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -40,8 +40,8 @@ use crate::cards::{self, Card};
 use crate::config::Config;
 use crate::findings::{BuiltFrom, Findings, FingerprintKey};
 use crate::home::Home;
-use crate::model::{Event, SessionMeta};
-use crate::normalize;
+use crate::model::{Event, SessionFacts};
+use crate::parse;
 use crate::read;
 use crate::util::{count, write_atomic};
 use segment::{Posting, Segment, Writer};
@@ -121,7 +121,7 @@ pub struct MadeFrom {
 }
 
 impl MadeFrom {
-    pub fn of(facts: &SessionMeta, findings: &Findings, card: Option<&Card>) -> Self {
+    pub fn of(facts: &SessionFacts, findings: &Findings, card: Option<&Card>) -> Self {
         Self {
             session: BuiltFrom::of(facts, findings),
             card: card.map(Card::hash),
@@ -136,7 +136,7 @@ impl MadeFrom {
         home: &Home,
         config: &Config,
         key: Option<&FingerprintKey>,
-        facts: &SessionMeta,
+        facts: &SessionFacts,
     ) -> Option<Self> {
         let key = key?;
         let f = crate::findings::load(home, facts).filter(|f| f.is_current(facts, key, config))?;
@@ -213,7 +213,7 @@ fn is_current(
     home: &Home,
     config: &Config,
     key: Option<&FingerprintKey>,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
     entry: Option<&Entry>,
     finds: &dyn Fn(&str) -> bool,
 ) -> bool {
@@ -221,7 +221,7 @@ fn is_current(
         return false;
     };
     if entry.made_from.session.capture_hash != facts.raw.source()
-        || entry.made_from.session.parser != facts.normalizer.version
+        || entry.made_from.session.parser != facts.parser.version
     {
         return false;
     }
@@ -303,7 +303,7 @@ impl Limits {
 fn build_within(home: &Home, limits: Limits) -> Result<IndexReport> {
     crate::util::create_dir_private(&home.words_dir())?;
     let _lock = home.lock("index")?;
-    let sessions = normalize::read_session_list(home)?;
+    let sessions = parse::read_session_list(home)?;
     let mut m = load(home);
     // The segments the saved manifest names, which a query may be reading. Any other segment
     // this build writes and then merges away is deleted at once.
@@ -312,7 +312,7 @@ fn build_within(home: &Home, limits: Limits) -> Result<IndexReport> {
         sessions: sessions.len() as u64,
         ..Default::default()
     };
-    let keys: BTreeSet<String> = sessions.iter().map(SessionMeta::key).collect();
+    let keys: BTreeSet<String> = sessions.iter().map(SessionFacts::key).collect();
     let before = m.entries.len();
     m.entries.retain(|k, _| keys.contains(k));
     r.removed = (before - m.entries.len()) as u64;
@@ -320,7 +320,7 @@ fn build_within(home: &Home, limits: Limits) -> Result<IndexReport> {
     let config = home.load_config().unwrap_or_default();
     let key = FingerprintKey::existing(home).ok().flatten();
     let finds = cards::finder(&config);
-    let pending: Vec<SessionMeta> = sessions
+    let pending: Vec<SessionFacts> = sessions
         .into_iter()
         .filter(|f| {
             !is_current(
@@ -424,7 +424,7 @@ impl Batch {
 
     fn add(
         &mut self,
-        facts: &SessionMeta,
+        facts: &SessionFacts,
         events: &[Event],
         card: Option<&Card>,
         made_from: MadeFrom,
@@ -557,7 +557,7 @@ fn bucket(w: &str) -> usize {
 fn write_alone(
     home: &Home,
     m: &mut Manifest,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
     events: &[Event],
     card: Option<&Card>,
     made_from: MadeFrom,
@@ -972,7 +972,7 @@ pub struct IndexProgress {
 
 /// Index progress over the session list. Changes nothing.
 pub fn progress(home: &Home) -> Result<IndexProgress> {
-    let sessions = normalize::read_session_list(home)?;
+    let sessions = parse::read_session_list(home)?;
     let m = load(home);
     let config = home.load_config().unwrap_or_default();
     let key = FingerprintKey::existing(home).ok().flatten();

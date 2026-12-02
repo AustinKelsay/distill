@@ -45,7 +45,7 @@ fn finishing_setup_writes_the_config_with_the_spec_names_and_installs_the_timer(
     config.harness_mut(Harness::Codex).enabled = false;
     config.privacy.personal_terms = vec!["Acme".into()];
     config.steward.card_model = Some("small:1b".into());
-    config.schedule.sweep_every_minutes = 30;
+    config.schedule.interval_minutes = 30;
     distill_core::trust::add(&mut config, "anthropic", true).unwrap();
 
     let cli = Path::new("/opt/distill/bin/distill");
@@ -60,7 +60,7 @@ fn finishing_setup_writes_the_config_with_the_spec_names_and_installs_the_timer(
         "[steward]",
         "card_model",
         "[schedule]",
-        "sweep_every_minutes = 30",
+        "interval_minutes = 30",
     ] {
         assert!(text.contains(name), "{name} in {text}");
     }
@@ -77,7 +77,7 @@ fn finishing_setup_writes_the_config_with_the_spec_names_and_installs_the_timer(
     }
 
     // A second finish (setup opened again later) overwrites the config and reinstalls.
-    config.schedule.sweep_every_minutes = 15;
+    config.schedule.interval_minutes = 15;
     setup::finish(&home, &config, |h, c| schedule::install(cli, h, c)).unwrap();
     assert_eq!(Config::load(&home.config_path()).unwrap(), config);
 }

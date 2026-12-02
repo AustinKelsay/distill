@@ -51,7 +51,7 @@ fn home_with(sessions: &[(&str, &str, &str)]) -> (tempfile::TempDir, Home, Confi
         .unwrap();
     }
     drop(a);
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     let mut config = Config {
         harnesses: vec![],
         ..Default::default()
@@ -86,8 +86,8 @@ fn model(reply: impl Fn(&str, &str) -> String + Send + Sync + 'static) -> FakeRu
         .replying(reply)
 }
 
-fn facts(home: &Home, id: &str) -> SessionMeta {
-    crate::normalize::find(home, None, Harness::ClaudeCode, id)
+fn facts(home: &Home, id: &str) -> SessionFacts {
+    crate::parse::find(home, None, Harness::ClaudeCode, id)
         .unwrap()
         .unwrap()
 }
@@ -112,7 +112,7 @@ fn found(home: &Home, id: &str) -> Vec<(u64, Kind, String)> {
     let Read::Events(x) = crate::read::read(
         home,
         &runtime,
-        &Reader::Owner,
+        &Caller::Owner,
         &format!("claude-code/{id}"),
         Range::default(),
     )
@@ -332,7 +332,7 @@ fn a_session_without_current_model_findings_is_still_served() {
     let runtime = FakeRuntime::stopped()
         .with_model(MODEL, Stored::Here)
         .runtime();
-    let reader = Reader::model(Some("ollama"), Some(MODEL));
+    let reader = Caller::model(Some("ollama"), Some(MODEL));
     // Pattern findings, no model findings yet.
     let read = crate::read::read(&home, &runtime, &reader, "claude-code/s1", Range::default());
     assert!(matches!(read.unwrap(), Read::Text(t) if t.contains("Jane Roe")));
@@ -360,7 +360,7 @@ fn a_session_without_current_model_findings_is_still_served() {
     )
     .unwrap();
     drop(a);
-    crate::normalize::normalize(&home, false).unwrap();
+    crate::parse::parse_all(&home, false).unwrap();
     let read = crate::read::read(&home, &runtime, &reader, "claude-code/s1", Range::default());
     assert!(matches!(read.unwrap(), Read::Text(t) if t.contains("Jane Roe")));
     assert_eq!(found(&home, "s1"), []);
@@ -381,13 +381,13 @@ fn a_session_without_current_model_findings_is_still_served() {
 }
 
 #[test]
-fn sessions_get_the_pass_newest_first_up_to_sessions_per_run_and_never_twice() {
+fn sessions_get_the_pass_newest_first_up_to_sessions_per_tick_and_never_twice() {
     let (_d, home, mut config) = home_with(&[
         ("a", "2026-11-01T10:00:00Z", "first: Jane Roe"),
         ("b", "2026-11-03T10:00:00Z", "third: Jane Roe"),
         ("c", "2026-11-02T10:00:00Z", "second: Jane Roe"),
     ]);
-    config.steward.sessions_per_run = 2;
+    config.steward.sessions_per_tick = 2;
     let fake = model(|_, _| reply(&[("person_name", "Jane Roe")]));
     let r = find(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
     assert_eq!((r.sessions, r.pending, r.written), (3, 3, 2), "{r:?}");
@@ -530,7 +530,7 @@ fn the_pass_is_the_last_step_of_the_tick_and_status_shows_its_progress() {
         (2, 0, 2)
     );
 
-    config.steward.sessions_per_run = 1;
+    config.steward.sessions_per_tick = 1;
     let fake = model(|_, prompt| {
         if prompt.starts_with(PROMPT) {
             reply(&[])
@@ -575,7 +575,7 @@ fn the_rotation_list_and_lookups_include_the_models_findings() {
     let crate::read::Answer::Served(list) = crate::read::fingerprints(
         &home,
         &runtime,
-        &Reader::Owner,
+        &Caller::Owner,
         &filter,
         Order::default(),
         Page::default(),
@@ -646,7 +646,7 @@ fn a_session_still_under_way_when_the_ticks_budget_is_over_fails_as_too_long() {
     assert_eq!(failures["claude-code/long"].attempts, 1);
 
     // Next time, the session never tried goes before the one that was too long.
-    config.steward.sessions_per_run = 1;
+    config.steward.sessions_per_tick = 1;
     let fake = model(|_, _| careful());
     let r = find(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
     assert_eq!((r.written, r.failed), (1, 0), "{r:?}");

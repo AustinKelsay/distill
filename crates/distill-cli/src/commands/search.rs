@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use distill_core::read::{self, PAGE_MAX, Page, SEARCH_DEFAULT, Searched};
 use distill_core::runtime::LocalRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 
 use super::{Ctx, FilterArgs};
 use crate::output::out;
@@ -33,7 +33,7 @@ pub struct Args {
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
-    let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
+    let reader = Caller::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
     let filter = a.filter.into_filter()?;
     if a.limit == 0 || a.limit > PAGE_MAX {
         bail!("--limit is from 1 to {PAGE_MAX}");

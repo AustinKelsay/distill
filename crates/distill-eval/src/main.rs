@@ -17,7 +17,7 @@ use distill_core::home::Home;
 use distill_core::read::{self, Filter, Page, Searched};
 use distill_core::runtime::LocalRuntime;
 use distill_core::tick::Deadline;
-use distill_core::trust::{self, Reader};
+use distill_core::trust::{self, Caller};
 
 #[derive(Parser)]
 struct Cli {
@@ -53,7 +53,7 @@ enum Command {
     },
     /// Bring the word index up to date.
     Index,
-    /// Run one model step: `cards`, `details` or `vectors`.
+    /// Run one model step: `cards`, `details` or `semantic_index` (`vectors` alias).
     Run { step: String },
     /// Search for each line of a JSONL file of `{"session": <key>, "query": <words>}`, as the
     /// owner, and print where the session ranks.
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             config.steward.card_model = Some(card_model);
             config.steward.embedding_model = Some(embedding_model);
             config.steward.detail_model = detail_model;
-            config.steward.sessions_per_run = sessions;
+            config.steward.sessions_per_tick = sessions;
             config.save(&home.config_path())?;
             println!(
                 "{} trusted; models set; {sessions} sessions a step",
@@ -111,8 +111,8 @@ fn main() -> Result<()> {
                     let r = distill_core::details::find(&home, &config, &runtime, Deadline::NONE)?;
                     (r.summary(), serde_json::to_value(&r)?, r.errors)
                 }
-                "vectors" => {
-                    let r = distill_core::index::vectors::build(
+                "semantic_index" | "vectors" => {
+                    let r = distill_core::index::semantic::build(
                         &home,
                         &config,
                         &runtime,
@@ -120,7 +120,7 @@ fn main() -> Result<()> {
                     )?;
                     (r.summary(), serde_json::to_value(&r)?, r.errors)
                 }
-                other => bail!("no step \"{other}\": cards, details or vectors"),
+                other => bail!("no step \"{other}\": cards, details or semantic_index"),
             };
             println!("{summary}");
             println!("{}", counts(&report));
@@ -177,7 +177,7 @@ fn rank(home: &Home, runtime: &LocalRuntime, queries: &std::path::Path) -> Resul
         let found = match read::search(
             home,
             runtime,
-            &Reader::Owner,
+            &Caller::Owner,
             query,
             &Filter::default(),
             page,

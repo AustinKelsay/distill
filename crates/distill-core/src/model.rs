@@ -19,7 +19,7 @@ pub enum EventKind {
     ToolResult,
 }
 
-/// Per-turn token usage recorded by a harness. Fields are omitted when not recorded.
+/// Per-response token usage recorded by a harness. Fields are omitted when not recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +71,7 @@ pub struct Event {
     /// `end_turn`, `tool_use`, `max_tokens`, `aborted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
-    /// Per-turn token usage when the harness records it.
+    /// Per-response token usage when the harness records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
 }
@@ -226,19 +226,20 @@ pub struct Producer {
     pub version: u32,
 }
 
-/// Session facts: what DISTILL records about a session without holding any of its text. Written
-/// to `meta.json` and the session list, both rebuilt from the raw archive.
+/// Session facts: structured properties extracted for a session outside its events. Written
+/// to `facts.json` and the session list, both rebuilt from the raw archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionMeta {
-    /// The spoke the session was captured on (ADR 0010); none for this home's own sessions.
+pub struct SessionFacts {
+    /// The linked machine the session was captured on (ADR 0010); none for this primary
+    /// machine's own sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     #[serde(alias = "source")]
     pub harness: Harness,
     pub session_id: String,
     /// The project: the folder the session worked in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
+    #[serde(default, alias = "cwd", skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
     #[serde(default)]
@@ -259,14 +260,15 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     pub raw: RawRef,
-    pub normalizer: Producer,
+    #[serde(alias = "normalizer")]
+    pub parser: Producer,
     /// The mark on sessions the previous build's steward ran (they worked inside the home).
     /// Kept, get no card, and are left out of search unless asked for.
     #[serde(default)]
     pub steward: bool,
     /// A copy of a session DISTILL also captures from the harness's own files (a T3 Code
     /// thread run on Codex, say). Counted as a duplicate only while its original is in the
-    /// archive ([`SessionMeta::is_duplicate`]).
+    /// archive ([`SessionFacts::is_duplicate`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror: bool,
     /// The harnesses holding the originals of a mirror. Empty on facts written before this was
@@ -282,7 +284,7 @@ pub struct SessionMeta {
     pub mirror_unresolved: Vec<Harness>,
 }
 
-impl SessionMeta {
+impl SessionFacts {
     /// `<harness>/<id>`, or `<machine>:<harness>/<id>` for a spoke's session (ADR 0010).
     pub fn key(&self) -> String {
         match &self.machine {
@@ -356,7 +358,7 @@ fn ts(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(s).ok()
 }
 
-/// The sessions in a session list that are not mirrors, for [`SessionMeta::is_duplicate`]. Only a
+/// The sessions in a session list that are not mirrors, for [`SessionFacts::is_duplicate`]. Only a
 /// harness's own sessions count: a mirror is never taken as proof for another mirror, since it
 /// may hold less (or more) than the session it copies. When the original is gone, two copies of
 /// it both stay.
@@ -369,7 +371,7 @@ pub struct Originals {
 }
 
 impl Originals {
-    pub fn of(metas: &[SessionMeta]) -> Self {
+    pub fn of(metas: &[SessionFacts]) -> Self {
         let mut o = Originals::default();
         for m in metas.iter().filter(|m| !m.mirror) {
             o.harnesses.insert((m.machine.clone(), m.harness));
@@ -406,10 +408,10 @@ pub struct Roots {
 }
 
 impl Roots {
-    pub fn of(metas: &[SessionMeta]) -> Self {
+    pub fn of(metas: &[SessionFacts]) -> Self {
         use std::collections::{HashMap, HashSet};
-        let mut by_id: HashMap<&str, Vec<&SessionMeta>> = HashMap::new();
-        let mut by_key: HashMap<String, &SessionMeta> = HashMap::with_capacity(metas.len());
+        let mut by_id: HashMap<&str, Vec<&SessionFacts>> = HashMap::new();
+        let mut by_key: HashMap<String, &SessionFacts> = HashMap::with_capacity(metas.len());
         for m in metas {
             by_id.entry(m.session_id.as_str()).or_default().push(m);
             by_key.insert(m.key(), m);
@@ -447,8 +449,8 @@ impl Roots {
                     .then(|| named.to_string());
             }
             let db = format!("db-{named}");
-            let here = |id: &str| -> Option<Vec<&SessionMeta>> {
-                let found: Vec<&SessionMeta> = by_id
+            let here = |id: &str| -> Option<Vec<&SessionFacts>> {
+                let found: Vec<&SessionFacts> = by_id
                     .get(id)?
                     .iter()
                     .copied()
@@ -775,7 +777,7 @@ impl Roots {
 #[derive(Debug, Clone, Default)]
 pub struct Parsed {
     pub session_id: Option<String>,
-    pub cwd: Option<String>,
+    pub project: Option<String>,
     pub git_branch: Option<String>,
     pub models: Vec<String>,
     pub harness_version: Option<String>,
@@ -868,7 +870,7 @@ impl Parsed {
 mod tests {
     use super::*;
 
-    fn mirror(of: &str) -> SessionMeta {
+    fn mirror(of: &str) -> SessionFacts {
         serde_json::from_str(&format!(
             r#"{{"harness":"t3code","session_id":"t1","models":[],"counts":{{"events":0,"user":0,"assistant":0,"tool_calls":0,"tool_errors":0}},
                 "raw":{{"origin":"o","sha256":"s","size":0}},"normalizer":{{"name":"t3code","version":4}},
@@ -877,7 +879,7 @@ mod tests {
         .unwrap()
     }
 
-    fn session(harness: &str, id: &str, extra: &str) -> SessionMeta {
+    fn session(harness: &str, id: &str, extra: &str) -> SessionFacts {
         serde_json::from_str(&format!(
             r#"{{"harness":"{harness}","session_id":"{id}","models":[],"counts":{{"events":0,"user":0,"assistant":0,"tool_calls":0,"tool_errors":0}},
                 "raw":{{"origin":"o","sha256":"s","size":0}},"normalizer":{{"name":"x","version":1}}{extra}}}"#
@@ -1185,7 +1187,7 @@ mod tests {
 
     #[test]
     fn session_trees_order_descendants_scope_machines_and_guard_cycles_and_orphans() {
-        let with_start = |mut m: SessionMeta, ts: Option<&str>| {
+        let with_start = |mut m: SessionFacts, ts: Option<&str>| {
             m.started_at = ts.map(str::to_string);
             m
         };
@@ -1324,7 +1326,7 @@ mod tests {
 
     #[test]
     fn duplicate_mirror_rehoming_instant_sort_visible_promotion_and_cycle_tails() {
-        let with_start = |mut m: SessionMeta, ts: Option<&str>| {
+        let with_start = |mut m: SessionFacts, ts: Option<&str>| {
             m.started_at = ts.map(str::to_string);
             m
         };
@@ -1419,7 +1421,7 @@ mod tests {
         ];
         let originals = Originals::of(&metas);
         let roots = Roots::of(&metas);
-        let by_key: std::collections::HashMap<String, &SessionMeta> =
+        let by_key: std::collections::HashMap<String, &SessionFacts> =
             metas.iter().map(|m| (m.key(), m)).collect();
         let default_visible = |k: &str| {
             by_key
@@ -1496,7 +1498,7 @@ mod tests {
         );
         let eq_metas = vec![eq_root, eq_a, eq_z, mid_stew, promoted_late, direct_early];
         let eq_roots = Roots::of(&eq_metas);
-        let eq_by_key: std::collections::HashMap<String, &SessionMeta> =
+        let eq_by_key: std::collections::HashMap<String, &SessionFacts> =
             eq_metas.iter().map(|m| (m.key(), m)).collect();
         assert_eq!(
             eq_roots.descendants_matching("claude-code/eq-root", |k| eq_by_key
@@ -1536,7 +1538,7 @@ mod tests {
         let p_metas = vec![p_codex, p_claude, p_mirror, p_cx_kid, p_cl_kid];
         let p_orig = Originals::of(&p_metas);
         let p_roots = Roots::of(&p_metas);
-        let p_by_key: std::collections::HashMap<String, &SessionMeta> =
+        let p_by_key: std::collections::HashMap<String, &SessionFacts> =
             p_metas.iter().map(|m| (m.key(), m)).collect();
         let p_vis = |k: &str| p_by_key.get(k).is_some_and(|m| !m.is_duplicate(&p_orig));
         assert_eq!(

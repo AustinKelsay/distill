@@ -12,7 +12,7 @@ use distill_core::archive::Archive;
 use distill_core::exposure::{self, Outcome, Rule};
 use distill_core::reveal::Filed;
 use distill_core::runtime::{FakeRuntime, Stored};
-use distill_core::trust::{self, Reader};
+use distill_core::trust::{self, Caller};
 use distill_core::{Harness, Home};
 use serde_json::Value;
 
@@ -52,7 +52,7 @@ fn every_file_the_model_steps_and_a_reveal_write_is_owner_only() {
             session.as_bytes(),
         )
         .unwrap();
-    distill_core::normalize::normalize(&home, false).unwrap();
+    distill_core::parse::parse_all(&home, false).unwrap();
     let mut config = home.load_config().unwrap_or_default();
     distill_core::findings::scan_all(&home, &config).unwrap();
     owner_only("scan");
@@ -107,15 +107,15 @@ fn every_file_the_model_steps_and_a_reveal_write_is_owner_only() {
     assert_eq!(r.found, 1, "{r:?}");
     owner_only("details");
     distill_core::index::build(&home).unwrap();
-    distill_core::index::vectors::build(
+    distill_core::index::semantic::build(
         &home,
         &config,
         &model(card).runtime(),
         distill_core::tick::Deadline::NONE,
     )
     .unwrap();
-    assert!(home.vectors_path().exists());
-    owner_only("the index and vectors");
+    assert!(home.semantic_index_path().exists());
+    owner_only("the word index and semantic index");
 
     // A reveal, requested, approved and collected.
     let findings: Value = serde_json::from_str(
@@ -131,12 +131,12 @@ fn every_file_the_model_steps_and_a_reveal_write_is_owner_only() {
         .as_str()
         .unwrap()[..8]
         .to_string();
-    let reader = Reader::model(Some("example-cloud"), Some("m"));
+    let caller = Caller::model(Some("example-cloud"), Some("m"));
     let stopped = FakeRuntime::stopped().runtime();
     let filed = match distill_core::reveal::request(
         &home,
         &stopped,
-        &reader,
+        &caller,
         "claude-code/s1",
         &[fingerprint],
         "rotate it",
@@ -149,14 +149,14 @@ fn every_file_the_model_steps_and_a_reveal_write_is_owner_only() {
     owner_only("a reveal request");
     distill_core::reveal::approve(&home, &filed.id).unwrap();
     owner_only("approving it");
-    distill_core::reveal::collect(&home, &stopped, &reader, &filed.id).unwrap();
+    distill_core::reveal::collect(&home, &stopped, &caller, &filed.id).unwrap();
     let config = home.load_config().unwrap();
     distill_core::tags::tag_session(&home, &config, "claude-code/s1", &["ops".into()], &[])
         .unwrap();
 
     for made in [
         home.card_path(None, Harness::ClaudeCode, "s1"),
-        home.vectors_path(),
+        home.semantic_index_path(),
         home.card_failures_path(),
         home.detail_failures_path(),
         home.reveal_path(&filed.id),

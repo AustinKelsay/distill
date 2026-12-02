@@ -12,7 +12,7 @@ use crate::archive::{Archive, CaptureKind, copy_sqlite};
 use crate::config::Config;
 use crate::harness::{self, Candidate, Harness};
 use crate::home::Home;
-use crate::normalize::{goose, hermes, opencode, t3code};
+use crate::parse::{goose, hermes, opencode, t3code};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SweepReport {
@@ -370,10 +370,10 @@ mod tests {
         let r = sweep(&home, &config, None).unwrap();
         assert_eq!(r.new, 3, "{r:?}"); // s1.jsonl, out.txt, the .zst; not the lock file
         assert_eq!(r.excluded, 2, "{r:?}");
-        let n = crate::normalize::normalize(&home, false).unwrap();
+        let n = crate::parse::parse_all(&home, false).unwrap();
         assert_eq!(n.sidecars, 1, "{n:?}");
-        assert_eq!(n.normalized, 2, "{n:?}");
-        let meta = crate::normalize::find(&home, None, Harness::Codex, "z1")
+        assert_eq!(n.parsed, 2, "{n:?}");
+        let meta = crate::parse::find(&home, None, Harness::Codex, "z1")
             .unwrap()
             .unwrap();
         assert_eq!(meta.counts.user, 1);
@@ -433,7 +433,7 @@ mod tests {
         c.enabled = true;
         c.roots = vec![codex.clone()];
         sweep(&home, &config, None).unwrap();
-        crate::normalize::normalize(&home, false).unwrap();
+        crate::parse::parse_all(&home, false).unwrap();
         std::fs::remove_file(codex.join("rollout-c1.jsonl")).unwrap();
         std::fs::write(
             codex.join("rollout-c1.jsonl.zst"),
@@ -441,7 +441,7 @@ mod tests {
         )
         .unwrap();
         sweep(&home, &config, None).unwrap();
-        let n = crate::normalize::normalize(&home, false).unwrap();
+        let n = crate::parse::parse_all(&home, false).unwrap();
         assert_eq!(n.sessions, 1, "{n:?}");
     }
 
@@ -476,7 +476,7 @@ mod tests {
         c.enabled = true;
         c.roots = vec![root.join("codex")];
         sweep(&home, &config, None).unwrap();
-        crate::normalize::normalize(&home, false).unwrap();
+        crate::parse::parse_all(&home, false).unwrap();
         // No sleep: both captures land in the same second, so order must come from the manifest.
         let old_bytes = std::fs::read(live.join("rollout-c1.jsonl")).unwrap();
         std::fs::remove_file(live.join("rollout-c1.jsonl")).unwrap();
@@ -489,9 +489,9 @@ mod tests {
         sweep(&home, &config, None).unwrap();
         let check = |label: &str| {
             for force in [false, true] {
-                let n = crate::normalize::normalize(&home, force).unwrap();
+                let n = crate::parse::parse_all(&home, force).unwrap();
                 assert_eq!(n.sessions, 1, "{label}: {n:?}");
-                let meta = crate::normalize::find(&home, None, Harness::Codex, "c1")
+                let meta = crate::parse::find(&home, None, Harness::Codex, "c1")
                     .unwrap()
                     .unwrap();
                 assert_eq!(
@@ -540,8 +540,8 @@ mod tests {
         ar.put(Harness::Codex, a, "4", session(1).as_bytes())
             .unwrap(); // A: X again
         for force in [false, true] {
-            crate::normalize::normalize(&home, force).unwrap();
-            let meta = crate::normalize::find(&home, None, Harness::Codex, "c1")
+            crate::parse::parse_all(&home, force).unwrap();
+            let meta = crate::parse::find(&home, None, Harness::Codex, "c1")
                 .unwrap()
                 .unwrap();
             assert_eq!(meta.counts.user, 3, "force={force}");
@@ -560,26 +560,27 @@ mod tests {
         ar.put(Harness::Codex, a, "1", body.as_bytes()).unwrap();
         ar.put(Harness::Codex, b, "2", body.as_bytes()).unwrap();
         // What an earlier version left: `a` as c1 and `b` as a suffixed copy.
-        crate::normalize::normalize(&home, false).unwrap();
+        crate::parse::parse_all(&home, false).unwrap();
         let suffixed = format!("c1-{}", &crate::util::sha256_hex(b.as_bytes())[..8]);
         let src = home.session_dir(None, Harness::Codex, "c1");
         let dst = home.session_dir(None, Harness::Codex, &suffixed);
         std::fs::create_dir_all(&dst).unwrap();
-        let mut meta: crate::model::SessionMeta =
-            serde_json::from_str(&std::fs::read_to_string(src.join("meta.json")).unwrap()).unwrap();
-        meta.session_id = suffixed.clone();
-        meta.raw.origin = b.to_string();
-        crate::util::write_json_pretty(&dst.join("meta.json"), &meta).unwrap();
+        let mut facts: crate::model::SessionFacts =
+            serde_json::from_str(&std::fs::read_to_string(src.join("facts.json")).unwrap())
+                .unwrap();
+        facts.session_id = suffixed.clone();
+        facts.raw.origin = b.to_string();
+        crate::util::write_json_pretty(&dst.join("facts.json"), &facts).unwrap();
         std::fs::copy(src.join("events.jsonl"), dst.join("events.jsonl")).unwrap();
-        let state_path = home.state_dir().join("normalize.json");
+        let state_path = home.state_dir().join("parse.json");
         let mut state: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
         state[b]["session"] = serde_json::Value::String(suffixed.clone());
         crate::util::write_json_pretty(&state_path, &state).unwrap();
-        crate::normalize::rebuild_session_list(&home).unwrap();
-        assert_eq!(crate::normalize::read_session_list(&home).unwrap().len(), 2);
+        crate::parse::rebuild_session_list(&home).unwrap();
+        assert_eq!(crate::parse::read_session_list(&home).unwrap().len(), 2);
 
-        let n = crate::normalize::normalize(&home, false).unwrap();
+        let n = crate::parse::parse_all(&home, false).unwrap();
         assert_eq!(n.sessions, 1, "{n:?}");
         assert!(!dst.exists(), "the suffixed copy is gone");
     }
@@ -606,7 +607,7 @@ mod tests {
         c.enabled = true;
         c.roots = vec![root.join("claude/projects")];
         sweep(&home, &config, None).unwrap();
-        let n = crate::normalize::normalize(&home, false).unwrap();
+        let n = crate::parse::parse_all(&home, false).unwrap();
         assert_eq!(n.sessions, 2, "{n:?}");
     }
 

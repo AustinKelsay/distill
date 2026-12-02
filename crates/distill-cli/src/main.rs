@@ -1,7 +1,8 @@
 //! `distill`: the command line. Each command is its own module under `commands/` and holds no
 //! logic of its own; the work is in distill-core. Only `list`, `read`, `search`, `tags` and
 //! `reveal collect` print session text or secret values, and only through the read path; and
-//! `export`, on a spoke, writes its captures for the hub's pull (ADR 0010).
+//! `export`, on a linked machine, writes its capture export for the primary machine's pull
+//! (ADR 0010).
 
 mod commands;
 mod output;
@@ -42,50 +43,50 @@ enum Cmd {
     Sweep(sweep::Args),
     /// Check every capture in the raw archive against its hash
     Verify(verify::Args),
-    /// On a hub: take each spoke's new captures over SSH
+    /// On a primary machine: pull each linked machine's new captures over SSH
     Pull(pull::Args),
-    /// On a spoke: write its captures after a point, for the hub's pull (run by the hub over SSH)
+    /// On a linked machine: write its capture export after a point, for the primary machine's pull
     Export(export::Args),
     /// Turn captures into events and session facts
     Parse(parse::Args),
     /// Scan every session whose findings are missing or out of date for secrets and personal details
     Scan(scan::Args),
-    /// Findings by fingerprint: the rotation list, or where one fingerprint appears
+    /// Findings by fingerprint: exposed secrets, or where one fingerprint appears
     Findings(findings::Args),
-    /// What the timer runs: every step of a tick, in order
+    /// What the schedule runs: every step of a tick, in order
     Tick(tick::Args),
-    /// Sessions, capture health and format drift per harness, the last sweep, scan and index progress
+    /// Sessions, capture health and format mismatch per harness, the last sweep, scan and index progress
     Status(status::Args),
     /// The run log
     Runs(runs::Args),
     /// Providers, which are local and which are trusted, and the local runtime's models
     Providers(providers::Args),
-    /// Encrypted backups to the `[[backup]]` targets: make the key, back up now, or check them
+    /// Encrypted backups to the `[[backup]]` targets: make the backup key, back up now, or check them
     Backup(backup::Args),
     /// Bring a backup back into an empty home, with its backup key
     Restore(restore::Args),
-    /// List sessions matching filters, newest first, as a model at a named provider
+    /// List sessions matching filters, newest first, as a model caller at a named provider
     List(list::Args),
-    /// Read one or more sessions' events as a model at a named provider
+    /// Read one or more sessions' events as a model caller at a named provider
     Read(read::Args),
-    /// The read log: who read which session, and what they got
+    /// The read log: which caller read which session, and what it got
     Reads(reads::Args),
-    /// Search sessions by words and by meaning as a model at a named provider
+    /// Search sessions by words and by meaning as a model caller at a named provider
     Search(search::Args),
-    /// The tags on the sessions' cards, with how many sessions carry each, as a model at a named
-    /// provider
+    /// The tags on the sessions' cards, with how many sessions carry each, as a model caller at a
+    /// named provider
     Tags(tags::Args),
     /// Add tags to a session or hide tags on it, as its owner
     Tag(tag::Args),
-    /// Ask for a secret's value as a model, and collect it once the owner approves in the GUI
+    /// Ask for a secret's value as a model caller, and collect it once the owner approves in the app
     Reveal(reveal::Args),
-    /// The timer that runs `distill tick`
+    /// The schedule that runs `distill tick`
     Schedule(schedule::Args),
-    /// Whether DISTILL is no more exposed than the harness folders: file modes, the fingerprint
-    /// key, synced folders and network listeners
+    /// Exposure check: file modes, the fingerprint key, synced folders and network listeners
     Exposure(exposure::Args),
-    /// Open the DISTILL window
-    Gui(gui::Args),
+    /// Open the DISTILL app
+    #[command(alias = "gui")]
+    App(app::Args),
 }
 
 fn main() -> ExitCode {
@@ -129,6 +130,6 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Reveal(a) => reveal::run(&ctx, a),
         Cmd::Schedule(a) => schedule::run(&ctx, a),
         Cmd::Exposure(a) => exposure::run(&ctx, a),
-        Cmd::Gui(a) => gui::run(&ctx, a),
+        Cmd::App(a) => app::run(&ctx, a),
     }
 }

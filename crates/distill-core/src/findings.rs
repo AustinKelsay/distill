@@ -28,8 +28,8 @@ use sha2::Sha256;
 use crate::config::Config;
 use crate::detect::{self, Class, DETECTOR_VERSION, Detector, Kind, Owner};
 use crate::home::{self, Home};
-use crate::model::{Event, SessionMeta};
-use crate::normalize;
+use crate::model::{Event, SessionFacts};
+use crate::parse;
 use crate::util::{create_dir_private, private_file, set_private, sync_dir, write_json_pretty};
 
 /// A keyed hash of a finding's value: the same wherever that value appears, and the value cannot
@@ -217,11 +217,11 @@ pub struct MadeFrom {
 
 impl MadeFrom {
     /// What findings for `facts` would be made from now, with `config`.
-    pub fn current(facts: &SessionMeta, key: &FingerprintKey, config: &Config) -> Self {
+    pub fn current(facts: &SessionFacts, key: &FingerprintKey, config: &Config) -> Self {
         Self {
             detector: DETECTOR_VERSION,
             capture_hash: facts.raw.source(),
-            parser: facts.normalizer.version,
+            parser: facts.parser.version,
             key: key.id(),
             personal_terms: personal_terms_hash(&owner(config)),
         }
@@ -353,11 +353,11 @@ pub struct BuiltFrom {
 
 impl BuiltFrom {
     /// What something built now from `facts`'s events, served with `findings`, is built from.
-    pub fn of(facts: &SessionMeta, findings: &Findings) -> Self {
+    pub fn of(facts: &SessionFacts, findings: &Findings) -> Self {
         let secrets: Vec<_> = findings.findings.iter().filter(|f| f.is_secret()).collect();
         Self {
             capture_hash: facts.raw.source(),
-            parser: facts.normalizer.version,
+            parser: facts.parser.version,
             secrets: crate::util::sha256_hex(&serde_json::to_vec(&secrets).unwrap_or_default()),
         }
     }
@@ -389,7 +389,7 @@ pub fn find_in_fields<'a>(
 
 /// Record `card` as the findings of the session's card, keeping its other findings. The
 /// session's findings must be stored already.
-pub(crate) fn set_card(home: &Home, facts: &SessionMeta, card: CardFindings) -> Result<()> {
+pub(crate) fn set_card(home: &Home, facts: &SessionFacts, card: CardFindings) -> Result<()> {
     let _lock = home.lock_findings(facts.harness, &facts.session_id)?;
     let mut f = load(home, facts).with_context(|| format!("{} has no findings", facts.key()))?;
     f.card = Some(card);
@@ -416,7 +416,7 @@ impl Findings {
     /// Whether these findings are current for `facts` with `key` and `config`. Only the pattern
     /// scan's count here: a missing or out-of-date model section never holds up a default read,
     /// while opt-in `--require-detail-scan` checks [`model_details_current`](Self::model_details_current).
-    pub fn is_current(&self, facts: &SessionMeta, key: &FingerprintKey, config: &Config) -> bool {
+    pub fn is_current(&self, facts: &SessionFacts, key: &FingerprintKey, config: &Config) -> bool {
         self.session == facts.key()
             && self.made_from == MadeFrom::current(facts, key, config)
             && self.events_sha256.is_some()
@@ -482,13 +482,13 @@ pub(crate) struct Placed {
 pub(crate) fn set_model(
     home: &Home,
     config: &Config,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
     model: &str,
     answers: &[(Kind, String)],
     expected_events_sha256: &str,
 ) -> Result<Placed> {
     let key = FingerprintKey::open(home)?;
-    let events = normalize::read_events(home, facts)?;
+    let events = parse::read_events(home, facts)?;
     if events_digest(&events) != expected_events_sha256 {
         bail!("{} changed while the model read it", facts.key());
     }
@@ -653,7 +653,7 @@ fn placed<'a>(
 
 /// A session's findings file as stored, current or not. A file that can't be read counts as
 /// missing.
-pub fn load(home: &Home, facts: &SessionMeta) -> Option<Findings> {
+pub fn load(home: &Home, facts: &SessionFacts) -> Option<Findings> {
     let text = fs::read_to_string(home.findings_path(
         facts.machine.as_deref(),
         facts.harness,
@@ -668,7 +668,7 @@ pub fn load(home: &Home, facts: &SessionMeta) -> Option<Findings> {
 pub(crate) fn current_or_scan(
     home: &Home,
     config: &Config,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
     events: &[Event],
 ) -> Result<Findings> {
     let key = FingerprintKey::open(home)?;
@@ -686,7 +686,7 @@ pub(crate) fn current_or_scan(
 fn scan(
     home: &Home,
     config: &Config,
-    facts: &SessionMeta,
+    facts: &SessionFacts,
     events: &[Event],
     key: &FingerprintKey,
     detector: &Detector,
@@ -762,14 +762,15 @@ impl ScanReport {
 
 /// Scan every session whose findings are missing or out of date with `config`, with no limit.
 pub fn scan_all(home: &Home, config: &Config) -> Result<ScanReport> {
-    // A spoke scans nothing: the hub scans what it pulls (ADR 0010).
-    if let Some(spoke) = home.spoke()? {
+    // A linked machine scans nothing: the primary machine scans what it pulls (ADR 0010).
+    if let Some(linked) = home.linked()? {
         bail!(
-            "this home is the spoke \"{}\": it only captures, and the hub scans what it pulls",
-            spoke.machine
+            "this home is the linked machine \"{}\": it only captures, and the primary machine \
+             scans what it pulls",
+            linked.machine
         );
     }
-    let sessions = normalize::read_session_list(home)?;
+    let sessions = parse::read_session_list(home)?;
     let mut r = ScanReport {
         sessions: sessions.len() as u64,
         ..Default::default()
@@ -784,7 +785,7 @@ pub fn scan_all(home: &Home, config: &Config) -> Result<ScanReport> {
             r.current += 1;
             continue;
         }
-        let scanned = normalize::read_events(home, facts)
+        let scanned = parse::read_events(home, facts)
             .and_then(|events| scan(home, config, facts, &events, &key, &detector));
         match scanned {
             Ok(f) => {
@@ -820,7 +821,7 @@ pub struct ScanProgress {
 /// With no config, or one that can't be read, the owner has no `personal_terms`.
 pub fn progress(home: &Home) -> Result<ScanProgress> {
     let config = home.load_config().unwrap_or_default();
-    let sessions = normalize::read_session_list(home)?;
+    let sessions = parse::read_session_list(home)?;
     let key = FingerprintKey::existing(home).ok().flatten();
     let mut p = ScanProgress {
         sessions: sessions.len() as u64,
@@ -842,7 +843,7 @@ pub fn progress(home: &Home) -> Result<ScanProgress> {
 /// Every stored fingerprint that starts with `prefix`, such as a placeholder's short form. Two
 /// values can share a short form, so a lookup can return more than one.
 pub fn lookup(home: &Home, prefix: &str) -> Result<BTreeSet<Fingerprint>> {
-    Ok(normalize::read_session_list(home)?
+    Ok(parse::read_session_list(home)?
         .iter()
         .filter_map(|facts| load(home, facts))
         .flat_map(|f| f.all().map(|f| f.fingerprint.clone()).collect::<Vec<_>>())

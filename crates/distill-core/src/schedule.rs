@@ -1,4 +1,4 @@
-//! The timer that runs `distill tick`: a launchd agent on macOS, a systemd user timer on Linux.
+//! The schedule that runs `distill tick`: a launchd agent on macOS, a systemd user timer on Linux.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,9 +10,9 @@ use crate::home::{Home, user_home};
 
 pub const LABEL: &str = "dev.distill.tick";
 
-/// How often the timer runs a tick, in minutes. It never runs more often than every five.
+/// How often the schedule runs a tick, in minutes. It never runs more often than every five.
 pub fn interval_minutes(config: &Config) -> u32 {
-    config.schedule.sweep_every_minutes.max(5)
+    config.schedule.interval_minutes.max(5)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -150,7 +150,7 @@ mod tests {
     fn plist_runs_tick_on_the_configured_interval() {
         let home = Home::new("/tmp/d & h");
         let mut c = Config::default();
-        c.schedule.sweep_every_minutes = 30;
+        c.schedule.interval_minutes = 30;
         let p = launchd_plist(Path::new("/usr/local/bin/distill"), &home, &c);
         assert!(p.contains("<integer>1800</integer>"));
         assert!(p.contains("<string>tick</string>"));

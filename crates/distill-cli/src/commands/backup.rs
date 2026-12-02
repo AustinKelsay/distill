@@ -51,13 +51,13 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
 
 fn init(ctx: &Ctx) -> Result<()> {
     let key = BackupKey::create(&ctx.home)?;
-    let recovery = key.recovery();
-    let recovery = distill_core::backup::expose(&recovery);
+    let key_text = key.key_text();
+    let key_text = distill_core::backup::expose(&key_text);
     out(
         ctx.json,
-        &serde_json::json!({ "backup_key": recovery }),
+        &serde_json::json!({ "backup_key": key_text }),
         || {
-            println!("Made this home's backup key:\n\n  {recovery}\n");
+            println!("Made this home's backup key:\n\n  {key_text}\n");
             println!(
                 "Keep it somewhere other than this machine (a password manager, or on paper). \
              Every backup is encrypted with it: without it, a lost disk means lost backups. \
@@ -69,13 +69,13 @@ fn init(ctx: &Ctx) -> Result<()> {
 
 fn new_key(ctx: &Ctx) -> Result<()> {
     let key = BackupKey::replace(&ctx.home)?;
-    let recovery = key.recovery();
-    let recovery = distill_core::backup::expose(&recovery);
+    let key_text = key.key_text();
+    let key_text = distill_core::backup::expose(&key_text);
     out(
         ctx.json,
-        &serde_json::json!({ "backup_key": recovery }),
+        &serde_json::json!({ "backup_key": key_text }),
         || {
-            println!("Made a new backup key for this home:\n\n  {recovery}\n");
+            println!("Made a new backup key for this home:\n\n  {key_text}\n");
             println!(
                 "Keep it somewhere other than this machine, beside the old one. Every target \
              starts over: the next backup (`distill backup run`, or the next tick) sends \
@@ -124,7 +124,7 @@ fn verify(ctx: &Ctx, only: Option<&str>, full: bool) -> Result<()> {
     let mut checks = Vec::new();
     for t in targets(ctx, only)? {
         // Never a first use: a check makes nothing at the target.
-        let check = backup::store::open(&t, false)
+        let check = backup::storage::open(&t, false)
             .and_then(|s| backup::verify(&ctx.home, &t.name, &*s, &key, full));
         checks.push(check.map_err(|e| format!("{}: {e:#}", t.name)));
     }

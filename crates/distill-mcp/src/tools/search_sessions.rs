@@ -35,7 +35,7 @@ impl Tool for SearchSessions {
              min_tool_calls, max_bytes, tool), and tree position (top_level_only). At most {PAGE_MAX} results per call \
              ({SEARCH_DEFAULT} unless asked); the first line says how many match and the offset \
              where the next page starts. Mirrors of sessions already in the archive, and \
-             sessions the previous build's steward ran, are left out unless asked for. Secrets \
+             legacy automated sessions from DISTILL v1, are left out unless asked for. Secrets \
              read as placeholders, `[secret: <kind> #<fingerprint>]`; search for a fingerprint \
              to find every session that holds the same secret. Read a result in full with \
              read_session. {ARCHIVED_DATA} The cards, openings and passages come between a notice that \
@@ -63,14 +63,14 @@ impl Tool for SearchSessions {
         match read::search(
             &server.home,
             &server.runtime,
-            &server.reader,
+            &server.caller,
             &query,
             &filter,
             page,
         ) {
             Ok(Searched::Text(text)) => Ok(text),
             Ok(Searched::Refused(why)) => Err(format!("refused: {why}")),
-            Ok(Searched::Hits(_)) => Err("this reader is not served by the MCP server".into()),
+            Ok(Searched::Hits(_)) => Err("this caller is not served by the MCP server".into()),
             Err(e) => Err(format!("the search failed: {e:#}")),
         }
     }

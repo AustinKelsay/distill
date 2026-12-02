@@ -250,7 +250,7 @@ fn with_no_embedding_model_or_no_local_runtime_search_finds_by_words_and_says_so
     assert!(!out.contains("no embedding_model is set"), "{out}");
     let st = m.ok(&["status"]);
     assert!(
-        st.contains("vectors: skipped (") && st.contains("search by meaning is off"),
+        st.contains("semantic index: skipped (") && st.contains("search by meaning is off"),
         "{st}"
     );
 }
@@ -272,15 +272,15 @@ fn search_supports_exclusion_shape_and_tool_filters() {
         + "\n";
     let m = Machine::new(&[("s1.jsonl", s1), ("s2.jsonl", s2)]);
 
-    // Parse-time shape facts are recorded in meta.json.
-    let meta: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(m.home.join("sessions/claude-code/s1/meta.json")).unwrap(),
+    // Parse-time shape facts are recorded in facts.json.
+    let facts: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(m.home.join("sessions/claude-code/s1/facts.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(meta["duration_secs"], 120);
-    assert_eq!(meta["tools"], serde_json::json!(["Bash"]));
-    assert_eq!(meta["counts"]["reasoning"], 1);
-    assert!(meta["counts"]["bytes_reasoning"].as_u64().unwrap() > 0);
+    assert_eq!(facts["duration_secs"], 120);
+    assert_eq!(facts["tools"], serde_json::json!(["Bash"]));
+    assert_eq!(facts["counts"]["reasoning"], 1);
+    assert!(facts["counts"]["bytes_reasoning"].as_u64().unwrap() > 0);
 
     let out = m.ok(&[
         "search",

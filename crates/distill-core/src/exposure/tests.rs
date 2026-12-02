@@ -157,7 +157,7 @@ fn listeners_are_read_from_lsof() {
     let out = "COMMAND      PID  USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
 distill      101 owner    9u  IPv4 0x1      0t0  TCP 127.0.0.1:52100->127.0.0.1:11434 (ESTABLISHED)
 distill-mcp  102 owner   10u  IPv4 0x2      0t0  TCP 127.0.0.1:7000 (LISTEN)
-distill-gui  103 owner   11u  IPv6 0x3      0t0  UDP *:5353
+distill-app  103 owner   11u  IPv6 0x3      0t0  UDP *:5353
 distill      104 owner   12u  IPv4 0x4      0t0  UDP 10.0.0.2:5000->10.0.0.1:53
 distillery   105 owner   13u  IPv4 0x5      0t0  TCP *:8080 (LISTEN)
 DISTILL      106 owner   14u  IPv4 0x6      0t0  TCP 127.0.0.1:7001 (LISTEN)
@@ -167,7 +167,7 @@ Distiller    107 owner   15u  IPv4 0x7      0t0  TCP *:8081 (LISTEN)
         listeners_in(out),
         vec![
             "distill-mcp (pid 102) on 127.0.0.1:7000".to_string(),
-            "distill-gui (pid 103) on *:5353".to_string(),
+            "distill-app (pid 103) on *:5353".to_string(),
             "DISTILL (pid 106) on 127.0.0.1:7001".to_string(),
         ]
     );
@@ -242,10 +242,10 @@ fn fix_tightens_every_mode_in_an_existing_home() {
 }
 
 #[test]
-fn a_spoke_has_no_fingerprint_key_because_it_never_scans() {
+fn a_linked_machine_has_no_fingerprint_key_because_it_never_scans() {
     let (_dir, user, home) = machine();
     let mut config = crate::Config::default();
-    config.spoke = Some(crate::config::Spoke {
+    config.linked = Some(crate::config::LinkedMachine {
         machine: "nas".into(),
     });
     config.save(&home.config_path()).unwrap();
@@ -254,7 +254,7 @@ fn a_spoke_has_no_fingerprint_key_because_it_never_scans() {
     assert_eq!(key.outcome, Outcome::Pass);
     assert_eq!(
         key.message,
-        "A spoke has no fingerprint key: it never scans, and the hub fingerprints what it pulls."
+        "A linked machine has no fingerprint key: it never scans, and the primary machine fingerprints what it pulls."
     );
 }
 

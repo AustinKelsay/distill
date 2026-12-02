@@ -4,7 +4,7 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use distill_core::backup::{self, BackupKey, store};
+use distill_core::backup::{self, BackupKey, storage as store};
 
 use super::Ctx;
 use crate::output::out;
@@ -23,7 +23,7 @@ pub struct Args {
     /// A file holding the backup key (default: read it from standard input, piped)
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Restore even when the target lacks blobs the manifest names, and count them
+    /// Restore even when the target lacks objects the manifest names, and count them
     #[arg(long)]
     allow_missing: bool,
 }
@@ -42,7 +42,7 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
             all
         }
     };
-    let key = BackupKey::from_recovery(&text)?;
+    let key = BackupKey::from_key_text(&text)?;
     // A restore reads a target; it never makes its folder or sets up its place.
     let target = backup::restore_target(a.folder.clone(), a.kind.as_deref(), &a.settings)?;
     let store = store::open(&target, false)?;

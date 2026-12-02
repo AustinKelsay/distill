@@ -211,7 +211,7 @@ sweep_every_minutes = 60
         "the appended turn is parsed"
     );
     let marked: Value = serde_json::from_str(
-        &fs::read_to_string(home.join("sessions/claude-code/cccc/meta.json")).unwrap(),
+        &fs::read_to_string(home.join("sessions/claude-code/cccc/facts.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(marked["steward"], true);
@@ -219,7 +219,7 @@ sweep_every_minutes = 60
     assert_eq!(list.lines().count(), 3);
     no_session_text(&["sessions/index.jsonl"], &list);
     let n = json(&user, &home, &["parse"]);
-    assert_eq!(n["normalized"], 0, "parse is idempotent: {n}");
+    assert_eq!(n["parsed"], 0, "parse is idempotent: {n}");
     human(&user, &home, &["parse", "--force"]);
 
     // Scan: every session's findings made, counts only, and a second scan finds them current.
@@ -257,7 +257,15 @@ sweep_every_minutes = 60
     assert_eq!(
         names,
         [
-            "sweep", "pull", "parse", "scan", "index", "backup", "cards", "vectors", "details"
+            "sweep",
+            "pull",
+            "parse",
+            "scan",
+            "index",
+            "backup",
+            "cards",
+            "semantic_index",
+            "details"
         ],
         "{t}"
     );
@@ -301,10 +309,10 @@ sweep_every_minutes = 60
     assert_eq!(st["cards"]["sessions"], 2, "{st}");
     assert_eq!(st["cards"]["pending"], 2, "{st}");
     assert_eq!(
-        st["vectors"]["skipped"], "no embedding_model is set",
+        st["semantic_index"]["skipped"], "no embedding_model is set",
         "{st}"
     );
-    assert_eq!(st["vectors"]["sessions"], 2, "{st}");
+    assert_eq!(st["semantic_index"]["sessions"], 2, "{st}");
     assert_eq!(st["index"]["pending"], 0, "{st}");
     assert!(st["last_sweep"].is_string(), "{st}");
     // Just swept, and no harness here deletes sessions sooner than the timer runs; only the
@@ -340,7 +348,7 @@ sweep_every_minutes = 60
             )
             && printed.contains("stayed on this machine: ")
             && printed.contains(
-                "vectors: skipped (no embedding_model is set) · 0 of 2 sessions have them"
+                "semantic index: skipped (no embedding_model is set) · 0 of 2 sessions indexed"
             ),
         "{printed}"
     );
@@ -526,7 +534,7 @@ fn status_names_a_record_type_the_parser_does_not_know() {
         .find(|h| h["harness"] == "claude-code")
         .unwrap();
     assert_eq!(c["health"], "warn", "{st}");
-    assert_eq!(c["partial_drift"], 1, "{st}");
+    assert_eq!(c["partial_format_mismatch"], 1, "{st}");
     assert_eq!(c["unknown_types"]["tool-output.v2"]["records"], 1, "{st}");
     assert!(c["unknown_types"].get("custom-title").is_none(), "{st}");
     let printed = human(&user, &home, &["status"]);

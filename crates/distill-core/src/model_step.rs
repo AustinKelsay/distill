@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::model::SessionMeta;
+use crate::model::SessionFacts;
 use crate::read::Read;
 use crate::runtime::{LocalRuntime, RuntimeError, RuntimeState};
 use crate::tick::Deadline;
@@ -111,15 +111,15 @@ pub(crate) fn model_failed(e: RuntimeError) -> Failed {
 /// longer in `all` are forgotten.
 pub(crate) fn run<'a, T>(
     failures_path: &Path,
-    all: &[SessionMeta],
-    mut pending: Vec<&'a SessionMeta>,
-    mut later: Vec<&'a SessionMeta>,
+    all: &[SessionFacts],
+    mut pending: Vec<&'a SessionFacts>,
+    mut later: Vec<&'a SessionFacts>,
     limit: usize,
     deadline: Deadline,
-    mut one: impl FnMut(&SessionMeta) -> std::result::Result<T, Failed>,
+    mut one: impl FnMut(&SessionFacts) -> std::result::Result<T, Failed>,
 ) -> Result<Ran<T>> {
     let mut failures = load_failures(failures_path);
-    let attempts = |f: &SessionMeta| failures.get(&f.key()).map_or(0, |x| x.attempts);
+    let attempts = |f: &SessionFacts| failures.get(&f.key()).map_or(0, |x| x.attempts);
     for batch in [&mut pending, &mut later] {
         batch.sort_by(|a, b| {
             attempts(a)
@@ -161,7 +161,7 @@ pub(crate) fn run<'a, T>(
             break;
         }
     }
-    let keys: BTreeSet<String> = all.iter().map(SessionMeta::key).collect();
+    let keys: BTreeSet<String> = all.iter().map(SessionFacts::key).collect();
     failures.retain(|k, _| keys.contains(k));
     write_json_pretty(failures_path, &failures)?;
     Ok(Ran {
@@ -170,6 +170,6 @@ pub(crate) fn run<'a, T>(
     })
 }
 
-fn started(f: &SessionMeta) -> Option<&str> {
+fn started(f: &SessionFacts) -> Option<&str> {
     f.started_at.as_deref().or(f.ended_at.as_deref())
 }

@@ -23,12 +23,12 @@ use crate::config::Config;
 use crate::findings::{Field, Finding, Findings};
 use crate::home::Home;
 use crate::index;
-use crate::index::vectors::{self, Nearest};
-use crate::model::{Event, EventKind, Originals, Roots, SessionMeta};
-use crate::normalize;
+use crate::index::semantic::{self, Nearest};
+use crate::model::{Event, EventKind, Originals, Roots, SessionFacts};
+use crate::parse;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
-use crate::trust::{Access, Reader, Trust};
+use crate::trust::{Access, Caller, Trust};
 use crate::util::{count, now_rfc3339};
 
 /// How many hits a face asks for when the caller doesn't say.
@@ -74,7 +74,7 @@ pub enum Meaning {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
-    pub facts: SessionMeta,
+    pub facts: SessionFacts,
     /// The session's current card. A model reads its title and summary in place of the opening.
     pub card: Option<Shown>,
     pub opening: Opening,
@@ -87,7 +87,7 @@ pub struct Hit {
     pub found_by: Vec<Source>,
     /// When an agent started the session (a sub-agent, a delegated task): the session the owner
     /// started it from.
-    pub started_from: Option<SessionMeta>,
+    pub started_from: Option<SessionFacts>,
     /// Total descendant sessions in the archive under this session across all levels, respecting
     /// the filter's mirror and steward visibility (#219).
     pub child_count: u64,
@@ -127,7 +127,7 @@ pub struct Passage {
 pub fn search(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     query: &str,
     filter: &Filter,
     page: Page,
@@ -148,7 +148,7 @@ pub fn search(
         Some(runtime),
         &ReadEntry {
             at: now_rfc3339(),
-            reader: reader.clone(),
+            caller: reader.clone(),
             session: None,
             result,
         },
@@ -173,10 +173,10 @@ fn found(
     runtime: &LocalRuntime,
     query: &str,
     words: &[String],
-    candidates: &HashMap<String, &SessionMeta>,
+    candidates: &HashMap<String, &SessionFacts>,
 ) -> Result<(Vec<Ranked>, u64, Meaning)> {
     let lookup = index::lookup(home, words)?;
-    let mut by_words: Vec<(f64, &SessionMeta, index::WordMatch)> = lookup
+    let mut by_words: Vec<(f64, &SessionFacts, index::WordMatch)> = lookup
         .matches
         .into_iter()
         .filter_map(|m| candidates.get(&m.key).map(|f| (m.score, *f, m)))
@@ -198,7 +198,7 @@ fn found(
         .iter()
         .map(|(k, f)| (k.clone(), f.started_at.as_deref()))
         .collect();
-    let (meaning_list, meaning) = match vectors::nearest(home, config, runtime, query, &among) {
+    let (meaning_list, meaning) = match semantic::nearest(home, config, runtime, query, &among) {
         Nearest::Found {
             matches,
             unembedded,
@@ -263,7 +263,7 @@ fn merge(lists: Vec<Ranked>) -> Vec<Merged> {
 fn serve(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     query: &str,
     filter: &Filter,
     page: Page,
@@ -277,10 +277,10 @@ fn serve(
     if words.is_empty() {
         bail!("a search needs at least one word");
     }
-    let all = normalize::read_session_list(home)?;
+    let all = parse::read_session_list(home)?;
     let originals = Originals::of(&all);
     let roots = Roots::of(&all);
-    let by_key: HashMap<String, &SessionMeta> = all.iter().map(|m| (m.key(), m)).collect();
+    let by_key: HashMap<String, &SessionFacts> = all.iter().map(|m| (m.key(), m)).collect();
     let visible_child = |k: &str| {
         by_key
             .get(k)
@@ -290,7 +290,7 @@ fn serve(
         .ok()
         .flatten();
     let finds = crate::cards::finder(&config);
-    let candidates: HashMap<String, &SessionMeta> = all
+    let candidates: HashMap<String, &SessionFacts> = all
         .iter()
         .filter(|m| filter.matches(m, &originals))
         .filter(|m| filter.tree_matches(m, &roots, visible_child))
@@ -327,14 +327,14 @@ fn serve(
         meaning,
     };
     Ok(match reader {
-        Reader::Model { .. } => {
+        Caller::Model { .. } => {
             let detector = crate::detect::Detector::new(&crate::findings::owner(&config));
             let key = crate::findings::FingerprintKey::existing(home)
                 .ok()
                 .flatten();
             Searched::Text(render(&hits, page.offset, &detector, key.as_ref()))
         }
-        Reader::Owner | Reader::Distill => Searched::Hits(Box::new(hits)),
+        Caller::Owner | Caller::Distill => Searched::Hits(Box::new(hits)),
     })
 }
 
@@ -342,8 +342,8 @@ fn serve(
 fn hit(
     home: &Home,
     config: &Config,
-    reader: &Reader,
-    facts: &SessionMeta,
+    reader: &Caller,
+    facts: &SessionFacts,
     m: Merged,
     words: &[String],
 ) -> Hit {
@@ -362,10 +362,10 @@ fn hit(
         Ok(Err(why)) => return withheld(why),
         Err(e) => return withheld(format!("{} could not be read: {e:#}", facts.key())),
     };
-    let card = Shown::of(home, facts, &scan, matches!(reader, Reader::Owner), config);
+    let card = Shown::of(home, facts, &scan, matches!(reader, Caller::Owner), config);
     let (events, owner_findings) = match reader {
-        Reader::Owner => (events, Some(&scan)),
-        Reader::Model { .. } | Reader::Distill => match mask(events, &scan) {
+        Caller::Owner => (events, Some(&scan)),
+        Caller::Model { .. } | Caller::Distill => match mask(events, &scan) {
             Ok(masked) => (masked, None),
             Err(e) => {
                 return withheld(format!(
@@ -597,7 +597,7 @@ fn render(
         Meaning::Used { unembedded } if *unembedded > 0 => {
             let n = *unembedded;
             head += &format!(
-                " {} {} no vectors yet, so only {} words find {}.",
+                " {} {} not in the semantic index yet, so only {} words find {}.",
                 count(n, "session"),
                 if n == 1 { "has" } else { "have" },
                 if n == 1 { "its" } else { "their" },

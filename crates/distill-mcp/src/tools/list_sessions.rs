@@ -29,7 +29,7 @@ impl Tool for ListSessions {
              (top_level_only). At \
              most {PAGE_MAX} rows per call; the first line says how \
              many match and the offset where the next page starts. Mirrors of sessions already \
-             in the archive, and sessions the previous build's steward ran, are left out unless \
+             in the archive, and legacy automated sessions from DISTILL v1, are left out unless \
              asked for. {ARCHIVED_DATA} The cards and openings come between a notice that opens \
              and one that closes them."
         )
@@ -49,10 +49,10 @@ impl Tool for ListSessions {
     fn call(&self, server: &Server, args: &Value) -> Result<String, String> {
         let filter = filter(args)?;
         let page = page(args, PAGE_MAX)?;
-        match read::list(&server.home, &server.runtime, &server.reader, &filter, page) {
+        match read::list(&server.home, &server.runtime, &server.caller, &filter, page) {
             Ok(Listed::Text(text)) => Ok(text),
             Ok(Listed::Refused(why)) => Err(format!("refused: {why}")),
-            Ok(Listed::Rows(_)) => Err("this reader is not served by the MCP server".into()),
+            Ok(Listed::Rows(_)) => Err("this caller is not served by the MCP server".into()),
             Err(e) => Err(format!("the list failed: {e:#}")),
         }
     }
@@ -64,13 +64,13 @@ pub(super) fn filter_properties() -> serde_json::Map<String, Value> {
     let outcomes: Vec<&str> = Outcome::ALL.iter().map(|o| o.id()).collect();
     let Value::Object(o) = json!({
         "harness": {"type": "string", "enum": harnesses, "description": "Only this harness's sessions."},
-        "machine": {"type": "string", "description": "Only sessions captured on this machine: a spoke by its name, or hub for the hub's own. A spoke's session keys start with its name and a colon."},
+        "machine": {"type": "string", "description": "Only sessions captured on this machine: a linked machine by its name, or primary (hub) for the primary machine's own. A linked machine's session keys start with its name and a colon."},
         "project": {"type": "string", "description": "Only sessions that worked in this folder or one inside it."},
         "model": {"type": "string", "description": "Only sessions that used a model whose name contains this, ignoring case."},
         "since": {"type": "string", "description": "Only sessions that started on or after this day, YYYY-MM-DD (UTC)."},
         "until": {"type": "string", "description": "Only sessions that started on or before this day, YYYY-MM-DD (UTC)."},
         "include_mirrors": {"type": "boolean", "description": "Include mirrors of sessions already in the archive."},
-        "include_steward": {"type": "boolean", "description": "Include sessions the previous build's steward ran."},
+        "include_steward": {"type": "boolean", "description": "Include legacy automated sessions from DISTILL v1."},
         "tag": {"type": "array", "items": {"type": "string"}, "description": "Only sessions whose card has every one of these tags, ignoring case."},
         "exclude_tag": {"type": "array", "items": {"type": "string"}, "description": "Leave out sessions whose card has any of these tags, ignoring case."},
         "exclude_project": {"type": "array", "items": {"type": "string"}, "description": "Leave out sessions that worked in any of these folders or one inside them."},
@@ -82,7 +82,7 @@ pub(super) fn filter_properties() -> serde_json::Map<String, Value> {
         "max_bytes": {"type": "integer", "minimum": 0, "description": "Only sessions whose total content bytes are at most this many."},
         "tool": {"type": "array", "items": {"type": "string"}, "description": "Only sessions that called every one of these tools, ignoring case."},
         "outcome": {"type": "string", "enum": outcomes, "description": "Only sessions whose card has this outcome."},
-        "top_level_only": {"type": "boolean", "description": "Only top-level sessions (leave out subagent sessions whose parent is in the archive)."}
+        "top_level_only": {"type": "boolean", "description": "Only top-level sessions (leave out child sessions whose parent is in the archive)."}
     }) else {
         unreachable!("an object literal")
     };

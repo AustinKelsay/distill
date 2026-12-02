@@ -1059,6 +1059,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "distill-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "distill-core",
+ "rune",
+ "rune-kit",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "distill-cli"
 version = "0.1.0"
 dependencies = [
@@ -1100,19 +1113,6 @@ dependencies = [
  "anyhow",
  "clap",
  "distill-core",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "distill-gui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "distill-core",
- "rune",
- "rune-kit",
  "serde_json",
  "tempfile",
 ]

@@ -10,7 +10,7 @@ use std::io::{BufRead, Write};
 use anyhow::{Result, bail};
 use distill_core::Home;
 use distill_core::runtime::LocalRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -21,16 +21,16 @@ pub const USAGE: &str = "usage: distill-mcp [--provider <name>] [--model <name>]
     known (default: $DISTILL_MODEL). Name a provider only if every provider used in that harness \
     is trusted.";
 
-/// The server: whose archive, the local runtime, and the one reader every call reads as.
+/// The server: whose archive, the local runtime, and the one caller every call reads as.
 pub struct Server {
     pub home: Home,
     pub runtime: LocalRuntime,
-    pub reader: Reader,
+    pub caller: Caller,
 }
 
-/// The reader named on the command line (`--provider`, `--model`, each also as `--flag=value`),
+/// The caller named on the command line (`--provider`, `--model`, each also as `--flag=value`),
 /// each falling back to `DISTILL_PROVIDER` and `DISTILL_MODEL`.
-pub fn reader_from_args(args: impl IntoIterator<Item = String>) -> Result<Reader> {
+pub fn caller_from_args(args: impl IntoIterator<Item = String>) -> Result<Caller> {
     let (mut provider, mut model) = (None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -48,7 +48,7 @@ pub fn reader_from_args(args: impl IntoIterator<Item = String>) -> Result<Reader
             None => bail!("{flag} needs a value\n{USAGE}"),
         }
     }
-    Ok(Reader::from_flags_or_env(
+    Ok(Caller::from_flags_or_env(
         provider.as_deref(),
         model.as_deref(),
     ))

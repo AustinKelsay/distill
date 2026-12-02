@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use distill_core::{Harness, normalize};
+use distill_core::{Harness, parse};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -82,7 +82,7 @@ fn a_giant_capture_is_parsed_without_holding_it_whole() {
     };
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
-    let parsed = normalize::parse_stream(Harness::Codex, "rollout-x.jsonl", source).unwrap();
+    let parsed = parse::parse_stream(Harness::Codex, "rollout-x.jsonl", source).unwrap();
     let held = PEAK.load(Relaxed) - base;
     assert_eq!(parsed.events.len(), 40);
     assert!(parsed.skipped.is_empty(), "ignored records are not counted");

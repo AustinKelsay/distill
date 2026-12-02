@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use distill_core::archive::Archive;
-use distill_core::backup::{self, BackupKey, store};
+use distill_core::backup::{self, BackupKey, storage as store};
 use distill_core::config::BackupTarget;
 use distill_core::{Config, Harness, Home};
 

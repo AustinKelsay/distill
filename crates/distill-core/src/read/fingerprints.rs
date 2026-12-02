@@ -1,6 +1,6 @@
 //! Findings by fingerprint through the read path: what sensitive values the archive holds,
 //! without any of them (issue #78). [`fingerprints`] groups the stored findings by fingerprint,
-//! secrets by default, which is the rotation list; [`where_found`] lists every session a
+//! secrets by default (exposed secrets); [`where_found`] lists every session a
 //! fingerprint, or its short form, appears in.
 //!
 //! Both answer from the stored findings and the session list alone: no session text is read and
@@ -18,11 +18,11 @@ use crate::detect::{Class, Kind};
 use crate::findings::{self, Findings, Fingerprint, FingerprintKey};
 use crate::harness::Harness;
 use crate::home::Home;
-use crate::model::{Originals, SessionMeta};
-use crate::normalize;
+use crate::model::{Originals, SessionFacts};
+use crate::parse;
 use crate::readlog::{self, ReadEntry, ReadResult};
 use crate::runtime::LocalRuntime;
-use crate::trust::{Access, Reader, Trust};
+use crate::trust::{Access, Caller, Trust};
 use crate::util::{count, now_rfc3339};
 
 /// Where one fingerprint appears.
@@ -38,9 +38,9 @@ pub struct Appearances {
 /// One session a fingerprint appears in: its facts, and the events it is in. No text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Appearance {
-    /// The session's key, `harness/id`, or `machine:harness/id` for a spoke's.
+    /// The session's key, `harness/id`, or `machine:harness/id` for a linked machine's.
     pub session: String,
-    /// The spoke it was captured on; none for the home's own.
+    /// The linked machine it was captured on; none for the primary machine's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     pub harness: Harness,
@@ -67,8 +67,8 @@ pub struct Lookup {
 pub struct FindingFilter {
     pub kinds: Kinds,
     pub harness: Option<Harness>,
-    /// Only the sessions of this machine: a spoke by its name, or [`crate::home::HUB`] for the
-    /// home's own.
+    /// Only the sessions of this machine: a linked machine by its name, or [`crate::home::PRIMARY`]
+    /// (or legacy [`crate::home::LEGACY_HUB`]) for the primary machine's own.
     pub machine: Option<String>,
     /// Sessions that started on or after this day (UTC).
     pub since: Option<NaiveDate>,
@@ -79,7 +79,7 @@ pub struct FindingFilter {
 /// Which kinds of finding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Kinds {
-    /// Every kind of secret: the rotation list.
+    /// Every kind of secret: exposed secrets.
     #[default]
     Secrets,
     PersonalDetails,
@@ -147,7 +147,7 @@ pub struct Fingerprints {
 pub fn fingerprints(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     filter: &FindingFilter,
     order: Order,
     page: Page,
@@ -329,7 +329,7 @@ fn pending_note(pending: u64) -> String {
 pub fn where_found(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     asked: &str,
 ) -> Result<Answer<Lookup>> {
     let answer = gate(home, runtime, reader, || {
@@ -356,7 +356,7 @@ pub fn where_found(
                         session: facts.key(),
                         machine: facts.machine.clone(),
                         harness: facts.harness,
-                        project: facts.cwd.clone(),
+                        project: facts.project.clone(),
                         started_at,
                         ended_at,
                         events: events.into_iter().collect(),
@@ -405,14 +405,14 @@ struct Group {
 /// The current findings of every session that has them, and how many sessions do not. Mirrors
 /// of sessions in the archive are left out: their original already counts.
 struct Stored {
-    sessions: Vec<(SessionMeta, Findings)>,
+    sessions: Vec<(SessionFacts, Findings)>,
     pending: u64,
 }
 
 /// Each session's stored findings, when they are current. Reads the session list and the findings
 /// files, never events, and scans nothing. With no fingerprint key yet, nothing is current.
 fn stored(home: &Home) -> Result<Stored> {
-    let list = normalize::read_session_list(home)?;
+    let list = parse::read_session_list(home)?;
     let originals = Originals::of(&list);
     let key = FingerprintKey::existing(home).ok().flatten();
     let config = home.load_config().unwrap_or_default();
@@ -433,7 +433,7 @@ fn stored(home: &Home) -> Result<Stored> {
 fn gate<T>(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     serve: impl FnOnce() -> Result<T>,
 ) -> Result<Answer<T>> {
     let (_, trust) = Trust::of(home);
@@ -447,7 +447,7 @@ fn gate<T>(
 fn log<T>(
     home: &Home,
     runtime: &LocalRuntime,
-    reader: &Reader,
+    reader: &Caller,
     answer: &Result<Answer<T>>,
     counts: impl Fn(&T) -> (u64, u64),
 ) -> Result<()> {
@@ -471,7 +471,7 @@ fn log<T>(
         Some(runtime),
         &ReadEntry {
             at: now_rfc3339(),
-            reader: reader.clone(),
+            caller: reader.clone(),
             session: None,
             result,
         },
@@ -479,7 +479,7 @@ fn log<T>(
 }
 
 /// When a session started and ended, each falling back to the other.
-fn times(m: &SessionMeta) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+fn times(m: &SessionFacts) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
     let parse = |t: &Option<String>| {
         t.as_deref()
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
@@ -501,7 +501,7 @@ fn latest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime
 }
 
 impl FindingFilter {
-    fn matches(&self, m: &SessionMeta) -> bool {
+    fn matches(&self, m: &SessionFacts) -> bool {
         let day = times(m).0.map(|t| t.date_naive());
         self.harness.is_none_or(|h| m.harness == h)
             && super::list::on_machine(self.machine.as_deref(), m)
@@ -594,11 +594,11 @@ mod tests {
             for (i, e) in events.iter_mut().enumerate() {
                 e.seq = i as u64;
             }
-            let facts = SessionMeta {
+            let facts = SessionFacts {
                 machine: s.machine.map(str::to_string),
                 harness: s.harness,
                 session_id: s.id.into(),
-                cwd: Some("/work/app".into()),
+                project: Some("/work/app".into()),
                 git_branch: None,
                 models: vec!["m".into()],
                 harness_version: None,
@@ -614,7 +614,7 @@ mod tests {
                     size: 1,
                     attached: Vec::new(),
                 },
-                normalizer: Producer {
+                parser: Producer {
                     name: s.harness.id().into(),
                     version: 1,
                 },
@@ -633,7 +633,7 @@ mod tests {
             }
             std::fs::create_dir_all(home.session_dir(s.machine, s.harness, s.id)).unwrap();
             std::fs::write(
-                home.meta_path(s.machine, s.harness, s.id),
+                home.facts_path(s.machine, s.harness, s.id),
                 serde_json::to_string(&facts).unwrap(),
             )
             .unwrap();
@@ -647,7 +647,7 @@ mod tests {
             )
             .unwrap();
         }
-        crate::normalize::rebuild_session_list(&home).unwrap();
+        crate::parse::rebuild_session_list(&home).unwrap();
         crate::findings::scan_all(&home, &home.load_config().unwrap_or_default()).unwrap();
         (dir, home)
     }
@@ -662,7 +662,7 @@ mod tests {
         match fingerprints(
             home,
             &local(),
-            &Reader::Owner,
+            &Caller::Owner,
             filter,
             order,
             Page::default(),
@@ -871,7 +871,7 @@ mod tests {
     }
 
     fn owner_lookup(home: &Home, asked: &str) -> Lookup {
-        match where_found(home, &local(), &Reader::Owner, asked).unwrap() {
+        match where_found(home, &local(), &Caller::Owner, asked).unwrap() {
             Answer::Served(l) => l,
             Answer::Refused(why) => panic!("refused: {why}"),
         }
@@ -975,19 +975,19 @@ mod tests {
             &[&fake(1)],
         )]);
         let (filter, page) = (FindingFilter::default(), Page::default());
-        let unknown = Reader::model(Some("unheard-of"), None);
+        let unknown = Caller::model(Some("unheard-of"), None);
         let refused =
             fingerprints(&home, &local(), &unknown, &filter, Order::Spread, page).unwrap();
         assert!(
             matches!(&refused, Answer::Refused(why) if why.contains("unheard-of")),
             "{refused:?}"
         );
-        let unnamed = Reader::model(None, None);
+        let unnamed = Caller::model(None, None);
         assert!(matches!(
             where_found(&home, &local(), &unnamed, "a").unwrap(),
             Answer::Refused(_)
         ));
-        let ollama = Reader::model(Some("ollama"), Some("small:8b"));
+        let ollama = Caller::model(Some("ollama"), Some("small:8b"));
         let Answer::Served(list) =
             fingerprints(&home, &local(), &ollama, &filter, Order::Spread, page).unwrap()
         else {
@@ -1017,7 +1017,7 @@ mod tests {
             ]
         );
         assert!(log.iter().all(|e| e.session.is_none()));
-        assert_eq!(log[0].reader, ollama);
+        assert_eq!(log[0].caller, ollama);
     }
 
     #[test]
@@ -1067,7 +1067,7 @@ mod tests {
         let page = |offset, limit| match fingerprints(
             &home,
             &local(),
-            &Reader::Owner,
+            &Caller::Owner,
             &FindingFilter::default(),
             Order::Spread,
             Page { offset, limit },

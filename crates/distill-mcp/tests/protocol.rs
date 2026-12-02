@@ -1,6 +1,6 @@
 use distill_core::Home;
 use distill_core::runtime::FakeRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 use distill_mcp::Server;
 use serde_json::{Value, json};
 
@@ -9,7 +9,7 @@ fn home() -> (tempfile::TempDir, Server) {
     let server = Server {
         home: Home::new(tmp.path().join("home")),
         runtime: FakeRuntime::not_installed().runtime(),
-        reader: Reader::model(None, None),
+        caller: Caller::model(None, None),
     };
     (tmp, server)
 }

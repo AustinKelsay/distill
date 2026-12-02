@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use anyhow::{Result, bail};
 use distill_core::read::{self, PlaceholderMode, Range, Read, StreamOptions, Streamed};
 use distill_core::runtime::LocalRuntime;
-use distill_core::trust::Reader;
+use distill_core::trust::Caller;
 
 use super::Ctx;
 use crate::output::out;
@@ -54,10 +54,10 @@ pub struct Args {
     /// Rewrite the session's project root to `<project>` and owner home prefix to `<home>` (requires `--format jsonl`)
     #[arg(long)]
     normalize_paths: bool,
-    /// Withhold sessions whose model personal-detail scan is not current (requires `--format jsonl`)
+    /// Withhold sessions whose detail scan is not current (requires `--format jsonl`)
     #[arg(long)]
     require_detail_scan: bool,
-    /// Embed descendant subagent sessions under `children` (requires `--format jsonl`)
+    /// Embed descendant child sessions under `children` (requires `--format jsonl`)
     #[arg(long)]
     with_children: bool,
     /// Read one session key per line from standard input (requires `--format jsonl`)
@@ -72,7 +72,7 @@ pub struct Args {
 }
 
 pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
-    let reader = Reader::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
+    let reader = Caller::from_flags_or_env(a.provider.as_deref(), a.model.as_deref());
     let range = Range {
         from: a.from,
         to: a.to,

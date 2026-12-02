@@ -1,4 +1,4 @@
-//! `distill findings` through the real binary against a temp home: the rotation list, a lookup
+//! `distill findings` through the real binary against a temp home: exposed secrets, a lookup
 //! by short form, and the read log. The secrets are fake, and built from pieces at run time so
 //! that no secret scanner mistakes this file for a leak. No local runtime is reachable.
 

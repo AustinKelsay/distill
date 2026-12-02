@@ -36,28 +36,28 @@ pub fn run(ctx: &Ctx, _: Args) -> Result<()> {
             human_bytes(s.index.bytes)
         );
         println!("{}", cards_line(&s.cards));
-        match &s.vectors.skipped {
+        match &s.semantic_index.skipped {
             Some(why) => println!(
-                "vectors: skipped ({why}) · {} of {} sessions have them · search by meaning is off",
-                s.vectors.current, s.vectors.sessions
+                "semantic index: skipped ({why}) · {} of {} sessions indexed · search by meaning is off",
+                s.semantic_index.current, s.semantic_index.sessions
             ),
             None => println!(
-                "vectors: {} of {} sessions current, {} waiting · {} · model {}{}",
-                s.vectors.current,
-                s.vectors.sessions,
-                s.vectors.pending,
-                human_bytes(s.vectors.bytes),
-                s.vectors.model.as_deref().unwrap_or("none"),
-                stopped(s.vectors.stopped_after)
+                "semantic index: {} of {} sessions current, {} waiting · {} · model {}{}",
+                s.semantic_index.current,
+                s.semantic_index.sessions,
+                s.semantic_index.pending,
+                human_bytes(s.semantic_index.bytes),
+                s.semantic_index.model.as_deref().unwrap_or("none"),
+                stopped(s.semantic_index.stopped_after)
             ),
         }
         match &s.details.skipped {
             Some(why) => println!(
-                "model detection: skipped ({why}) · {} of {} sessions current",
+                "detail scan: skipped ({why}) · {} of {} sessions current",
                 s.details.current, s.details.sessions
             ),
             None => println!(
-                "model detection: {} of {} sessions current, {} waiting, {} to retry · {} found · model {}{}",
+                "detail scan: {} of {} sessions current, {} waiting, {} to retry · {} found · model {}{}",
                 s.details.current,
                 s.details.sessions,
                 s.details.pending,
@@ -68,7 +68,7 @@ pub fn run(ctx: &Ctx, _: Args) -> Result<()> {
             ),
         }
         println!(
-            "reveals: {} waiting for the owner in the GUI",
+            "reveals: {} waiting for the owner in the app",
             distill_core::util::count(s.pending_reveals, "request")
         );
         for t in &s.backups {
@@ -178,9 +178,9 @@ fn left_lines(left: &distill_core::readlog::Left) -> Vec<String> {
     }
     for p in &left.places {
         let (name, f): (String, &dyn Fn(&Sent) -> String) = match p.kind {
-            PlaceKind::Reader => (p.name.clone(), &read),
+            PlaceKind::Caller => (p.name.clone(), &read),
             PlaceKind::Backup => (format!("backup {}", p.name), &ran),
-            PlaceKind::Hub => ("the hub, over ssh".into(), &exported),
+            PlaceKind::Primary => ("the primary machine, over ssh".into(), &exported),
         };
         lines.push(format!(
             "  {name}: {} · {}",

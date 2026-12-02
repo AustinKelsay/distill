@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::harness::Harness;
 use crate::util::write_atomic;
 
-/// Everything set up once, in `config.toml`. Written with the spec's names (issue #72,
-/// "Config"); a file the previous build wrote still loads: its `[[sources]]` are read as
-/// `[[harnesses]]`, its `max_sessions_per_run` as `sessions_per_run`, and its settings for removed
-/// features (the old steward's harness, model, budget and command, `redact_exports`,
-/// `enrich_every_hours`) are ignored.
+/// Everything set up once, in `config.toml`. Written with canonical names; files written by older
+/// builds still load through serde aliases (`[[sources]]` → `[[harnesses]]`,
+/// `max_sessions_per_run` / `sessions_per_run` → `sessions_per_tick`, `sweep_every_minutes` →
+/// `interval_minutes`, `vectors` → `semantic_index`, `[spoke]` → `[linked]`), and removed v1
+/// settings are ignored.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     #[serde(default, alias = "sources")]
@@ -31,18 +31,19 @@ pub struct Config {
     /// `[tags]`: the owner's tag aliases (`crate::tags`).
     #[serde(default, skip_serializing_if = "crate::tags::TagsConfig::is_empty")]
     pub tags: crate::tags::TagsConfig,
-    /// `[spoke]`: this home only captures, for the hub that pulls from it (ADR 0010).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spoke: Option<Spoke>,
-    /// `[[machines]]`: the spokes this hub pulls from (ADR 0010, `crate::machines`).
+    /// `[linked]`: this home only captures, for the primary machine that pulls from it (ADR 0010).
+    #[serde(default, alias = "spoke", skip_serializing_if = "Option::is_none")]
+    pub linked: Option<LinkedMachine>,
+    /// `[[machines]]`: the linked machines this primary machine pulls from (ADR 0010,
+    /// `crate::machines`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machines: Vec<MachineConfig>,
 }
 
-/// One spoke a hub pulls from: a `[[machines]]` table.
+/// One linked machine a primary machine pulls from: a `[[machines]]` table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MachineConfig {
-    /// Its name, as its own `[spoke]` gives it: its sessions are keyed `<name>:<harness>/<id>`.
+    /// Its name, as its own `[linked]` gives it: its sessions are keyed `<name>:<harness>/<id>`.
     pub name: String,
     /// Where `ssh` reaches it: a host, `user@host`, or a `Host` in the owner's SSH config.
     pub host: String,
@@ -68,10 +69,11 @@ impl MachineConfig {
     }
 }
 
-/// A spoke's `[spoke]` table: the name its hub knows it by. A spoke's tick only sweeps, and its
-/// read path serves no reader, since its captures are read on the hub.
+/// A linked machine's `[linked]` table: the name its primary machine knows it by. A linked
+/// machine's tick only sweeps, and its read path serves no caller, since its captures are read on
+/// the primary machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Spoke {
+pub struct LinkedMachine {
     pub machine: String,
 }
 
@@ -80,7 +82,7 @@ pub struct Spoke {
 pub struct BackupTarget {
     /// How the owner names it; the backup log and status use it.
     pub name: String,
-    /// `folder` (built in), or any other kind, reached through its adapter
+    /// `folder` (built in), or any other kind, reached through its backup adapter
     /// `distill-backup-<kind>` on `PATH` (`docs/backup-adapters.md`).
     pub kind: String,
     /// For a `folder` target: the folder, which must exist.
@@ -89,9 +91,9 @@ pub struct BackupTarget {
     /// Also carry cards, which cost model time to rebuild.
     #[serde(default)]
     pub cards: bool,
-    /// Also carry vectors, which cost embedding time to rebuild.
-    #[serde(default)]
-    pub vectors: bool,
+    /// Also carry the semantic index, which costs embedding time to rebuild.
+    #[serde(default, alias = "vectors")]
+    pub semantic_index: bool,
     /// Every other key in the table: an adapter's own settings, handed to it as they are.
     #[serde(flatten)]
     pub settings: BTreeMap<String, toml::Value>,
@@ -143,21 +145,25 @@ pub struct StewardConfig {
     /// Defaults to `card_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_model: Option<String>,
-    /// Default local runtime for local generation and the Semantic index (ADR 0012).
+    /// Default local model runtime for local generation and the semantic index (ADR 0012).
     /// Omitting it defaults to Ollama on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalRuntimeConfig>,
-    /// Optional local runtime override for the Semantic index (embeddings and query-time
+    /// Optional local model runtime override for the semantic index (embeddings and query-time
     /// semantic search) when generation and embeddings use different local servers (ADR 0012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embeddings: Option<LocalRuntimeConfig>,
-    /// Route cards and model detection through a trusted OpenAI-compatible provider.
+    /// Route cards and detail scan through a trusted OpenAI-compatible provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<GenerationConfig>,
-    /// How many sessions the card and detail steps take per tick, newest first. The vectors step
-    /// is not limited by it: it embeds until its deadline.
-    #[serde(default = "default_sessions_per_run", alias = "max_sessions_per_run")]
-    pub sessions_per_run: usize,
+    /// How many sessions the card and detail scan steps take per tick, newest first. The semantic
+    /// index step is not limited by it: it embeds until its deadline.
+    #[serde(
+        default = "default_sessions_per_tick",
+        alias = "sessions_per_run",
+        alias = "max_sessions_per_run"
+    )]
+    pub sessions_per_tick: usize,
 }
 
 /// A configured local model runtime: Ollama on this machine, or an OpenAI-compatible server
@@ -186,7 +192,7 @@ pub struct GenerationConfig {
 }
 
 impl StewardConfig {
-    /// The model for the model detection pass: `detail_model`, else `card_model`.
+    /// The model for the detail scan: `detail_model`, else `card_model`.
     pub fn detail_model(&self) -> Option<&str> {
         self.detail_model.as_deref().or(self.card_model.as_deref())
     }
@@ -201,29 +207,29 @@ impl Default for StewardConfig {
             local: None,
             embeddings: None,
             generation: None,
-            sessions_per_run: default_sessions_per_run(),
+            sessions_per_tick: default_sessions_per_tick(),
         }
     }
 }
 
-fn default_sessions_per_run() -> usize {
+fn default_sessions_per_tick() -> usize {
     25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Schedule {
-    #[serde(default = "default_sweep_every_minutes")]
-    pub sweep_every_minutes: u32,
+    #[serde(default = "default_interval_minutes", alias = "sweep_every_minutes")]
+    pub interval_minutes: u32,
 }
 
-fn default_sweep_every_minutes() -> u32 {
+fn default_interval_minutes() -> u32 {
     60
 }
 
 impl Default for Schedule {
     fn default() -> Self {
         Self {
-            sweep_every_minutes: default_sweep_every_minutes(),
+            interval_minutes: default_interval_minutes(),
         }
     }
 }
@@ -248,7 +254,7 @@ impl Default for Config {
             schedule: Schedule::default(),
             backups: Vec::new(),
             tags: Default::default(),
-            spoke: None,
+            linked: None,
             machines: Vec::new(),
         }
     }
@@ -275,9 +281,9 @@ impl Config {
                 }
             }
         }
-        if let Some(spoke) = &config.spoke {
-            crate::home::machine_name(&spoke.machine)
-                .with_context(|| format!("[spoke] in {}", path.display()))?;
+        if let Some(linked) = &config.linked {
+            crate::home::machine_name(&linked.machine)
+                .with_context(|| format!("[linked] in {}", path.display()))?;
         }
         let mut names = std::collections::HashSet::new();
         for m in &config.machines {
@@ -326,10 +332,10 @@ impl Config {
         }
     }
 
-    pub fn is_excluded(&self, cwd: &str) -> bool {
+    pub fn is_excluded(&self, project: &str) -> bool {
         self.privacy.exclude_paths.iter().any(|p| {
             let p = p.trim_end_matches('/');
-            !p.is_empty() && (cwd == p || cwd.starts_with(&format!("{p}/")))
+            !p.is_empty() && (project == p || project.starts_with(&format!("{p}/")))
         })
     }
 }
@@ -357,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_file_is_written_with_the_specs_names() {
+    fn the_file_is_written_with_canonical_names() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut c = Config::default();
@@ -371,15 +377,17 @@ mod tests {
             "personal_terms",
             "[steward]",
             "card_model",
-            "sessions_per_run",
+            "sessions_per_tick",
             "[schedule]",
-            "sweep_every_minutes",
+            "interval_minutes",
         ] {
             assert!(text.contains(name), "no {name} in\n{text}");
         }
         for old in [
             "sources",
             "max_sessions_per_run",
+            "sessions_per_run",
+            "sweep_every_minutes",
             "redact_exports",
             "enrich_every_hours",
         ] {
@@ -388,10 +396,10 @@ mod tests {
     }
 
     #[test]
-    fn a_file_written_by_the_previous_build_still_loads() {
+    fn a_file_written_by_an_older_build_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        // The previous build's shape, with every setting it had.
+        // An older build's shape, with every legacy setting name.
         std::fs::write(
             &path,
             r#"# DISTILL configuration. Written by setup; safe to edit by hand.
@@ -419,6 +427,12 @@ command = ["llama-cli", "-m", "x.gguf"]
 [schedule]
 sweep_every_minutes = 30
 enrich_every_hours = 24
+
+[[backup]]
+name = "drive"
+kind = "folder"
+path = "/Volumes/Backup"
+vectors = true
 "#,
         )
         .unwrap();
@@ -435,41 +449,54 @@ enrich_every_hours = 24
             [PathBuf::from("/somewhere/claude")]
         );
         assert_eq!(c.privacy.exclude_paths, ["/work/private"]);
-        assert_eq!(c.steward.sessions_per_run, 7);
-        // The old steward's model is not carried over: its step stays off until set.
+        assert_eq!(c.steward.sessions_per_tick, 7);
         assert_eq!(c.steward.card_model, None);
-        assert_eq!(c.schedule.sweep_every_minutes, 30);
+        assert_eq!(c.schedule.interval_minutes, 30);
+        assert!(c.backups[0].semantic_index);
 
-        // Saved again, it is written with the new names.
+        // Saved again, it is written with the canonical names.
         c.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.contains("[[harnesses]]") && !text.contains("[[sources]]"),
             "{text}"
         );
+        assert!(
+            text.contains("semantic_index = true") && !text.contains("vectors"),
+            "{text}"
+        );
         assert_eq!(Config::load(&path).unwrap(), c);
     }
 
     #[test]
-    fn a_spoke_names_its_machine_by_the_machine_name_rule() {
+    fn a_linked_machine_names_its_machine_and_still_loads_legacy_spoke() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let c = Config {
-            spoke: Some(Spoke {
+            linked: Some(LinkedMachine {
                 machine: "build-box".into(),
             }),
             ..Config::default()
         };
         c.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("[spoke]\nmachine = \"build-box\""), "{text}");
+        assert!(text.contains("[linked]\nmachine = \"build-box\""), "{text}");
         assert_eq!(Config::load(&path).unwrap(), c);
-        // A hub's config has no `[spoke]`, as before.
+        // Legacy `[spoke]` configs still load.
+        fs::write(&path, "[spoke]\nmachine = \"build-box\"\n").unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().linked,
+            Some(LinkedMachine {
+                machine: "build-box".into(),
+            })
+        );
+        // A primary machine's config has no `[linked]`.
         Config::default().save(&path).unwrap();
-        assert!(!fs::read_to_string(&path).unwrap().contains("spoke"));
-        fs::write(&path, "[spoke]\nmachine = \"Build Box\"\n").unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("linked") && !saved.contains("spoke"));
+        fs::write(&path, "[linked]\nmachine = \"Build Box\"\n").unwrap();
         let err = format!("{:#}", Config::load(&path).unwrap_err());
-        assert!(err.contains("[spoke]"), "{err}");
+        assert!(err.contains("[linked]"), "{err}");
     }
 
     #[test]
