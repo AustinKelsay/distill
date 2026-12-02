@@ -43,10 +43,10 @@ pub struct Core {
 }
 
 impl Core {
-    /// The app's own: the home's configured local runtime (or Ollama by default) and the real
-    /// timer.
+    /// The app's own: a live local runtime that reloads from `config.toml` when Setup saves, and
+    /// the real timer.
     pub fn system(home: Home) -> Core {
-        let runtime = LocalRuntime::for_home(&home);
+        let runtime = LocalRuntime::live(home.clone());
         Core {
             home,
             runtime,

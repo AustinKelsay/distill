@@ -273,7 +273,7 @@ impl Trust {
     /// (ADR 0012).
     pub fn listing(&self, runtime: &LocalRuntime) -> Listing {
         let state = runtime.state();
-        let rt_provider = normalize(runtime.provider());
+        let rt_provider = normalize(&runtime.provider());
         let show_ollama = self.ollama_explicit
             || (rt_provider == OLLAMA && !matches!(state, RuntimeState::NotInstalled));
         Listing {
@@ -293,7 +293,7 @@ impl Trust {
     /// Like [`listing`](Self::listing), also checking `ollama` when `runtime` runs another local
     /// provider so Ollama still appears if installed on this machine (ADR 0012).
     pub fn listing_with_ollama(&self, runtime: &LocalRuntime, ollama: &LocalRuntime) -> Listing {
-        let rt_provider = normalize(runtime.provider());
+        let rt_provider = normalize(&runtime.provider());
         if rt_provider == OLLAMA {
             return self.listing(runtime);
         }

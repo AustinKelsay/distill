@@ -375,9 +375,10 @@ pub fn build(
     });
     let pending: Vec<SessionMeta> = pending.into_iter().cloned().collect();
 
+    let provider = runtime.provider();
     r.stopped_at_deadline = read::for_embedding(
         home,
-        runtime.provider(),
+        provider.as_ref(),
         &model,
         &pending,
         deadline,

@@ -103,8 +103,8 @@ impl FakeRuntime {
 }
 
 impl Backend for FakeRuntime {
-    fn provider(&self) -> &str {
-        &self.provider
+    fn provider(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self.provider)
     }
 
     fn installed(&self) -> bool {

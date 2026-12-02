@@ -164,11 +164,7 @@ impl OpenAiCompatible {
     fn call(&self, path: &str, body: &Value) -> Result<Value, RuntimeError> {
         let (status, value) = self.request("POST", path, Some(body), CALL_TIMEOUT)?;
         if status != "200" {
-            let why = value["error"]["message"]
-                .as_str()
-                .or(value["error"].as_str())
-                .unwrap_or(&status);
-            return Err(RuntimeError::Failed(format!("{path}: {why}")));
+            return Err(http_error(path, &status, &value));
         }
         Ok(value)
     }
@@ -298,9 +294,17 @@ fn local_provider_name(provider: &str) -> Result<String> {
     Ok(provider)
 }
 
+fn http_error(path: &str, status: &str, value: &Value) -> RuntimeError {
+    let why = value["error"]["message"]
+        .as_str()
+        .or(value["error"].as_str())
+        .unwrap_or(status);
+    RuntimeError::Failed(format!("{path}: {why}"))
+}
+
 impl Backend for OpenAiCompatible {
-    fn provider(&self) -> &str {
-        &self.provider
+    fn provider(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self.provider)
     }
 
     fn installed(&self) -> bool {
@@ -328,8 +332,8 @@ impl Backend for OpenAiCompatible {
             .cloned()
     }
 
-    fn model_list_error(&self) -> Option<&RuntimeError> {
-        self.models.get()?.as_ref().err()
+    fn model_list_error(&self) -> Option<RuntimeError> {
+        self.models.get()?.as_ref().err().cloned()
     }
 
     /// The provider serves it.
@@ -349,7 +353,24 @@ impl Backend for OpenAiCompatible {
             "response_format": {"type": "json_object"},
             "stream": false,
         });
-        let answer = self.call("/chat/completions", &body)?;
+        let answer = match self.request("POST", "/chat/completions", Some(&body), CALL_TIMEOUT)? {
+            (status, value) if status == "200" => value,
+            (status, _)
+                if matches!(self.endpoint, Endpoint::Loopback { .. })
+                    && matches!(status.as_str(), "400" | "422") =>
+            {
+                // Some local OpenAI-compatible servers (such as mlx_lm.server or older
+                // llama-server builds) reject `response_format: {"type": "json_object"}`. Retry
+                // once without it; callers still parse JSON strictly.
+                let plain = json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": false,
+                });
+                self.call("/chat/completions", &plain)?
+            }
+            (status, value) => return Err(http_error("/chat/completions", &status, &value)),
+        };
         answer["choices"][0]["message"]["content"]
             .as_str()
             .map(str::to_string)
@@ -671,6 +692,111 @@ mod tests {
             st.left.places.is_empty(),
             "local providers should not count as leaving: {:?}",
             st.left.places
+        );
+    }
+
+    #[test]
+    fn loopback_generate_retries_without_response_format_on_400() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let request = loop {
+                    let n = conn.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .map_or(0, |n| n.parse().unwrap());
+                        if body.len() >= len || n == 0 {
+                            break text;
+                        }
+                    }
+                };
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let req_body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                log.lock().unwrap().push(req_body.to_string());
+                let (status, resp) = if path == "/v1/models" {
+                    ("200 OK", r#"{"data":[{"id":"mlx-qwen"}]}"#)
+                } else if req_body.contains("response_format") {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"response_format not supported"}}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#,
+                    )
+                };
+                write!(
+                    conn,
+                    "HTTP/1.0 {status}\r\nContent-Type: application/json\r\n\r\n{resp}"
+                )
+                .unwrap();
+            }
+        });
+
+        let mut cfg = crate::config::Config::default();
+        crate::trust::add_local(&mut cfg, "mlx-lm").unwrap();
+        let local = LocalRuntimeConfig {
+            provider: "mlx-lm".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_file: None,
+        };
+        let rt = LocalRuntime::from_local_config(&cfg, &local).unwrap();
+        assert_eq!(rt.generate("mlx-qwen", "hi").unwrap(), r#"{"ok":true}"#);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "models + rejected json_object + plain retry");
+        assert!(seen[1].contains("response_format"));
+        assert!(!seen[2].contains("response_format"));
+    }
+
+    #[test]
+    fn live_runtime_reloads_when_config_changes_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::new(dir.path().join("home"));
+        home.ensure().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.save(&home.config_path()).unwrap();
+
+        let rt = LocalRuntime::live(home.clone());
+        assert_eq!(rt.provider(), "ollama");
+
+        let (addr, _) = canned_openai(&[
+            ("/v1/models", r#"{"data":[{"id":"embed-v2"}]}"#),
+            (
+                "/v1/embeddings",
+                r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#,
+            ),
+        ]);
+        crate::trust::add_local(&mut cfg, "lmstudio").unwrap();
+        cfg.steward.local = Some(LocalRuntimeConfig {
+            provider: "lmstudio".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_file: None,
+        });
+        cfg.save(&home.config_path()).unwrap();
+
+        assert_eq!(rt.provider(), "lmstudio");
+        assert!(matches!(
+            rt.state(),
+            crate::runtime::RuntimeState::Running(ref m) if m.len() == 1 && m[0].name == "embed-v2"
+        ));
+        assert_eq!(
+            rt.embed("embed-v2", &["hello"]).unwrap(),
+            vec![vec![1.0, 0.0]]
         );
     }
 }

@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let home = Home::resolve(None)?;
-    let runtime = LocalRuntime::for_home(&home);
+    let runtime = LocalRuntime::live(home.clone());
     let server = distill_mcp::Server {
         home,
         runtime,

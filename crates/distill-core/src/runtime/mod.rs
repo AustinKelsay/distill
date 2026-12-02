@@ -10,7 +10,8 @@ mod openai;
 
 pub use fake::{Call, FakeRuntime};
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use anyhow::bail;
 use serde::Serialize;
@@ -54,13 +55,33 @@ pub enum Stored {
 /// How the client reaches a runtime: the real one or the fake.
 pub(crate) trait Backend: Send + Sync {
     /// The provider its models run at, which readers name (`ollama/<model>`).
-    fn provider(&self) -> &str {
-        crate::trust::OLLAMA
+    fn provider(&self) -> Cow<'_, str> {
+        Cow::Borrowed(crate::trust::OLLAMA)
     }
     fn installed(&self) -> bool;
     /// The installed models' names, or `None` when nothing answers.
     fn models(&self) -> Option<Vec<String>>;
-    fn model_list_error(&self) -> Option<&RuntimeError> {
+    /// Full runtime state; overridden by [`LiveBackend`] to refresh on each status probe.
+    fn state(&self) -> RuntimeState {
+        match self.models() {
+            Some(names) => RuntimeState::Running(
+                names
+                    .into_iter()
+                    .map(|name| Model {
+                        stored: if self.stored_here(&name) {
+                            Stored::Here
+                        } else {
+                            Stored::Cloud
+                        },
+                        name,
+                    })
+                    .collect(),
+            ),
+            None if self.installed() => RuntimeState::NotRunning,
+            None => RuntimeState::NotInstalled,
+        }
+    }
+    fn model_list_error(&self) -> Option<RuntimeError> {
         None
     }
     /// Whether `model`'s weights are on this machine. Needs no running runtime.
@@ -238,32 +259,27 @@ impl LocalRuntime {
         Ok(Self::new(openai::OpenAiCompatible::remote(config)?))
     }
 
+    /// A live runtime bound to `home` that reloads from `config.toml` whenever it changes (and
+    /// refreshes its server probe on every [`state`](Self::state) call). Used by long-lived
+    /// processes (`distill-gui` and `distill-mcp`) so changes saved in Setup or `config.toml`
+    /// take effect immediately without restarting.
+    pub fn live(home: Home) -> Self {
+        Self::new(LiveBackend {
+            home,
+            cached: Mutex::new(None),
+        })
+    }
+
     /// The provider the runtime's models run at.
-    pub fn provider(&self) -> &str {
+    pub fn provider(&self) -> Cow<'_, str> {
         self.backend.provider()
     }
 
     pub fn state(&self) -> RuntimeState {
-        match self.backend.models() {
-            Some(names) => RuntimeState::Running(
-                names
-                    .into_iter()
-                    .map(|name| Model {
-                        stored: if self.stored_here(&name) {
-                            Stored::Here
-                        } else {
-                            Stored::Cloud
-                        },
-                        name,
-                    })
-                    .collect(),
-            ),
-            None if self.backend.installed() => RuntimeState::NotRunning,
-            None => RuntimeState::NotInstalled,
-        }
+        self.backend.state()
     }
 
-    pub(crate) fn model_list_error(&self) -> Option<&RuntimeError> {
+    pub(crate) fn model_list_error(&self) -> Option<RuntimeError> {
         self.backend.model_list_error()
     }
 
@@ -308,8 +324,8 @@ struct FailedBackend {
 }
 
 impl Backend for FailedBackend {
-    fn provider(&self) -> &str {
-        &self.provider
+    fn provider(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.provider)
     }
 
     fn installed(&self) -> bool {
@@ -320,8 +336,8 @@ impl Backend for FailedBackend {
         None
     }
 
-    fn model_list_error(&self) -> Option<&RuntimeError> {
-        Some(&self.error)
+    fn model_list_error(&self) -> Option<RuntimeError> {
+        Some(self.error.clone())
     }
 
     fn stored_here(&self, _model: &str) -> bool {
@@ -338,6 +354,79 @@ impl Backend for FailedBackend {
 
     fn embed(&self, _model: &str, _texts: &[&str]) -> Result<Vec<Vec<f32>>, RuntimeError> {
         Err(self.error.clone())
+    }
+}
+
+/// Reloads the home's configured local/embedding runtime whenever `config.toml` changes on disk,
+/// and refreshes the underlying runtime instance on each [`Backend::state`] probe so follow-up
+/// `model_list_error` / `stored_here` / `embed` calls share that probe's cached model list.
+struct LiveBackend {
+    home: Home,
+    cached: Mutex<Option<(Option<Vec<u8>>, LocalRuntime)>>,
+}
+
+impl LiveBackend {
+    fn config_bytes(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.home.config_path()).ok()
+    }
+
+    fn current(&self) -> LocalRuntime {
+        let bytes = self.config_bytes();
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev, rt)) = guard.as_ref()
+            && *prev == bytes
+        {
+            return rt.clone();
+        }
+        let rt = LocalRuntime::for_home(&self.home);
+        *guard = Some((bytes, rt.clone()));
+        rt
+    }
+
+    fn refresh(&self) -> LocalRuntime {
+        let bytes = self.config_bytes();
+        let rt = LocalRuntime::for_home(&self.home);
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((bytes, rt.clone()));
+        rt
+    }
+}
+
+impl Backend for LiveBackend {
+    fn provider(&self) -> Cow<'_, str> {
+        Cow::Owned(self.current().provider().into_owned())
+    }
+
+    fn installed(&self) -> bool {
+        self.current().backend.installed()
+    }
+
+    fn models(&self) -> Option<Vec<String>> {
+        self.current().backend.models()
+    }
+
+    fn state(&self) -> RuntimeState {
+        self.refresh().state()
+    }
+
+    fn model_list_error(&self) -> Option<RuntimeError> {
+        self.current().model_list_error()
+    }
+
+    fn stored_here(&self, model: &str) -> bool {
+        self.current().stored_here(model)
+    }
+
+    fn ollama_stored_here(&self, model: &str) -> bool {
+        self.current().ollama_stored_here(model)
+    }
+
+    fn generate(&self, model: &str, prompt: &str) -> Result<String, RuntimeError> {
+        self.current().backend.generate(model, prompt)
+    }
+
+    fn embed(&self, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        self.current().backend.embed(model, texts)
     }
 }
 
