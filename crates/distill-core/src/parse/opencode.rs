@@ -156,9 +156,11 @@ pub fn list_spills(db: &Path) -> Result<Vec<Candidate>> {
         if entry.file_name().to_str().and_then(spill_name).is_none() {
             continue;
         }
-        let meta = entry
-            .metadata()
-            .with_context(|| format!("read {}", entry.path().display()))?;
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", entry.path().display())),
+        };
         if !meta.is_file() {
             continue;
         }
