@@ -22,7 +22,7 @@ use distill_core::harness::{self, Detection};
 use distill_core::runtime::{RuntimeState, Stored};
 use distill_core::trust::{self, LOCAL, OLLAMA, OLLAMA_CLOUD, Provider, Trust};
 use distill_core::{Config, Harness, machines, schedule};
-use rune::{El, TextEdit, Tx, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, SegmentedControl, Select, SelectAppearance, Switch,
     TextInput,
@@ -31,7 +31,7 @@ use rune_kit::{
 use crate::State;
 use crate::jobs::{self, Job};
 use crate::nav::{self, Screen};
-use crate::screens::overview;
+use crate::screens::{guide, overview};
 use crate::ui::{Paint, count, dot, human_bytes, pill, tilde};
 
 /// (name, what the step decides).
@@ -48,6 +48,8 @@ pub const STEPS: [(&str, &str); 8] = [
     ),
     ("Schedule", "How often DISTILL runs"),
 ];
+
+pub const MODELS_STEP: usize = 3;
 
 /// The Backups step's place in [`STEPS`], for the overview's "Set up backups".
 pub const BACKUPS: usize = 5;
@@ -89,20 +91,20 @@ fn is_ollama(name: &str) -> bool {
 const MODELS: [(&str, &str, &str, &str); 3] = [
     (
         "card-model",
-        "Cards",
-        "Writes each session's title, summary, tags and outcome.",
+        "Session cards",
+        "Writes titles, summaries, tags, and outcomes.",
         "Not set",
     ),
     (
         "embedding-model",
         "Semantic index",
-        "Builds the semantic index from what you wrote and each card for search by meaning.",
+        "Indexes your words and card summaries for search by meaning.",
         "Not set",
     ),
     (
         "detail-model",
         "Detail scan",
-        "Finds names, addresses, phone numbers and client names that no pattern can.",
+        "Finds names, addresses, phone numbers, and companies.",
         "Same as the card model",
     ),
 ];
@@ -1041,25 +1043,48 @@ pub fn view(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         MACHINES => machines_step(d, p),
         _ => schedule_step(s, p),
     };
-    let mut scroll = col()
-        .key("scroll")
+    let guide = Button::new("Setup guide")
+        .icon(crate::icons::glyph("book"))
+        .variant(ButtonVariant::Ghost)
+        .on_press(|s: &mut State| guide::open_topic(s, guide::Topic::Setup))
+        .build(&p.k)
+        .key("setup-guide");
+    let heading = row()
+        .key("heading")
         .w_full()
-        .px(36.0)
-        .pt(28.0)
-        .pb(24.0)
-        .gap(18.0)
-        .child(stepper(d, p))
+        .h(80.0)
+        .center_y()
+        .gap(12.0)
+        .child(
+            text("Setup")
+                .key("title")
+                .font(p.title())
+                .color(p.ink())
+                .grow(1.0),
+        )
+        .child(p.note(format!("Step {} of {}", d.step + 1, STEPS.len())))
+        .child(guide);
+    let mut scroll = col()
+        .key(format!("step-scroll-{}", d.step))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .gap(16.0)
+        .pt(24.0)
+        .pb(22.0)
         .child(
             col()
-                .key("heading")
                 .gap(4.0)
                 .child(
-                    text(format!("Step {} of {}", d.step + 1, STEPS.len()))
-                        .font(p.caption())
-                        .color(p.faint()),
+                    text(name)
+                        .key("step-title")
+                        .font(rune::TextStyle::new(21.0, 650.0).lh(25.0))
+                        .color(p.ink()),
                 )
-                .child(text(name).key("step-title").font(p.title()).color(p.ink()))
-                .child(text(about).font(p.text()).color(p.muted())),
+                .child(p.note(about)),
         );
     if let Some(e) = &s.config_error {
         scroll = scroll.child(
@@ -1069,57 +1094,105 @@ pub fn view(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
             .key("config-error"),
         );
     }
-    let scroll = scroll
-        .child(body.key(format!("body-{}", d.step)))
-        .scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        })
+    let body = row()
+        .w_full()
         .grow(1.0)
-        .min_h(0.0);
-    col().w_full().h_full().child(scroll).child(footer(d, p))
+        .min_h(0.0)
+        .gap(if p.width < 980.0 { 14.0 } else { 26.0 })
+        .child(stepper(d, p))
+        .child(el().w(p.hair).h_full().fill(p.t.separator).a11y_hidden())
+        .child(scroll.child(body.key(format!("body-{}", d.step)).w_full()));
+    col()
+        .w_full()
+        .h_full()
+        .px(if p.width < 980.0 { 22.0 } else { 30.0 })
+        .child(heading)
+        .child(p.separator())
+        .child(body)
+        .child(footer(d, p))
 }
 
-/// The steps as a row of chips, each a button to jump to it.
+/// Keep the steps in view while the current form scrolls.
 fn stepper(d: &SetupState, p: &Paint) -> El {
-    let mut r = row()
+    let mut steps = col()
         .key("steps")
         .role("list")
         .label("Setup steps")
-        .w_full()
+        .w(if p.width < 980.0 { 130.0 } else { 162.0 })
+        .h_full()
+        .pt(24.0)
         .gap(4.0)
-        .flex_wrap();
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text("CONFIGURATION")
+                .font(p.caption().tracking(1.0))
+                .color(p.muted())
+                .px(8.0)
+                .pb(7.0),
+        );
     for (i, (name, _)) in STEPS.iter().enumerate() {
         let current = i == d.step;
-        r = r.child(
+        let label = match *name {
+            "Trusted providers" if p.width < 980.0 => "Providers",
+            name => name,
+        };
+        steps = steps.child(
             p.k.interactive(
                 row()
                     .key(format!("step-{i}"))
                     .role("button")
                     .label(*name)
                     .checked(current)
-                    .h(28.0)
+                    .h(40.0)
                     .px(8.0)
-                    .gap(4.0)
+                    .gap(8.0)
                     .center_y()
-                    .radius(14.0)
+                    .radius(7.0)
                     .fill(if current {
-                        p.t.hover
+                        p.brand_soft()
                     } else {
                         rune::Color::TRANSPARENT
                     })
-                    .border(p.hair, p.t.separator)
                     .focusable(true)
                     .on_press(move |s: &mut State| s.setup.go(i))
                     .child(
-                        text(format!("{} {}", i + 1, name))
+                        row()
+                            .size(21.0, 21.0)
+                            .center()
+                            .radius(11.0)
+                            .fill(if current {
+                                p.brand_soft()
+                            } else {
+                                rune::Color::TRANSPARENT
+                            })
+                            .border(
+                                p.hair,
+                                if current {
+                                    p.brand.alpha(0.45)
+                                } else {
+                                    p.t.separator
+                                },
+                            )
+                            .child(
+                                text((i + 1).to_string())
+                                    .font(p.caption())
+                                    .color(if current { p.brand } else { p.muted() }),
+                            )
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(label)
                             .font(if current { p.k.ty.ui_medium } else { p.text() })
-                            .color(if current { p.ink() } else { p.muted() })
+                            .color(if current { p.brand } else { p.muted() })
+                            .truncate()
                             .a11y_hidden(),
                     ),
             ),
         );
     }
-    r
+    steps
 }
 
 fn footer(d: &SetupState, p: &Paint) -> El {
@@ -1133,6 +1206,8 @@ fn footer(d: &SetupState, p: &Paint) -> El {
                 .wrap()
                 .shrink(),
         );
+    } else if let Some((name, _)) = STEPS.get(d.step + 1) {
+        left = left.child(p.note(format!("Next up · {name}")));
     }
     let back = Button::new("Back")
         .disabled(d.step == 0)
@@ -1160,8 +1235,7 @@ fn footer(d: &SetupState, p: &Paint) -> El {
     let bar = row()
         .key("footer")
         .w_full()
-        .h(60.0)
-        .px(36.0)
+        .h(70.0)
         .gap(16.0)
         .center_y()
         .justify_between()
@@ -1673,7 +1747,7 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     let select = Select::new("runs-at", &options)
         .label("Run models on")
         .appearance(SelectAppearance::Field)
-        .width(240.0)
+        .width(if p.width < 980.0 { 164.0 } else { 196.0 })
         .current(Some(&shown))
         .open(d.open == Some("runs-at"))
         .on_toggle(|s: &mut State| {
@@ -1689,20 +1763,23 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
             s.setup.open = None;
         })
         .build(&p.k, layer);
-    let mut card = p.card().key("runner").gap(0.0).py(4.0).child(setting(
-        p,
-        "runs-at",
-        "Run models on",
-        "Where the card and detail scan models run: Ollama, a local OpenAI-compatible server on \
-         loopback, or a trusted remote provider.",
-        select,
-    ));
+    let mut card = col()
+        .key("runner")
+        .gap(0.0)
+        .child(model_section(p, "Where models run"))
+        .child(setting(
+            p,
+            "runs-at",
+            "Cards and detail scans",
+            "Choose Ollama, a local server, or a trusted remote provider.",
+            select,
+        ));
     let field =
         |edit: &TextEdit, label: &str, hint: &str, pick: fn(&mut State) -> &mut TextEdit| {
             TextInput::new(edit)
                 .label(label)
                 .placeholder(hint)
-                .width(Some(360.0))
+                .width(Some(if p.width < 980.0 { 207.0 } else { 280.0 }))
                 .on_edit(pick)
                 .build(&p.k)
         };
@@ -1839,7 +1916,7 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     let emb_select = Select::new("embeddings-at", &emb_options)
         .label("Semantic index on")
         .appearance(SelectAppearance::Field)
-        .width(240.0)
+        .width(if p.width < 980.0 { 164.0 } else { 196.0 })
         .current(Some(&emb_shown))
         .open(d.open == Some("embeddings-at"))
         .on_toggle(|s: &mut State| {
@@ -1858,9 +1935,8 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     card = card.child(p.separator()).child(setting(
         p,
         "embeddings-at",
-        "Semantic index on",
-        "Always runs on this machine. Leave on Same local runtime, or pick a second local server \
-         for embeddings.",
+        "Embeddings",
+        "Search by meaning always runs on this machine.",
         emb_select,
     ));
     if let Some(e) = &d.draft.steward.embeddings
@@ -1926,6 +2002,12 @@ fn runner(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     card
 }
 
+fn model_section(p: &Paint, label: &str) -> El {
+    text(label.to_uppercase())
+        .font(p.caption().tracking(1.0))
+        .color(p.muted())
+}
+
 fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     let local_list = d.local_models();
     let emb_list = d.embedding_models();
@@ -1938,7 +2020,10 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     } else {
         local_list.clone()
     };
-    let mut card = p.card().key("models").gap(0.0).py(4.0);
+    let mut card = col()
+        .key("models")
+        .gap(0.0)
+        .child(model_section(p, "Model selection"));
     for (i, (key, name, help, unset)) in MODELS.into_iter().enumerate() {
         if i > 0 {
             card = card.child(p.separator());
@@ -1969,7 +2054,7 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
         let select = Select::new(key, &options)
             .label(name)
             .appearance(SelectAppearance::Field)
-            .width(240.0)
+            .width(if p.width < 980.0 { 164.0 } else { 196.0 })
             .current(Some(&shown))
             .open(d.open == Some(key))
             .on_toggle(move |s: &mut State| {
@@ -2027,28 +2112,27 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     let pace = SegmentedControl::new(&labels, PER_TICK.iter().position(|n| *n == per_tick))
         .label("Sessions per tick")
-        .width(Some(280.0))
+        .width(Some(if p.width < 980.0 { 164.0 } else { 196.0 }))
         .on_pick(|s: &mut State, i, _: &mut Tx| {
             s.setup.draft.steward.sessions_per_tick = PER_TICK[i]
         })
         .build(&p.k);
     let budget = schedule::interval_minutes(&d.draft) / 2;
-    let mut help = format!(
+    let help = format!(
         "How many sessions the card and detail scan steps take per tick, newest first. More \
          catches up sooner and sends more to the models; either way the model steps stop after \
          {budget} minutes, half the schedule's interval. The semantic index runs on this machine \
          and takes every waiting session in that time."
     );
-    if !PER_TICK.contains(&per_tick) {
-        help += &format!(" Now {per_tick}.");
-    }
-    let pace_card = p.card().key("pace").gap(0.0).py(4.0).child(setting(
-        p,
-        "per-run",
-        "Sessions per tick",
-        &help,
-        pace,
-    ));
+    let pace_note = if PER_TICK.contains(&per_tick) {
+        "Applies to cards and detail scans, newest first.".to_owned()
+    } else {
+        format!("Applies to cards and detail scans, newest first. Now {per_tick}.")
+    };
+    let pace_card = card
+        .child(p.separator())
+        .child(setting(p, "per-run", "Sessions per tick", &pace_note, pace))
+        .child(p.separator());
     // What leaves this machine, said where the choice is made (issue #163).
     let leaves = if let Some(g) = &d.draft.steward.generation {
         format!(
@@ -2073,9 +2157,26 @@ fn models(d: &SetupState, p: &Paint, layer: &mut Vec<El>) -> El {
     col()
         .gap(12.0)
         .child(runner(d, p, layer))
-        .child(card)
         .child(pace_card)
-        .child(p.note(leaves).key("leaves"))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(p.icon(
+                    "lock",
+                    15.0,
+                    if d.runs_remotely() { p.warn() } else { p.brand },
+                ))
+                .child(
+                    text(leaves)
+                        .key("leaves")
+                        .font(p.caption())
+                        .color(if d.runs_remotely() { p.warn() } else { p.brand })
+                        .wrap()
+                        .shrink(),
+                ),
+        )
+        .child(p.note(help).key("model-pace-note"))
         .child(p.note(note).key("models-note"))
         .child(p.note(
             "A model that is not set means its step is skipped; the detail scan falls back to \

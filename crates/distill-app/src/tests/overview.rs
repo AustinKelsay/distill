@@ -92,6 +92,21 @@ fn pending_reveal_requests_are_counted_and_lead_to_reveals() {
 }
 
 #[test]
+fn the_review_links_to_findings_and_scrolls_to_backup_actions() {
+    let mut rt = runtime_sized(fixture::running(), (1080.0, 780.0));
+    assert!(shows(&rt, "37 secret occurrences detected"));
+    assert!(shows(&rt, "212 session updates awaiting backup"));
+    press(&mut rt, "review-backups");
+    let (_, y) = rt.find("backup-share/back-up").expect("backup button");
+    assert!((78.0..780.0).contains(&y), "backup button is visible: {y}");
+    assert_eq!(rt.state.screen, Screen::Overview);
+
+    let mut rt = runtime_sized(fixture::running(), (860.0, 600.0));
+    press(&mut rt, "open-findings");
+    assert_eq!(rt.state.screen, Screen::Findings);
+}
+
+#[test]
 fn the_overview_shows_the_exposure_check() {
     let rt = runtime_sized(fixture::running(), (1080.0, 2400.0));
     for rule in ["owner-only", "key-owner-only", "not-synced", "no-listener"] {

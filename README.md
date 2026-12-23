@@ -6,6 +6,8 @@
 
 A private, searchable local archive of agent sessions from the owner's harnesses across one or more machines.
 
+[Download the 3-minute product tour (MP4, 25 MB)](https://github.com/AustinKelsay/distill/releases/download/v0.2.0/distill-720p.mp4) · [Read the transcript](docs/product-tour.md)
+
 DISTILL copies every session your agent harnesses record into one archive you own, in one shape. You, or an agent at a trusted provider, can then search it by words or by meaning and read what happened. Secrets are found and replaced with placeholders in what models read. Personal details are found and blurred in the app; a trusted caller reads them as written unless it asks for placeholders for all findings.
 
 ```
@@ -81,6 +83,12 @@ semantic_index = false      # also carry the semantic index, which costs embeddi
 Any other kind runs a backup adapter, `distill-backup-<kind>` on `PATH` (`docs/backup-adapters.md`). Two are installed with DISTILL: `ssh`, to a folder on another machine you reach over SSH (`host`, `dir`), and `rclone`, to any rclone remote, such as an S3-compatible store (`remote`). Each script's header shows its settings.
 
 Agents on several machines (ADR 0010, `docs/machines.md`): on each other machine, `scripts/install.sh --linked`, `distill init --linked <name>` and `distill schedule install` set up a linked machine, which only captures; give the primary machine's SSH key access to it as `docs/machines.md` shows. Add it to the machine that keeps the archive, the primary machine, under Setup's Machines step or as a `[[machines]]` table (`name`, and the `host` SSH reaches it by), and the primary machine's tick pulls its new captures over SSH. Its sessions are keyed `<name>:<harness>/<id>`; the app's overview shows each linked machine's last pull, and `search`, `list`, `tags` and `findings` take `--machine`.
+
+## Finding a secret in the app
+
+In **Findings**, search for a type such as `GitHub token` or a fingerprint such as `#7e4b9c2a`. Leave the secret value out of the search. Select a fingerprint to see where it appeared, then choose an event number to open the session with the value covered. **Back to Findings** restores your selection.
+
+Press **⌘F** on macOS or **Ctrl+F** on Linux to focus search in Findings, Sessions, an open session, Read log or Guide. In the reader, press Enter to find text or a fingerprint and use the arrows to move between matches. Selecting a cover shows the value to you. A model needs a separate approval in **Reveals**. Search **Read log** by fingerprint or request ID to follow a reveal through collection.
 
 ## Commands
 

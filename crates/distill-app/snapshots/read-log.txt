@@ -1,12 +1,11 @@
         title: DISTILL
-      text: Your session archive
       nav: Screens
-        nav-setup: Setup
-        text: Setup
+      text: ARCHIVE
         nav-overview: Overview
         text: Overview
         nav-sessions: Sessions
         text: Sessions
+      text: PRIVACY
         nav-findings: Findings
         text: Findings
         nav-reveals: Reveals, 2 waiting
@@ -14,68 +13,91 @@
         text: 2
         nav-read-log: Read log
         text: Read log
+        nav-setup: Setup
+        text: Setup
         nav-guide: Guide
         text: Guide
+    text: Local archive
+    text: Last sweep 12 min ago
         heading: Read log
-      text: Every read of your sessions, every refusal, and every step of a reveal request, newest first. Days are in UTC. The log holds no session text and no value.
-              input: 
-              input: 
-              input: 
-          apply: Apply
-            label: Apply
+      text: No session text or secret values
+            input:
+        apply: Search
+          label: Search
+          log-action-trigger: Action
+            text: All actions
+          log-filters: Caller & dates
+            label: Caller & dates
+        text: Times in UTC
           summary: 11 lines
+        text: November 15, 2026
+        text: Time
+        text: Action
+        text: Caller
+        text: Activity
+            when: 11:59:00
           status: Read
           text: Read
+            who: owner
             what: served 42 events
-            who: Nov 15, 11:59:00 UTC · owner · claude-code/5d1f0c2a
-            when: 1 min ago
+            target: claude-code/5d1f0c2a
+            when: 11:58:00
           status: Read
           text: Read
+            who: owner
             what: listed 4 fingerprints
-            who: Nov 15, 11:58:00 UTC · owner · findings
-            when: 2 min ago
-          status: Reveal
-          text: Reveal
+            target: Findings
+            when: 11:55:00
+          status: Requested
+          text: Requested
+            who: example-cloud/model-a
             what: reveal 3f9a1c0e7b2d4a68 requested: #a1a1a1a1
-            who: Nov 15, 11:55:00 UTC · example-cloud/model-a · claude-code/5d1f0c2a
-            when: 5 min ago
+            target: claude-code/5d1f0c2a
+            when: 11:54:00
           status: Read
           text: Read
+            who: example-cloud/model-a
             what: served 42 events
-            who: Nov 15, 11:54:00 UTC · example-cloud/model-a · claude-code/5d1f0c2a
-            when: 6 min ago
+            target: claude-code/5d1f0c2a
+            when: 11:48:00
           status: Read
           text: Read
+            who: distill
             what: indexed 3 sessions, 214 events
-            who: Nov 15, 11:48:00 UTC · distill · the index
-            when: 12 min ago
+            target: Word index
+            when: 11:20:00
           status: Refused
           text: Refused
+            who: unknown-cloud/x
             what: refused: unknown-cloud is not a provider DISTILL knows: add it with `distill providers add unknown-cloud`
-            who: Nov 15, 11:20:00 UTC · unknown-cloud/x · codex/rollout-0042
-            when: 40 min ago
-          status: Reveal
-          text: Reveal
+            target: codex/rollout-0042
+            when: 10:25:00
+          status: Collected
+          text: Collected
+            who: example-cloud/model-b
             what: reveal 77c0e1d2a3b4c5d6 collected: 1 value
-            who: Nov 15, 10:25:00 UTC · example-cloud/model-b · claude-code/9e8a7b10
-            when: 1 h ago
-          status: Reveal
-          text: Reveal
+            target: claude-code/9e8a7b10
+            when: 10:19:00
+          status: Approved
+          text: Approved
+            who: example-cloud/model-b
             what: reveal 77c0e1d2a3b4c5d6 approved by the owner
-            who: Nov 15, 10:19:00 UTC · example-cloud/model-b · claude-code/9e8a7b10
-            when: 1 h ago
-          status: Reveal
-          text: Reveal
+            target: claude-code/9e8a7b10
+            when: 09:50:00
+          status: Denied
+          text: Denied
+            who: example-cloud/model-b
             what: reveal 0e4d5c6b7a8f9012 denied by the owner
-            who: Nov 15, 09:50:00 UTC · example-cloud/model-b · claude-code/1a2b3c4d
-            when: 2 h ago
-          status: Reveal
-          text: Reveal
+            target: claude-code/1a2b3c4d
+            when: 08:50:00
+          status: Requested
+          text: Requested
+            who: example-cloud/model-b
             what: reveal 9b2e6d40c1f37a85 requested: #b2b2b2b2 #c3c3c3c3
-            who: Nov 15, 08:50:00 UTC · example-cloud/model-b · codex/rollout-0042
-            when: 3 h ago
+            target: codex/rollout-0042
+            when: 07:00:00
           status: Read
           text: Read
+            who: owner
             what: listed 50 sessions
-            who: Nov 15, 07:00:00 UTC · owner · a list of sessions
-            when: 5 h ago
+            target: Sessions

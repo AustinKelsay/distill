@@ -199,3 +199,87 @@ fn approving_and_denying_in_the_window_show_in_the_read_log_and_no_screen_shows_
     run_jobs(&mut rt, &core);
     assert_no_value(&rt, "reveals again");
 }
+
+#[test]
+fn search_by_fingerprint_follows_a_request_through_collection() {
+    use distill_core::readlog::{Action, ReadResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = busy_home(dir.path());
+    let mut rt = on_read_log(&core);
+    let fp = short(&core, Kind::AnthropicKey);
+    rerun(&mut rt, &core, |s| {
+        s.read_log
+            .query
+            .replace_text(format!("#{}", fp.to_ascii_uppercase()));
+    });
+    assert_eq!(rows(&rt), 3);
+    assert!(shows(&rt, "Requested"));
+    assert!(shows(&rt, "Approved"));
+    assert!(shows(&rt, "Collected"));
+    assert_no_value(&rt, "read log fingerprint search");
+
+    rerun(&mut rt, &core, |s| {
+        s.read_log.action = Some(Action::Approved)
+    });
+    assert_eq!(rows(&rt), 1);
+    assert!(shows(&rt, "approved by the owner"));
+
+    let lines = rt.state.read_log.entries.as_ref().unwrap();
+    let ReadResult::RevealApproved { request } = &lines[0].result else {
+        panic!("expected approval");
+    };
+    let id = request.clone();
+    rerun(&mut rt, &core, |s| {
+        s.read_log.query.replace_text(&id);
+        s.read_log.action = None;
+    });
+    assert_eq!(rows(&rt), 3);
+    rerun(&mut rt, &core, |s| {
+        s.read_log.query.replace_text("CLAUDE-CODE/AAAA");
+    });
+    assert!(rows(&rt) > 3);
+}
+
+#[test]
+fn reveal_history_opens_the_log_filtered_to_reveal_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = busy_home(dir.path());
+    let mut rt = window(&core);
+    press(&mut rt, "nav-reveals");
+    run_jobs(&mut rt, &core);
+    press(&mut rt, "reveal-history");
+    assert_eq!(rt.state.screen, Screen::ReadLog);
+    run_jobs(&mut rt, &core);
+    assert_eq!(rows(&rt), 4);
+    assert!(shows(&rt, "Reveal history"));
+    assert!(!shows(&rt, "served 3 events"));
+    assert_no_value(&rt, "reveal history");
+}
+
+#[test]
+fn selected_secret_links_to_its_recorded_reveal_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = busy_home(dir.path());
+    let mut rt = window(&core);
+    press(&mut rt, "nav-findings");
+    run_jobs(&mut rt, &core);
+    let fp = short(&core, Kind::AnthropicKey);
+    rt.update(|s, _| s.findings.query.replace_text(&fp));
+    press(&mut rt, "findings-submit");
+    run_jobs(&mut rt, &core);
+    press(&mut rt, "finding-0");
+    run_jobs(&mut rt, &core);
+    let full = rt.state.findings.selected.clone().unwrap();
+    press(&mut rt, "finding-history");
+    run_jobs(&mut rt, &core);
+    assert_eq!(rt.state.screen, crate::nav::Screen::ReadLog);
+    assert_eq!(rt.state.read_log.query.text, format!("#{fp}"));
+    assert_eq!(rows(&rt), 3);
+    rerun(&mut rt, &core, |s| {
+        s.read_log.query.replace_text(format!("#{full}"))
+    });
+    assert_eq!(rt.state.read_log.query.text, format!("#{fp}"));
+    assert_eq!(rows(&rt), 3);
+    assert_no_value(&rt, "linked reveal history");
+}

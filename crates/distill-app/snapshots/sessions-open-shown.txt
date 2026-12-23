@@ -1,12 +1,11 @@
         title: DISTILL
-      text: Your session archive
       nav: Screens
-        nav-setup: Setup
-        text: Setup
+      text: ARCHIVE
         nav-overview: Overview
         text: Overview
         nav-sessions: Sessions
         text: Sessions
+      text: PRIVACY
         nav-findings: Findings
         text: Findings
         nav-reveals: Reveals, 2 waiting
@@ -14,10 +13,15 @@
         text: 2
         nav-read-log: Read log
         text: Read log
+        nav-setup: Setup
+        text: Setup
         nav-guide: Guide
         text: Guide
-        back: Back
-          label: Back
+    text: Local archive
+    text: Last sweep 12 min ago
+        back: Back to Sessions
+          label: Back to Sessions
+      text: 1 value shown
         session-title: Deploy the staging app to  ‹tailnet host› 
         session-facts: Claude Code · /work/app · claude-opus-5-5 · 40 min ago · 6 events
         session-summary: Rotated the staging deploy token, redeployed, and mailed  ‹email›  the release notes.
@@ -30,10 +34,15 @@
             label: #staging
           hide-tag-1: Hide #staging
             label: ×
-              input: 
+              input:
           add-tag: Add
             label: Add
-        findings-note: 1 shown. 6 findings blurred (2 secrets). Click one to show it; closing the session blurs it again.
+          input:
+        text: ⌘F
+          prev-match: Previous match
+          next-match: Next match
+          clear-find: Clear session search
+      findings-note: 6 findings · 2 secrets. Select a cover to show its value. Leaving the session hides it again.
             event-head: Event 0, you
             text: You
             text: #0

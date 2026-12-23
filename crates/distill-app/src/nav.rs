@@ -34,13 +34,6 @@ pub struct Entry {
 
 pub const SCREENS: [Entry; 7] = [
     Entry {
-        screen: Screen::Setup,
-        id: "setup",
-        label: "Setup",
-        open: setup::open,
-        view: setup::view,
-    },
-    Entry {
         screen: Screen::Overview,
         id: "overview",
         label: "Overview",
@@ -76,6 +69,13 @@ pub const SCREENS: [Entry; 7] = [
         view: read_log::view,
     },
     Entry {
+        screen: Screen::Setup,
+        id: "setup",
+        label: "Setup",
+        open: setup::open,
+        view: setup::view,
+    },
+    Entry {
         screen: Screen::Guide,
         id: "guide",
         label: "Guide",
@@ -93,18 +93,45 @@ pub fn entry(screen: Screen) -> &'static Entry {
 
 /// Move to `screen` and queue what it shows.
 pub fn go(s: &mut State, screen: Screen) {
+    if s.screen == Screen::Sessions
+        && let Some(open) = &mut s.sessions.open
+    {
+        open.revealed.clear();
+    }
     s.screen = screen;
     (entry(screen).open)(s);
 }
 
 pub fn sidebar(s: &State, p: &Paint) -> El {
-    let mut list = col().key("nav").role("list").label("Screens").gap(2.0);
+    let mut list = col()
+        .key("nav")
+        .role("list")
+        .label("Screens")
+        .gap(2.0)
+        .grow(1.0);
     for e in &SCREENS {
+        match e.screen {
+            Screen::Overview | Screen::Findings => {
+                let archive = e.screen == Screen::Overview;
+                list = list.child(
+                    text(if archive { "ARCHIVE" } else { "PRIVACY" })
+                        .font(rune::TextStyle::new(10.5, 630.0).tracking(1.15).lh(15.0))
+                        .color(p.faint())
+                        .mt(if archive { 0.0 } else { 20.0 })
+                        .ml(11.0)
+                        .mb(6.0),
+                );
+            }
+            Screen::Setup => list = list.child(el().grow(1.0)),
+            _ => {}
+        }
         let current = e.screen == s.screen;
-        let waiting = match e.screen {
-            Screen::Reveals => s.pending_reveals(),
-            _ => 0,
+        let waiting = if e.screen == Screen::Reveals {
+            s.pending_reveals()
+        } else {
+            0
         };
+        let color = if current { p.brand } else { p.muted() };
         let label = if waiting > 0 {
             format!("{}, {waiting} waiting", e.label)
         } else {
@@ -115,10 +142,9 @@ pub fn sidebar(s: &State, p: &Paint) -> El {
             .role("button")
             .label(label)
             .checked(current)
-            .h(32.0)
-            .pl(4.0)
-            .pr(10.0)
-            .gap(8.0)
+            .h(37.0)
+            .px(11.0)
+            .gap(11.0)
             .center_y()
             .radius(7.0)
             .fill(if current {
@@ -128,23 +154,11 @@ pub fn sidebar(s: &State, p: &Paint) -> El {
             })
             .focusable(true)
             .on_press(move |s: &mut State| go(s, e.screen))
-            // The current screen's marker: a short green bar at the left edge.
-            .child(
-                el().key("marker")
-                    .w(3.0)
-                    .h(16.0)
-                    .radius(1.5)
-                    .fill(if current {
-                        p.brand
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .a11y_hidden(),
-            )
+            .child(p.icon(e.id, 17.0, color))
             .child(
                 text(e.label)
-                    .font(if current { p.k.ty.ui_medium } else { p.text() })
-                    .color(if current { p.ink() } else { p.muted() })
+                    .font(rune::TextStyle::new(14.0, if current { 620.0 } else { 490.0 }).lh(20.0))
+                    .color(color)
                     .grow(1.0)
                     .a11y_hidden(),
             );
@@ -153,42 +167,66 @@ pub fn sidebar(s: &State, p: &Paint) -> El {
         }
         list = list.child(p.k.interactive(item));
     }
-    col()
+    let mut sidebar = col()
         .key("sidebar")
-        .w(200.0)
+        .w(184.0)
         .h_full()
         .px(12.0)
-        // The window's own buttons sit over the top-left corner on macOS.
+        .pb(18.0)
+        // Reserve the macOS traffic lights.
         .pt(if cfg!(target_os = "macos") {
-            44.0
+            50.0
         } else {
-            20.0
+            24.0
         })
-        .gap(24.0)
         .fill(p.t.card)
-        .gradient(p.t.card, p.t.card.mix(p.brand, 0.025))
         .child(
             row()
                 .key("brand")
-                .px(6.0)
+                .px(7.0)
                 .gap(10.0)
+                .mb(32.0)
                 .center_y()
                 .child(p.logo(34.0))
                 .child(
-                    col()
-                        .gap(1.0)
-                        .child(
-                            text("DISTILL")
-                                .key("title")
-                                .font(p.wordmark(18.0))
-                                .color(p.ink()),
-                        )
-                        .child(
-                            text("Your session archive")
-                                .font(p.caption())
-                                .color(p.muted()),
-                        ),
+                    text("DISTILL")
+                        .key("title")
+                        .font(p.wordmark(19.0))
+                        .color(p.ink()),
                 ),
         )
-        .child(list)
+        .child(list);
+    if let Some(status) = &s.overview.status {
+        let sweep = status.last_sweep.as_deref().map_or_else(
+            || "No sweep yet".to_string(),
+            |at| format!("Last sweep {}", crate::ui::ago(at, s.now())),
+        );
+        sidebar = sidebar.child(
+            col()
+                .mx(7.0)
+                .mt(16.0)
+                .gap(3.0)
+                .child(p.separator().mb(12.0))
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(crate::ui::dot(
+                            if status.warnings.is_empty() {
+                                p.brand
+                            } else {
+                                p.warn()
+                            },
+                            7.0,
+                        ))
+                        .child(
+                            text("Local archive")
+                                .font(p.k.ty.small_medium)
+                                .color(p.ink()),
+                        ),
+                )
+                .child(p.note(sweep)),
+        );
+    }
+    sidebar
 }

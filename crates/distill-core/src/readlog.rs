@@ -391,11 +391,95 @@ impl LogFilter {
 
 /// The lines of the read log that match `filter`, newest first, at most `limit` of them.
 pub fn find(home: &Home, filter: &LogFilter, limit: usize) -> Result<Vec<ReadEntry>> {
-    let mut lines: Vec<ReadEntry> = read_jsonl(&home.read_log_path())?;
-    lines.reverse();
+    search(home, filter, &[], "", limit)
+}
+
+/// The action recorded by a read-log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Read,
+    Refused,
+    Failed,
+    Requested,
+    Approved,
+    Denied,
+    Collected,
+    Expired,
+}
+
+impl Action {
+    pub const ALL: [Self; 8] = [
+        Self::Read,
+        Self::Refused,
+        Self::Failed,
+        Self::Requested,
+        Self::Approved,
+        Self::Denied,
+        Self::Collected,
+        Self::Expired,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Refused => "Refused",
+            Self::Failed => "Failed",
+            Self::Requested => "Requested",
+            Self::Approved => "Approved",
+            Self::Denied => "Denied",
+            Self::Collected => "Collected",
+            Self::Expired => "Expired",
+        }
+    }
+}
+
+/// Search log metadata across all entries before applying the result limit. A fingerprint
+/// matches the entire history of a request that named it, including answers and collections.
+pub fn search(
+    home: &Home,
+    filter: &LogFilter,
+    actions: &[Action],
+    query: &str,
+    limit: usize,
+) -> Result<Vec<ReadEntry>> {
+    let lines: Vec<ReadEntry> = read_jsonl(&home.read_log_path())?;
+    let query = query.trim().to_ascii_lowercase();
+    let fingerprint = query.strip_prefix('#').unwrap_or(&query);
+    let fingerprint = (!fingerprint.is_empty()
+        && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(fingerprint);
+    let matching_requests: std::collections::HashSet<_> = fingerprint
+        .map(|prefix| {
+            lines
+                .iter()
+                .filter_map(|e| match &e.result {
+                    ReadResult::RevealRequested { request, secrets }
+                        if secrets
+                            .iter()
+                            .any(|s| s.to_ascii_lowercase().starts_with(prefix)) =>
+                    {
+                        Some(request.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let matches = |value: &str| value.to_ascii_lowercase().contains(&query);
     Ok(lines
         .into_iter()
-        .filter(|e| filter.matches(e))
+        .rev()
+        .filter(|e| {
+            filter.matches(e)
+                && (actions.is_empty() || actions.contains(&e.result.action()))
+                && (query.is_empty()
+                    || (!query.starts_with('#')
+                        && (matches(&e.caller.to_string())
+                            || e.session.as_deref().is_some_and(matches)))
+                    || e.result.request_id().is_some_and(|id| {
+                        matching_requests.contains(id) || (!query.starts_with('#') && matches(id))
+                    }))
+        })
         .take(limit)
         .collect())
 }
@@ -642,6 +726,36 @@ pub fn left(
 }
 
 impl ReadResult {
+    pub fn action(&self) -> Action {
+        match self {
+            Self::Served { .. }
+            | Self::Listed { .. }
+            | Self::Indexed { .. }
+            | Self::Findings { .. }
+            | Self::Tags { .. }
+            | Self::StreamStarted { .. }
+            | Self::StreamCompleted { .. } => Action::Read,
+            Self::Refused { .. } => Action::Refused,
+            Self::Failed { .. } => Action::Failed,
+            Self::RevealRequested { .. } => Action::Requested,
+            Self::RevealApproved { .. } => Action::Approved,
+            Self::RevealDenied { .. } => Action::Denied,
+            Self::RevealCollected { .. } => Action::Collected,
+            Self::RevealExpired { .. } => Action::Expired,
+        }
+    }
+
+    fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::RevealRequested { request, .. }
+            | Self::RevealApproved { request }
+            | Self::RevealDenied { request }
+            | Self::RevealCollected { request, .. }
+            | Self::RevealExpired { request } => Some(request),
+            _ => None,
+        }
+    }
+
     /// What the reader got, as one line: `served 3 events`, `reveal <id> approved by the owner`.
     pub fn text(&self) -> String {
         match self {

@@ -18,7 +18,7 @@ fn the_navigation_lists_the_screens_and_moves_between_them() {
     assert_eq!(
         names,
         [
-            "Setup", "Overview", "Sessions", "Findings", "Reveals", "Read log", "Guide"
+            "Overview", "Sessions", "Findings", "Reveals", "Read log", "Setup", "Guide"
         ]
     );
     let mut rt = runtime(fixture::running());
@@ -71,4 +71,44 @@ fn the_guide_starts_setup() {
     let mut rt = runtime(fixture::running());
     press(&mut rt, "nav-guide");
     assert!(shows(&rt, "Open Setup"));
+}
+
+#[test]
+fn find_shortcut_targets_the_visible_search_field_in_each_screen() {
+    for (s, field) in [
+        (fixture::sessions_listed(), "search"),
+        (fixture::session_covered(), "session-find"),
+        (fixture::findings_where(), "findings-search"),
+        (fixture::read_log_listed(), "log-query"),
+        (
+            {
+                let mut s = fixture::fresh();
+                s.screen = Screen::Guide;
+                s
+            },
+            "guide-search",
+        ),
+    ] {
+        let mut rt = runtime_sized(s, (860.0, 600.0));
+        rt.on_key = crate::spec().on_key;
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('f'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        settle(&mut rt);
+        let focused = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .map(|e| e.path);
+        assert!(
+            focused
+                .as_ref()
+                .is_some_and(|p| p.ends_with(&format!("{field}/value/input"))),
+            "{field}: {focused:?}"
+        );
+    }
 }

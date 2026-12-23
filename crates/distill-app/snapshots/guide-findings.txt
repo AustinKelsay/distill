@@ -1,0 +1,66 @@
+        title: DISTILL
+      nav: Screens
+      text: ARCHIVE
+        nav-overview: Overview
+        text: Overview
+        nav-sessions: Sessions
+        text: Sessions
+      text: PRIVACY
+        nav-findings: Findings
+        text: Findings
+        nav-reveals: Reveals, 2 waiting
+        text: Reveals
+        text: 2
+        nav-read-log: Read log
+        text: Read log
+        nav-setup: Setup
+        text: Setup
+        nav-guide: Guide
+        text: Guide
+    text: Local archive
+    text: Last sweep 12 min ago
+      title: Guide
+      start: Open Setup
+        label: Open Setup
+      text: Your private session archive
+      text: Learn what DISTILL captures, how to find it, and who can read it.
+          input:
+      topics: Guide topics
+      text: TOPICS
+        topic-0: How it works
+        text: How it works
+        topic-1: Search sessions
+        text: Search sessions
+        topic-2: Find exposed secrets
+        text: Find exposed secrets
+        topic-3: Review reveal requests
+        text: Review reveal requests
+        topic-4: Understand the read log
+        text: Understand the read log
+        topic-5: Models and privacy
+        text: Models and privacy
+        topic-6: Set up your archive
+        text: Set up your archive
+        topic-7: Backups and recovery
+        text: Backups and recovery
+        topic-8: Linked machines
+        text: Linked machines
+        topic-9: Terminal and MCP
+        text: Terminal and MCP
+        article-title: Find exposed secrets
+      text: Findings groups each detected secret by fingerprint. The same value can appear in several sessions. A match tells you where it appeared in your archive. It doesn’t tell you whether anyone else saw it.
+      text: 1
+      text: Search by type or fingerprint
+      text: Try “GitHub token” or a short fingerprint like #7e4b9c2a. Use the fingerprint from a placeholder when you have it. Leave the secret value out of the search.
+      text: 2
+      text: Choose a session
+      text: Check the project, harness, and date. Open a matching event to see what happened around it.
+      text: 3
+      text: Inspect a covered value if needed
+      text: Select its cover to view the value. Leaving the session covers it again.
+      text: Viewing and releasing are separate actions
+      text: A model needs a separate, one-time approval in Reveals.
+          guide-link-0: Open Findings
+            label: Open Findings
+          guide-link-1: Review reveals
+            label: Review reveals

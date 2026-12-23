@@ -201,6 +201,16 @@ fn a_search_shows_the_matching_passage_with_its_findings_covered() {
     assert!(all.contains("mail ‹email› about it"), "{all}");
     assert!(!all.contains("Tidy the notes"), "{all}");
     assert!(!all.contains(&fake_email()), "{all}");
+
+    press(&mut rt, "jump-0");
+    assert_eq!(run_jobs(&mut rt, &core), ["tags", "read session"]);
+    assert_eq!(
+        rt.state.sessions.open.as_ref().unwrap().key,
+        "claude-code/aaaa"
+    );
+    assert!(!everything(&rt).contains(&fake_email()));
+    press(&mut rt, "back");
+    assert!(everything(&rt).contains("1 session matches"));
 }
 
 #[test]
@@ -526,15 +536,18 @@ fn a_tag_edit_shows_nothing_of_a_card_rewritten_meanwhile_and_its_refresh_waits_
         let r = s.sessions.results.as_mut().unwrap();
         r.rows.truncate(1);
         r.next = Some(1);
-        sessions::more(s);
     });
+    settle(&mut rt);
+    press(&mut rt, "more");
     run_jobs(&mut rt, &core);
     assert!(rt.state.sessions.tags.iter().any(|t| t.tag == "cleanup"));
 }
 
 #[test]
 fn every_filter_the_spec_names_is_on_the_screen() {
-    let rt = runtime_sized(fixture::sessions_listed(), (1080.0, 1400.0));
+    let mut rt = runtime_sized(fixture::sessions_listed(), (860.0, 600.0));
+    assert!(rt.find("filter-model").is_none());
+    press(&mut rt, "more-filters");
     for key in [
         "search",
         "filter-harness-trigger",
@@ -650,6 +663,55 @@ fn leaving_the_screen_covers_every_finding_again() {
     press(&mut rt, "nav-overview");
     press(&mut rt, "nav-sessions");
     assert_eq!(revealed(&rt), 0);
+}
+
+#[test]
+fn find_in_session_focuses_the_field_and_centres_a_match_in_an_unmounted_block() {
+    let mut rt = runtime(fixture::session_long(60, 1));
+    rt.on_key = Some(sessions::on_key);
+    assert!(
+        rt.find("block-37").is_none(),
+        "target begins outside the viewport"
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('f'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    settle(&mut rt);
+    rt.paste("BUILD STEP 1499");
+    settle(&mut rt);
+    rt.key(rune::Key::Enter.into());
+    settle(&mut rt);
+    assert!(shows(&rt, "1 of 60"), "{:?}", texts(&rt));
+    let (_, y) = rt.find("reader-match").expect("centered text match");
+    assert!(
+        (300.0..720.0).contains(&y),
+        "match was outside the viewport at {y}"
+    );
+
+    press(&mut rt, "next-match");
+    assert!(shows(&rt, "2 of 60"));
+    press(&mut rt, "prev-match");
+    assert!(shows(&rt, "1 of 60"));
+}
+
+#[test]
+fn find_matches_cover_metadata_without_searching_the_hidden_value() {
+    let s = fixture::session_covered();
+    let doc = s.sessions.open.as_ref().unwrap().doc().unwrap();
+    let m = doc.events[3].marks.first().unwrap();
+    let fp = doc.fingerprint(m).unwrap();
+    let hits = doc.find(&format!("#{}", fp.short()));
+    assert_eq!(hits.first().unwrap().block, 3);
+    assert!(doc.find(&fixture::fake_bearer()).is_empty());
+    assert_eq!(
+        doc.find("bearer").iter().filter(|m| m.block == 3).count(),
+        2,
+        "both the visible label and the cover's type match"
+    );
 }
 
 #[test]

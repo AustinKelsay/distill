@@ -29,8 +29,9 @@ pub fn dump(rt: &Runtime<State>) -> String {
             .count();
         let name = e.key.clone().unwrap_or_else(|| e.role.to_string());
         out.push_str(&format!(
-            "{}{name}: {}\n",
+            "{}{name}:{}{}\n",
             "  ".repeat(depth.saturating_sub(1)),
+            if shown.is_empty() { "" } else { " " },
             shown.replace('\n', "\\n")
         ));
     }

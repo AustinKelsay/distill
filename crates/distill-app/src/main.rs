@@ -11,6 +11,7 @@
 
 mod cover;
 mod fixture;
+mod icons;
 mod jobs;
 mod nav;
 mod screens;
@@ -39,6 +40,7 @@ pub struct State {
     /// Why the config could not be read, when it exists but doesn't load.
     pub config_error: Option<String>,
     pub setup: setup::SetupState,
+    pub guide: screens::guide::GuideState,
     pub overview: overview::OverviewState,
     pub sessions: sessions::SessionsState,
     pub findings: findings::FindingsState,
@@ -63,6 +65,7 @@ impl State {
         };
         State {
             screen,
+            guide: Default::default(),
             setup: setup::SetupState::new(config.as_ref()),
             home,
             config,
@@ -188,6 +191,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     for land in landed {
         land(s);
     }
+    let changed = sessions::poll_jump(s, tx) || changed;
     let waits = [overview::refresh(s, clock), reveals::refresh(s, clock)];
     if let Some(wait) = waits.into_iter().flatten().reduce(f64::min) {
         tx.wake_after(Duration::from_secs_f64(wait));
@@ -203,8 +207,34 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn on_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if sessions::on_key(s, key, tx) {
+        return true;
+    }
+    if !key.is_command('f')
+        || key.mods.shift
+        || key.mods.alt
+        || (cfg!(target_os = "macos") && key.mods.ctrl)
+    {
+        return false;
+    }
+    let field = match s.screen {
+        Screen::Guide => "guide-search",
+        Screen::ReadLog => "log-query",
+        Screen::Findings => "findings-search",
+        Screen::Sessions if s.sessions.open.is_none() => "search",
+        _ => return false,
+    };
+    tx.focus(field, true);
+    true
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Paint::new(cx.system_dark(), cx.env().scale);
+    let mut p = Paint::new(cx.system_dark(), cx.env().scale);
+    if let Some([width, _]) = cx.layout_size("window") {
+        p.width = width;
+    }
+    cx.focus_ring(2.0, 2.0, p.brand);
     let mut layer = Vec::new();
     let entry = nav::entry(s.screen);
     let body = (entry.view)(s, &p, &mut layer)
@@ -230,6 +260,7 @@ pub fn spec() -> AppSpec<State> {
         scenes: fixture::SCENES,
         setup: Some(start),
         poll: Some(poll),
+        on_key: Some(on_key),
         // Space Grotesk (SIL Open Font License, assets/SpaceGrotesk-OFL.txt) in place of
         // Rune's Inter; code stays in the system's monospace (SF Mono on macOS).
         fonts: &[include_bytes!("../assets/SpaceGrotesk.ttf")],

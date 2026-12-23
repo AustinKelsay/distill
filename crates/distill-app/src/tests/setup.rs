@@ -331,6 +331,9 @@ fn personal_terms_and_excluded_paths_are_added_and_removed() {
     assert_eq!(rt.state.setup.draft.privacy.personal_terms, ["Jo Example"]);
 
     type_into(&mut rt, |s| &mut s.setup.exclude, "/work/client-x");
+    let (x, y) = rt.find("step-scroll-4").expect("privacy form");
+    rt.wheel(x, y, -550.0);
+    settle(&mut rt);
     press(&mut rt, "add-exclude");
     assert_eq!(
         rt.state.setup.draft.privacy.exclude_paths,
@@ -1300,4 +1303,22 @@ fn a_check_lands_only_on_the_spoke_as_it_was_when_pressed() {
     assert_eq!(text_of(&rt, "machine-0/check"), "Checking…");
     land(&mut rt, new, "me@nas.lan's");
     assert_eq!(text_of(&rt, "machine-0/checked"), "me@nas.lan's");
+}
+
+#[test]
+fn the_steps_and_footer_stay_in_view_at_minimum_size() {
+    let mut rt = runtime_sized(fixture::fresh(), (860.0, 600.0));
+    step(&mut rt, "Schedule");
+    let (_, finish) = rt.find("finish").expect("finish in the footer");
+    assert!(finish < 600.0);
+
+    step(&mut rt, "Models");
+    let (x, y) = rt.find("card-model-trigger").expect("model control");
+    assert!(x < 860.0 && y < finish);
+    press(&mut rt, "card-model-trigger");
+    choose(&mut rt, "qwen-small:4b");
+    assert_eq!(
+        rt.state.setup.draft.steward.card_model.as_deref(),
+        Some("qwen-small:4b")
+    );
 }

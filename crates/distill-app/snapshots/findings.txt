@@ -1,12 +1,11 @@
         title: DISTILL
-      text: Your session archive
       nav: Screens
-        nav-setup: Setup
-        text: Setup
+      text: ARCHIVE
         nav-overview: Overview
         text: Overview
         nav-sessions: Sessions
         text: Sessions
+      text: PRIVACY
         nav-findings: Findings
         text: Findings
         nav-reveals: Reveals, 2 waiting
@@ -14,35 +13,51 @@
         text: 2
         nav-read-log: Read log
         text: Read log
+        nav-setup: Setup
+        text: Setup
         nav-guide: Guide
         text: Guide
-        heading: Findings
-      text: Every value found in the archive, by fingerprint: what to rotate, and where it appears. Values are never shown here; open a session to see one.
-          filter-kind-trigger: Kind
-            text: Exposed secrets
-          filter-harness-trigger: Harness
-            text: Any harness
-          filter-order-trigger: Sort
-            text: Most sessions first
-              input: 
-              input: 
-          apply: Apply
-            label: Apply
+    text: Local archive
+    text: Last sweep 12 min ago
+      heading: Findings
+    text: Values hidden
+        findings-tab-secrets: Exposed secrets, 4
+        text: Exposed secrets
+        text: 4
+        findings-tab-details: Personal details, 88
+        text: Personal details
+        text: 88
+        findings-tab-all: All findings
+        text: All findings
+          input:
+        action: Clear
+      findings-submit: Search
+        label: Search
+        filter-harness-trigger: Harness
+          text: All harnesses
+        findings-more-filters: More filters
+          label: More filters
         summary: 4 fingerprints
-        pending: 3 sessions not scanned yet, or scanned by an older detector, so not counted here; the next scheduled run scans them.
-            fingerprint: #a1a1a1a1
-            kinds: ‹anthropic key›
-            spread: 4 sessions
-            facts: Claude Code, Codex · First seen Sep 2, 2026, last seen Nov 14, 2026
-            fingerprint: #b2b2b2b2
-            kinds: ‹github token›
-            spread: 2 sessions
-            facts: Claude Code · First seen Oct 20, 2026, last seen Nov 3, 2026
-            fingerprint: #c3c3c3c3
-            kinds: ‹assigned secret›
-            spread: 1 session
-            facts: Codex · First seen Nov 12, 2026, last seen Nov 12, 2026
-            fingerprint: #d4d4d4d4
-            kinds: ‹bearer› ‹credential field›
-            spread: 1 session
-            facts: T3 Code · First seen Aug 30, 2026, last seen Aug 30, 2026
+        filter-order-trigger: Sort findings
+          text: Most sessions
+          finding-0: Anthropic key, #a1a1a1a1, 4 sessions
+          text: Anthropic key
+          text: #a1a1a1a1
+          text: 4 sessions
+          text: Nov 14
+          finding-1: GitHub token, #b2b2b2b2, 2 sessions
+          text: GitHub token
+          text: #b2b2b2b2
+          text: 2 sessions
+          text: Nov 3
+          finding-2: Assigned secret, #c3c3c3c3, 1 session
+          text: Assigned secret
+          text: #c3c3c3c3
+          text: 1 session
+          text: Nov 12
+          finding-3: Bearer token · Credential field, #d4d4d4d4, 1 session
+          text: Bearer token · Credential field
+          text: #d4d4d4d4
+          text: 1 session
+          text: Aug 30
+      text: 3 sessions waiting for the next scheduled scan and excluded from these results.

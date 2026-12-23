@@ -1,12 +1,11 @@
         title: DISTILL
-      text: Your session archive
       nav: Screens
-        nav-setup: Setup
-        text: Setup
+      text: ARCHIVE
         nav-overview: Overview
         text: Overview
         nav-sessions: Sessions
         text: Sessions
+      text: PRIVACY
         nav-findings: Findings
         text: Findings
         nav-reveals: Reveals, 2 waiting
@@ -14,64 +13,66 @@
         text: 2
         nav-read-log: Read log
         text: Read log
+        nav-setup: Setup
+        text: Setup
         nav-guide: Guide
         text: Guide
+    text: Local archive
+    text: Last sweep 12 min ago
       text: Overview
         sweep: Last sweep 12 min ago
           last-sweep: Last sweep 12 min ago
         refresh: Refresh
-          label: Refresh
+        text: Refresh
           text: Sessions
             value: 5,529
           text: Raw archive
             value: 2.6 GB
-          text: Harnesses captured
+          text: Harnesses
             value: 6
-        machines: Machines
-            title: Machines
-            machines-note: Linked machines this primary machine pulls captures from over SSH
-          text: Machine
-          text: Health
-          text: Sessions
-          text: Archive
-          text: Last capture
-          text: Last pull
-          text: nas
-            health: OK
-            sessions: 212
-            size: 48.0 MB
-            last: 20 min ago
-            pulled: 5 min ago
-            note: me@nas.example · 1,204 captures
-          text: build-box
-            health: Warning
-            sessions: 37
-            size: 6.2 MB
-            last: yesterday
-            pulled: yesterday
-            note: me@build-box.example · 41 captures · the last pull failed: ssh me@build-box.example: Connection refused
-        progress: Progress
-            title: Progress
+        text: Review
+        text: 2 reveal requests wait for you
+        text: Review the requested values and who can collect them.
+          open-reveals: Review requests
+          text: Review requests
+        text: 37 secret occurrences detected
+        text: Browse the affected sessions with values covered.
+          open-findings: Browse findings
+          text: Browse findings
+        text: 212 session updates awaiting backup
+        text: Last backup to share was yesterday.
+          review-backups: View backups
+          text: View backups
+        text: Archive progress
+          jump-runs: Recent runs
+          text: Recent runs
           text: Scan for findings
-              value: 5,529 of 5,529 scanned
-              percent: 100%
+            value: 5,529 of 5,529 scanned
+            percent: 100%
             detail: 37 secrets found
           text: Word index
-              value: 5,490 of 5,529 indexed
-              percent: 99%
+            value: 5,490 of 5,529 indexed
+            percent: 99%
             detail: 39 waiting · 212 MB
           text: Cards
-              value: 1,212 of 5,300 with a card
-              percent: 22%
+            value: 1,212 of 5,300 with a card
+            percent: 22%
             detail: 4,088 waiting · 6 to retry · qwen-small:4b
           text: Semantic index
-              value: 900 of 5,300 in semantic index
-              percent: 16%
+            value: 900 of 5,300 in semantic index
+            percent: 16%
             detail: 4,400 waiting · 5.5 MB · embed-text:v1
           text: Detail scan
-              value: 640 of 5,529 checked by the model
-              percent: 11%
+            value: 640 of 5,529 checked by the model
+            percent: 11%
             detail: 4,889 waiting · 2 to retry · 88 personal details found · qwen-small:4b
+          jump-machines: Machines
+          text: Machines
+          jump-backups: Backups
+          text: Backups
+          jump-activity: What left this machine
+          text: What left this machine
+        text: Hourly schedule
         backups: Backups
             title: Backups
           text: drive
@@ -122,11 +123,6 @@
             what: Sweep on its own
             status: OK
             text: OK
-        reveals: Reveal requests
-            title: Reveal requests
-            message: 2 reveal requests wait for you
-            open-reveals: Open reveals
-              label: Open reveals
         left: What left this machine
             title: What left this machine
             name: Where
@@ -144,6 +140,29 @@
             name: Stayed on this machine
             day: 96 reads, 30 sessions
             week: 702 reads, 260 sessions
+        machines: Machines
+            title: Machines
+            machines-note: Linked machines this primary machine pulls captures from over SSH
+          text: Machine
+          text: Health
+          text: Sessions
+          text: Archive
+          text: Last capture
+          text: Last pull
+          text: nas
+            health: OK
+            sessions: 212
+            size: 48.0 MB
+            last: 20 min ago
+            pulled: 5 min ago
+            note: me@nas.example · 1,204 captures
+          text: build-box
+            health: Warning
+            sessions: 37
+            size: 6.2 MB
+            last: yesterday
+            pulled: yesterday
+            note: me@build-box.example · 41 captures · the last pull failed: ssh me@build-box.example: Connection refused
         harnesses: Harnesses
             title: Harnesses
             mismatch: No format mismatch

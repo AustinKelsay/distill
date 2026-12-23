@@ -153,61 +153,140 @@ pub fn fingerprints(
     page: Page,
 ) -> Result<Answer<Fingerprints>> {
     let answer = gate(home, runtime, reader, || {
-        let stored = stored(home)?;
-        let mut groups: BTreeMap<Fingerprint, Group> = BTreeMap::new();
-        for (facts, findings) in stored.sessions.iter().filter(|(m, _)| filter.matches(m)) {
-            for f in findings.all().filter(|f| filter.kinds.admit(f.kind)) {
-                let g = groups.entry(f.fingerprint.clone()).or_default();
-                g.kinds.insert(f.kind);
-                g.sessions.insert(facts.key());
-                g.harnesses.insert(facts.harness);
-                let (start, end) = times(facts);
-                g.first_seen = earliest(g.first_seen, start);
-                g.last_seen = latest(g.last_seen, end);
-            }
-        }
-        let mut rows: Vec<Spread> = groups
-            .into_iter()
-            .map(|(fingerprint, g)| Spread {
-                fingerprint,
-                kinds: g.kinds.into_iter().collect(),
-                sessions: g.sessions.len() as u64,
-                harnesses: g.harnesses.into_iter().collect(),
-                first_seen: g.first_seen,
-                last_seen: g.last_seen,
-            })
-            .collect();
-        let recency = |s: &Spread| std::cmp::Reverse(s.last_seen);
-        match order {
-            Order::Spread => rows.sort_by(|a, b| {
-                b.sessions
-                    .cmp(&a.sessions)
-                    .then(recency(a).cmp(&recency(b)))
-                    .then(a.fingerprint.cmp(&b.fingerprint))
-            }),
-            Order::Recent => rows.sort_by(|a, b| {
-                recency(a)
-                    .cmp(&recency(b))
-                    .then(b.sessions.cmp(&a.sessions))
-                    .then(a.fingerprint.cmp(&b.fingerprint))
-            }),
-        }
-        let total = rows.len() as u64;
-        let rows: Vec<Spread> = rows
-            .into_iter()
-            .skip(page.offset)
-            .take(page.limit.min(PAGE_MAX))
-            .collect();
-        let end = page.offset + rows.len();
-        Ok(Fingerprints {
-            next: ((end as u64) < total && !rows.is_empty()).then_some(end),
-            rows,
-            total,
-            pending: stored.pending,
-        })
+        Ok(grouped(&stored(home)?, filter, order, page, ""))
     });
     log(home, runtime, reader, &answer, |f| (f.rows.len() as u64, 0))?;
     answer
+}
+
+/// The owner's search page and distinct fingerprints per category in the
+/// selected machines, harnesses and dates, before applying the type or query.
+#[derive(Debug)]
+pub struct FindingSearch {
+    pub page: Fingerprints,
+    pub secrets: u64,
+    pub personal_details: u64,
+}
+
+/// Search only kind labels and fingerprint prefixes. Never send the query to an
+/// index, a model or the read log. Keep the whole matching group, even when
+/// the same value was detected under different kinds in different sessions.
+pub fn search_fingerprints(
+    home: &Home,
+    runtime: &LocalRuntime,
+    reader: &Caller,
+    filter: &FindingFilter,
+    order: Order,
+    page: Page,
+    query: &str,
+) -> Result<Answer<FindingSearch>> {
+    let answer = gate(home, runtime, reader, || {
+        let stored = stored(home)?;
+        let mut secrets = BTreeSet::new();
+        let mut details = BTreeSet::new();
+        for (_, findings) in stored
+            .sessions
+            .iter()
+            .filter(|(facts, _)| filter.matches(facts))
+        {
+            for f in findings.all() {
+                if f.is_secret() {
+                    secrets.insert(&f.fingerprint);
+                } else {
+                    details.insert(&f.fingerprint);
+                }
+            }
+        }
+        Ok(FindingSearch {
+            secrets: secrets.len() as u64,
+            personal_details: details.len() as u64,
+            page: grouped(&stored, filter, order, page, query),
+        })
+    });
+    log(home, runtime, reader, &answer, |f| {
+        (f.page.rows.len() as u64, 0)
+    })?;
+    answer
+}
+
+fn grouped(
+    stored: &Stored,
+    filter: &FindingFilter,
+    order: Order,
+    page: Page,
+    query: &str,
+) -> Fingerprints {
+    let mut groups: BTreeMap<Fingerprint, Group> = BTreeMap::new();
+    for (facts, findings) in stored.sessions.iter().filter(|(m, _)| filter.matches(m)) {
+        for f in findings.all().filter(|f| filter.kinds.admit(f.kind)) {
+            let g = groups.entry(f.fingerprint.clone()).or_default();
+            g.kinds.insert(f.kind);
+            g.sessions.insert(facts.key());
+            g.harnesses.insert(facts.harness);
+            let (start, end) = times(facts);
+            g.first_seen = earliest(g.first_seen, start);
+            g.last_seen = latest(g.last_seen, end);
+        }
+    }
+    let query = query.trim().to_ascii_lowercase();
+    if !query.is_empty() {
+        let prefix = query.strip_prefix('#').unwrap_or(&query);
+        let words = query.replace(['_', '-'], " ");
+        let kinds: BTreeSet<_> = Kind::ALL
+            .into_iter()
+            .filter(|kind| {
+                let label = match kind {
+                    Kind::Bearer => "bearer token".into(),
+                    Kind::Jwt => "jwt json web token".into(),
+                    _ => kind.name().replace('_', " "),
+                };
+                words.split_whitespace().all(|word| label.contains(word))
+                    && !words.trim().is_empty()
+            })
+            .collect();
+        groups.retain(|fp, group| {
+            (!prefix.is_empty() && fp.matches(prefix)) || !group.kinds.is_disjoint(&kinds)
+        });
+    }
+    let mut rows: Vec<Spread> = groups
+        .into_iter()
+        .map(|(fingerprint, g)| Spread {
+            fingerprint,
+            kinds: g.kinds.into_iter().collect(),
+            sessions: g.sessions.len() as u64,
+            harnesses: g.harnesses.into_iter().collect(),
+            first_seen: g.first_seen,
+            last_seen: g.last_seen,
+        })
+        .collect();
+    let recency = |s: &Spread| std::cmp::Reverse(s.last_seen);
+    match order {
+        Order::Spread => rows.sort_by(|a, b| {
+            b.sessions
+                .cmp(&a.sessions)
+                .then(recency(a).cmp(&recency(b)))
+                .then(a.fingerprint.cmp(&b.fingerprint))
+        }),
+        Order::Recent => rows.sort_by(|a, b| {
+            recency(a)
+                .cmp(&recency(b))
+                .then(b.sessions.cmp(&a.sessions))
+                .then(a.fingerprint.cmp(&b.fingerprint))
+        }),
+    }
+    let total = rows.len() as u64;
+    let rows: Vec<Spread> = rows
+        .into_iter()
+        .skip(page.offset)
+        .take(page.limit.min(PAGE_MAX))
+        .collect();
+    let end = page.offset + rows.len();
+    Fingerprints {
+        next: ((end as u64) < total && !rows.is_empty()).then_some(end),
+        rows,
+        total,
+        pending: stored.pending,
+    }
 }
 
 impl Fingerprints {
@@ -332,13 +411,40 @@ pub fn where_found(
     reader: &Caller,
     asked: &str,
 ) -> Result<Answer<Lookup>> {
+    where_found_filtered(
+        home,
+        runtime,
+        reader,
+        asked,
+        &FindingFilter {
+            kinds: Kinds::All,
+            ..Default::default()
+        },
+    )
+}
+
+/// Look up the sessions and events represented by a filtered findings row.
+pub fn where_found_filtered(
+    home: &Home,
+    runtime: &LocalRuntime,
+    reader: &Caller,
+    asked: &str,
+    filter: &FindingFilter,
+) -> Result<Answer<Lookup>> {
     let answer = gate(home, runtime, reader, || {
         let stored = stored(home)?;
         let prefix = asked.trim().trim_start_matches('#');
         let mut found: BTreeMap<Fingerprint, (BTreeSet<Kind>, Vec<Appearance>)> = BTreeMap::new();
-        for (facts, findings) in &stored.sessions {
+        for (facts, findings) in stored
+            .sessions
+            .iter()
+            .filter(|(facts, _)| filter.matches(facts))
+        {
             let mut here: BTreeMap<&Fingerprint, BTreeSet<u64>> = BTreeMap::new();
-            for f in findings.all().filter(|f| f.fingerprint.matches(prefix)) {
+            for f in findings
+                .all()
+                .filter(|f| filter.kinds.admit(f.kind) && f.fingerprint.matches(prefix))
+            {
                 here.entry(&f.fingerprint).or_default().insert(f.event);
                 found
                     .entry(f.fingerprint.clone())
@@ -868,6 +974,64 @@ mod tests {
         assert_eq!(on("NAS"), [1]);
         assert_eq!(on("hub"), [1]);
         assert_eq!(on("box"), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn metadata_search_precedes_pagination_and_inspector_respects_scope() {
+        let token = github(1);
+        let mut linked = session(Harness::Codex, "s2", "2026-11-02T09:00:00Z", &[&token]);
+        linked.machine = Some("nas");
+        let (_d, home) = home_with(&[
+            session(
+                Harness::ClaudeCode,
+                "s1",
+                "2026-11-01T09:00:00Z",
+                &[&fake(1), &token, &github(2)],
+            ),
+            linked,
+        ]);
+        let search = |q: &str, offset| {
+            let Answer::Served(list) = search_fingerprints(
+                &home,
+                &local(),
+                &Caller::Owner,
+                &FindingFilter::default(),
+                Order::Spread,
+                Page { offset, limit: 1 },
+                q,
+            )
+            .unwrap() else {
+                panic!("owner refused")
+            };
+            assert_eq!(list.secrets, 3);
+            list.page
+        };
+        let first = search("GitHub token", 0);
+        assert_eq!((first.total, first.next), (2, Some(1)));
+        assert_eq!(search("github_token", 1).rows[0].sessions, 1);
+        let fp = &first.rows[0].fingerprint;
+        assert_eq!(
+            search(&format!("#{}", fp.short().to_uppercase()), 0).rows,
+            first.rows
+        );
+        assert_eq!(search(&token, 0).total, 0);
+        assert!(
+            !std::fs::read_to_string(home.read_log_path())
+                .unwrap()
+                .contains(&token)
+        );
+        let filter = FindingFilter {
+            machine: Some("nas".into()),
+            ..Default::default()
+        };
+        let Answer::Served(found) =
+            where_found_filtered(&home, &local(), &Caller::Owner, fp.as_str(), &filter).unwrap()
+        else {
+            panic!("owner refused")
+        };
+        let locations = &found.found[0].sessions;
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].machine.as_deref(), Some("nas"));
     }
 
     fn owner_lookup(home: &Home, asked: &str) -> Lookup {

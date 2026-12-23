@@ -9,14 +9,14 @@
 //! then reload the list; a request answered elsewhere, or expired, says so.
 
 use distill_core::reveal::{self, Request};
-use rune::{El, ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 
 use crate::State;
 use crate::cover::chip;
 use crate::jobs::{self, Job};
 use crate::nav::Screen;
-use crate::screens::sessions;
+use crate::screens::{read_log, sessions};
 use crate::ui::{Paint, ago, count, left, pill};
 
 /// How often the list reloads while it shows: requests arrive while the app is open.
@@ -103,7 +103,7 @@ fn cancel(s: &mut State) {
 /// Approve or deny request `id`, then reload the list.
 fn answer(s: &mut State, id: &str, approve: bool) {
     let st = &mut s.reveals;
-    if st.answering.is_some() {
+    if st.answering.is_some() || (approve && st.confirming.as_deref() != Some(id)) {
         return;
     }
     st.answering = Some(id.to_string());
@@ -174,17 +174,36 @@ pub fn view(s: &State, p: &Paint, _: &mut Vec<El>) -> El {
         .px(28.0)
         .pt(20.0)
         .pb(16.0)
-        .gap(4.0)
+        .gap(8.0)
         .child(
-            text("Reveals")
-                .key("heading")
-                .font(p.title())
-                .color(p.ink()),
+            row()
+                .w_full()
+                .h(37.0)
+                .center_y()
+                .gap(10.0)
+                .child(
+                    text("Reveals")
+                        .key("heading")
+                        .font(p.title())
+                        .color(p.ink()),
+                )
+                .children(
+                    st.requests
+                        .as_ref()
+                        .filter(|rs| !rs.is_empty())
+                        .map(|rs| pill(p, &format!("{} pending", rs.len()), p.k.c.warning)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("View history")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(read_log::reveal_history)
+                        .build(&p.k)
+                        .key("reveal-history"),
+                ),
         )
         .child(p.note(
-            "A model at a trusted provider asks for the real value of specific secrets. \
-             Approving releases only those values, to that caller, once, before the request \
-             expires; denying releases nothing. No value is shown here.",
+            "Only you can approve a release. Opening a session keeps the requested values covered.",
         ));
     if let Some(n) = &st.notice {
         head = head.child(
@@ -235,65 +254,71 @@ pub fn view(s: &State, p: &Paint, _: &mut Vec<El>) -> El {
         )
 }
 
-/// One field of a request: a label on the left, what it says on the right.
-fn field(p: &Paint, key: &str, label: &str, value: El) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .gap(12.0)
-        .child(
-            text(label)
-                .font(p.caption())
-                .color(p.muted())
-                .w(80.0)
-                .a11y_hidden(),
-        )
-        .child(value.grow(1.0).min_w(0.0))
-}
-
 fn request(s: &State, r: &Request, p: &Paint) -> El {
     let st = &s.reveals;
     let n = r.secrets.len() as u64;
+    let caller = r.caller.to_string();
     let head = row()
         .key("head")
         .w_full()
-        .gap(10.0)
+        .gap(12.0)
         .center_y()
-        .justify_between()
         .child(
-            text(format!("{} asks for {}", r.caller, count(n, "secret")))
-                .key("asks")
-                .font(p.heading())
-                .color(p.ink())
-                .wrap()
+            row()
+                .size(38.0, 38.0)
+                .radius(9.0)
+                .fill(p.t.hover)
+                .center()
+                .child(p.icon("cloud", 18.0, p.k.c.info.icon)),
+        )
+        .child(
+            col()
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(caller.clone())
+                        .key("caller")
+                        .font(rune::TextStyle::new(18.0, 620.0).lh(23.0))
+                        .color(p.ink())
+                        .wrap(),
+                )
+                .child(p.note(format!(
+                    "Requests {} · Asked {}",
+                    count(n, "secret"),
+                    ago(&r.made_at, s.now())
+                ))),
         )
         .child(pill(p, &left(&r.expires_at, s.now()), p.k.c.warning).key("left"));
 
-    let mut secrets = col().gap(4.0);
+    let mut secrets = row().flex_wrap().gap(6.0).grow(1.0).min_w(0.0);
     for (i, x) in r.secrets.iter().enumerate() {
         secrets = secrets.child(
-            text(format!("{}  #{}", chip(x.kind), x.fingerprint.short()))
+            row()
                 .key(format!("secret-{i}"))
-                .font(p.mono())
-                .color(p.ink()),
+                .gap(7.0)
+                .center_y()
+                .px(9.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(p.t.hover)
+                .child(p.icon("lock", 13.0, p.muted()))
+                .child(
+                    text(format!("{}  #{}", chip(x.kind), x.fingerprint.short()))
+                        .font(p.mono())
+                        .color(p.ink())
+                        .wrap(),
+                ),
         );
     }
     let id = r.id.clone();
     let key = r.session.clone();
-    let session = row()
+    let scope = row()
+        .key("secrets")
+        .w_full()
         .gap(10.0)
         .center_y()
-        .child(
-            text(r.session.clone())
-                .key("session")
-                .font(p.mono())
-                .color(p.ink())
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(secrets)
         .child(
             Button::new("Open session")
                 .variant(ButtonVariant::Ghost)
@@ -304,20 +329,48 @@ fn request(s: &State, r: &Request, p: &Paint) -> El {
                 .build(&p.k)
                 .key(format!("open-session-{id}")),
         );
-    let reason = text(format!("“{}”", r.reason))
-        .key("reason")
-        .font(p.text())
-        .color(p.ink())
-        .wrap()
-        .selectable(true);
-    let made = p
-        .note(format!(
-            "Asked {} · request {} · expires {}",
-            ago(&r.made_at, s.now()),
-            r.id,
-            when(&r.expires_at)
-        ))
-        .key("made");
+    let session = row()
+        .key("where")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(p.note("Session"))
+        .child(
+            text(r.session.clone())
+                .key("session")
+                .font(p.mono())
+                .color(p.ink())
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(p.note("Request"))
+        .child(
+            text(r.id.clone())
+                .key("request-id")
+                .font(p.mono())
+                .color(p.muted()),
+        );
+    let reason = row()
+        .key("why")
+        .w_full()
+        .gap(11.0)
+        .child(el().w(2.0).h_full().fill(p.t.separator).a11y_hidden())
+        .child(
+            col()
+                .gap(4.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(p.note("Reason from the model"))
+                .child(
+                    text(format!("“{}”", r.reason))
+                        .key("reason")
+                        .font(p.text())
+                        .color(p.ink())
+                        .wrap()
+                        .selectable(true),
+                ),
+        );
 
     let busy = st.answering.as_deref() == Some(r.id.as_str());
     let actions = if st.confirming.as_deref() == Some(r.id.as_str()) {
@@ -332,18 +385,21 @@ fn request(s: &State, r: &Request, p: &Paint) -> El {
             .fill(p.k.c.warning.bg)
             .border(p.hair, p.k.c.warning.border)
             .child(
-                text(format!(
-                    "Release {} to {} once? Only the value{} named above, nothing else.",
-                    count(n, "secret"),
-                    r.caller,
-                    if n == 1 { "" } else { "s" }
-                ))
-                .key("confirm-text")
-                .font(p.text())
-                .color(p.k.c.warning.fg)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(format!("Release {} to {caller} once?", count(n, "secret")))
+                            .key("confirm-text")
+                            .font(p.heading())
+                            .color(p.k.c.warning.fg)
+                            .wrap(),
+                    )
+                    .child(p.note(format!(
+                        "The caller can collect only these values before {}.",
+                        when(&r.expires_at)
+                    ))),
             )
             .child(
                 Button::new("Cancel")
@@ -366,7 +422,8 @@ fn request(s: &State, r: &Request, p: &Paint) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .justify_end()
+            .child(p.note(format!("Expires {}", when(&r.expires_at))))
+            .child(el().grow(1.0))
             .child(
                 Button::new("Deny")
                     .disabled(busy)
@@ -375,12 +432,15 @@ fn request(s: &State, r: &Request, p: &Paint) -> El {
                     .key(format!("deny-{}", r.id)),
             )
             .child(
-                Button::new(if busy { "Answering…" } else { "Approve…" })
-                    .variant(ButtonVariant::Submit)
-                    .disabled(busy)
-                    .on_press(move |s: &mut State| ask_to_approve(s, &a))
-                    .build(&p.k)
-                    .key(format!("approve-{}", r.id)),
+                Button::new(if busy {
+                    "Answering…"
+                } else {
+                    "Review release…"
+                })
+                .disabled(busy)
+                .on_press(move |s: &mut State| ask_to_approve(s, &a))
+                .build(&p.k)
+                .key(format!("approve-{}", r.id)),
             )
     };
 
@@ -389,11 +449,12 @@ fn request(s: &State, r: &Request, p: &Paint) -> El {
         .role("group")
         .label(format!("Reveal request {} from {}", r.id, r.caller))
         .w_full()
+        .padding(19.0)
+        .gap(12.0)
         .child(head)
-        .child(field(p, "secrets", "Secrets", secrets))
-        .child(field(p, "where", "Session", session))
-        .child(field(p, "why", "Reason", reason))
-        .child(made)
+        .child(scope)
+        .child(session)
+        .child(reason)
         .child(p.separator())
         .child(actions)
 }

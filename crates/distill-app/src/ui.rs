@@ -13,6 +13,8 @@ pub struct Paint {
     pub k: Kit,
     pub t: Theme,
     pub hair: f32,
+    /// Window width in logical points, for compact layouts.
+    pub width: f32,
     /// The green of the icon's drop, light enough to read on this appearance's background.
     pub brand: Color,
 }
@@ -22,18 +24,33 @@ impl Paint {
     /// the main (Submit) buttons.
     pub fn new(dark: bool, scale: f32) -> Paint {
         // Deep enough in light mode for white labels on Submit buttons (over 4.5:1).
-        let brand = if dark {
-            oklch(0.78, 0.16, 155.0)
-        } else {
-            oklch(0.48, 0.13, 155.0)
-        };
+        let tone =
+            |night, day| rune::color::hex(if dark { night } else { day }).expect("palette color");
+        let brand = tone("#73e6ad", "#08764f");
+        let mut t = tok::theme(dark);
+        t.bg = tone("#111316", "#ffffff");
+        t.card = tone("#191c20", "#f6f8f9");
+        t.card_border = tone("#2b2f34", "#dfe5e7");
+        t.separator = t.card_border;
+        t.text = tone("#f3f5f6", "#1d262b");
+        t.text_secondary = tone("#a5adb6", "#55616c");
         let mut k = Kit::neutral(dark);
         let on_brand = if dark {
             oklch(0.2, 0.04, 155.0)
         } else {
             Color::WHITE
         };
+        k.ty.small = TextStyle::new(12.0, 430.0).lh(16.0);
+        k.ty.small_medium = TextStyle::new(12.0, 550.0).lh(16.0);
         let c = &mut k.c;
+        c.text_base = t.text;
+        c.text_muted = t.text_secondary;
+        c.text_faint = tone("#929ba6", "#65707a");
+        c.icon_muted = t.text_secondary;
+        c.bg_base = tone("#1b1f24", "#ffffff");
+        c.bg_button_neutral = tone("#20252b", "#ffffff");
+        c.layer_01 = t.card;
+        c.border_base = tone("#3b424a", "#cdd5da");
         c.bg_accent = brand;
         c.text_accent = brand;
         c.icon_accent = brand;
@@ -48,12 +65,24 @@ impl Paint {
             c.submit_hover = Color::BLACK.alpha(0.08);
             c.contrast_pressed = Color::BLACK.alpha(0.12);
         }
+        k.elevation = k.elevation.with_input([rune::Shadow {
+            spread: 1.0,
+            color: c.border_base,
+            ..Default::default()
+        }]);
         Paint {
             k,
-            t: tok::theme(dark),
+            t,
+            width: 1080.0,
             hair: 1.0 / scale.max(1.0),
             brand,
         }
+    }
+
+    pub fn icon(&self, name: &str, size: f32, color: Color) -> El {
+        rune::icon(crate::icons::glyph(name), size)
+            .color(color)
+            .a11y_hidden()
     }
 
     /// The brand's green, faint: a tint behind something chosen or counted.
@@ -115,7 +144,7 @@ impl Paint {
     }
 
     pub fn title(&self) -> TextStyle {
-        TextStyle::new(20.0, 650.0).lh(26.0)
+        TextStyle::new(26.0, 650.0).lh(33.0).tracking(-0.7)
     }
     /// DISTILL, written as the brand: heavy and spaced out, as an acronym.
     pub fn wordmark(&self, size: f32) -> TextStyle {
@@ -124,7 +153,7 @@ impl Paint {
             .tracking(size * 0.12)
     }
     pub fn heading(&self) -> TextStyle {
-        TextStyle::new(13.0, 600.0).lh(18.0)
+        TextStyle::new(14.0, 620.0).lh(20.0)
     }
     pub fn text(&self) -> TextStyle {
         self.k.ty.ui
@@ -136,7 +165,7 @@ impl Paint {
         TextStyle::new(12.0, 450.0).mono().lh(18.0)
     }
     pub fn stat(&self) -> TextStyle {
-        TextStyle::new(24.0, 650.0).lh(30.0).features("'tnum' 1")
+        TextStyle::new(29.0, 650.0).lh(35.0).features("'tnum' 1")
     }
     pub fn num(&self) -> TextStyle {
         self.k.ty.ui.features("'tnum' 1")
@@ -170,9 +199,8 @@ impl Paint {
             .padding(16.0)
             .gap(12.0)
             .fill(self.t.card)
-            .radius(12.0)
+            .radius(10.0)
             .border(self.hair, self.t.card_border)
-            .shadow(1.0, 2.0, self.t.shadow_soft)
     }
 
     /// A card with a heading row (title on the left, `trailing` on the right).
@@ -220,7 +248,7 @@ impl Paint {
             .min_w(18.0)
             .px(5.0)
             .center()
-            .radius(9.0)
+            .radius(6.0)
             .fill(self.k.c.warning.bg)
             .border(self.hair, self.k.c.warning.border)
             .child(
@@ -252,7 +280,7 @@ pub fn pill(p: &Paint, label: &str, role: rune_kit::StateColors) -> El {
         .h(20.0)
         .px(8.0)
         .center()
-        .radius(10.0)
+        .radius(5.0)
         .fill(role.bg)
         .border(p.hair, role.border)
         .child(

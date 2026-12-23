@@ -21,7 +21,7 @@ use distill_core::read::{
 };
 use distill_core::tags;
 use distill_core::trust::Caller;
-use rune::{El, TextEdit};
+use rune::{El, Key, KeyEvent, TextEdit, Tx};
 
 use crate::State;
 use crate::jobs::{self, Job};
@@ -37,10 +37,13 @@ pub struct SessionsState {
     /// Words to search for; empty lists the archive newest first.
     pub query: TextEdit,
     pub filters: Filters,
+    pub filters_expanded: bool,
     /// The filter menu that is open, by key.
     pub menu: Option<&'static str>,
     /// The last list or search; None until the first lands.
     pub results: Option<Results>,
+    /// The filters that produced the current page, independent of draft edits.
+    applied: Option<Filter>,
     pub loading: bool,
     pub error: Option<String>,
     /// Why the filters can't be used as written.
@@ -49,6 +52,8 @@ pub struct SessionsState {
     pub version: u64,
     /// The session being read, if one is open.
     pub open: Option<Open>,
+    /// Only the most recent request from another screen may open the reader.
+    cross_open: u64,
     /// The tags in use on the sessions the other filters match, most used first (#157).
     pub tags: Vec<TagCount>,
     /// The filter `tags` was last asked for, without its tag.
@@ -159,6 +164,23 @@ pub struct Open {
     pub tag_error: Option<String>,
     /// Whether a tag edit is being written.
     pub tagging: bool,
+    find: Find,
+    jump: Option<Jump>,
+    event_block: Option<usize>,
+    pending_scroll: bool,
+}
+
+#[derive(Default)]
+struct Find {
+    edit: TextEdit,
+    query: String,
+    hits: Vec<doc::Match>,
+    current: usize,
+}
+
+struct Jump {
+    event: u64,
+    query: String,
 }
 
 impl Open {
@@ -168,6 +190,131 @@ impl Open {
             _ => None,
         }
     }
+
+    fn start_at_event(&mut self) {
+        let Some(jump) = self.jump.take() else { return };
+        let Some(doc) = self.doc() else { return };
+        let block = doc.event_block(jump.event);
+        let hits = doc.find(&jump.query);
+        self.event_block = block;
+        let chosen = block.and_then(|b| {
+            let doc = self.doc()?;
+            hits.iter()
+                .position(|hit| doc.blocks[hit.block].event == doc.blocks[b].event)
+        });
+        // A search passage can use individual words from a multi-word query. When the
+        // whole query isn't on the target event, still land on that event.
+        if let Some(current) = chosen {
+            let query = jump
+                .query
+                .strip_prefix('#')
+                .filter(|f| f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map_or_else(|| jump.query.clone(), |f| format!("#{}", &f[..8]));
+            self.find = Find {
+                edit: TextEdit::new(&query),
+                query,
+                hits,
+                current,
+            };
+        }
+        self.pending_scroll = block.is_some();
+    }
+
+    fn scroll_to_match(&self, tx: &mut Tx) {
+        let key = if let Some(hit) = self.find.hits.get(self.find.current) {
+            format!("block-{0}/text-{0}/reader-match", hit.block)
+        } else if let Some(block) = self.event_block {
+            format!("block-{block}")
+        } else {
+            return;
+        };
+        tx.scroll_center_in_instant("events", key);
+    }
+}
+
+pub fn poll_jump(s: &mut State, tx: &mut Tx) -> bool {
+    if s.screen == Screen::Sessions
+        && let Some(o) = &mut s.sessions.open
+        && std::mem::take(&mut o.pending_scroll)
+    {
+        o.scroll_to_match(tx);
+        return true;
+    }
+    false
+}
+
+pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.screen != Screen::Sessions
+        || !s.sessions.open.as_ref().is_some_and(|o| o.doc().is_some())
+        || event.mods.alt
+        || (cfg!(target_os = "macos") && event.mods.ctrl)
+    {
+        return false;
+    }
+    if event.is_command('f') && !event.mods.shift {
+        tx.focus("session-find", true);
+        true
+    } else if event.is_command('g') {
+        step_match(s, tx, event.mods.shift);
+        true
+    } else if event.key == Key::Escape
+        && s.sessions
+            .open
+            .as_ref()
+            .is_some_and(|o| o.find.edit.focused)
+    {
+        clear_find(s);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn fixture_jump(s: &mut State, event: u64, fingerprint: &str) {
+    debug_assert!(s.fixture);
+    if let Some(o) = &mut s.sessions.open {
+        o.from = Some(Screen::Findings);
+        o.jump = Some(Jump {
+            event,
+            query: format!("#{fingerprint}"),
+        });
+        o.start_at_event();
+    }
+}
+
+fn clear_find(s: &mut State) {
+    if let Some(o) = &mut s.sessions.open {
+        o.find = Find::default();
+        o.event_block = None;
+    }
+}
+
+fn step_match(s: &mut State, tx: &mut Tx, previous: bool) {
+    let Some(o) = &mut s.sessions.open else {
+        return;
+    };
+    let query = o.find.edit.text.trim();
+    if query != o.find.query {
+        let hits = o.doc().map(|d| d.find(query)).unwrap_or_default();
+        o.find.current = if previous {
+            hits.len().saturating_sub(1)
+        } else {
+            0
+        };
+        o.find.hits = hits;
+        o.find.query = query.to_owned();
+        o.event_block = None;
+    } else {
+        let len = o.find.hits.len();
+        if len > 0 {
+            o.find.current = if previous {
+                (o.find.current + len - 1) % len
+            } else {
+                (o.find.current + 1) % len
+            };
+        }
+    }
+    o.scroll_to_match(tx);
 }
 
 pub enum Loaded {
@@ -230,12 +377,16 @@ fn ask_page(s: &mut State, offset: usize) {
         st.refresh |= offset == 0;
         return;
     }
+    // A draft edit can be visible over an older result page. If the
+    // criteria changed, start at the first page instead of mixing searches.
+    let query = Some(st.query.text.trim().to_string()).filter(|q| !q.is_empty());
+    let same_search = st.applied.as_ref() == Some(&filter)
+        && st.results.as_ref().is_some_and(|r| r.query == query);
+    let offset = if same_search { offset } else { 0 };
+    st.loading = true;
     if offset == 0 {
         ask_tags(s, &filter);
     }
-    let st = &mut s.sessions;
-    st.loading = true;
-    let query = Some(st.query.text.trim().to_string()).filter(|q| !q.is_empty());
     let page = Page {
         offset,
         limit: read::PAGE_MAX,
@@ -254,6 +405,7 @@ fn ask_page(s: &mut State, offset: usize) {
                         rows.append(&mut got.rows);
                         got.rows = rows;
                     }
+                    st.applied = Some(filter);
                     st.results = Some(got);
                     st.error = None;
                     st.version += 1;
@@ -469,6 +621,15 @@ pub fn clear(s: &mut State) {
 
 /// Open the `i`th result: read it through the read path as the owner.
 pub fn open_row(s: &mut State, i: usize) {
+    open_list_row(s, i, None);
+}
+
+/// Open a result at the event called out by its search passage.
+pub fn open_row_at(s: &mut State, i: usize, event: u64) {
+    open_list_row(s, i, Some(event));
+}
+
+fn open_list_row(s: &mut State, i: usize, event: Option<u64>) {
     let Some(row) = s
         .sessions
         .results
@@ -489,6 +650,18 @@ pub fn open_row(s: &mut State, i: usize) {
         new_tag: TextEdit::default(),
         tag_error: None,
         tagging: false,
+        find: Find::default(),
+        jump: event.map(|event| Jump {
+            event,
+            query: s
+                .sessions
+                .results
+                .as_ref()
+                .and_then(|r| r.query.clone())
+                .unwrap_or_default(),
+        }),
+        event_block: None,
+        pending_scroll: false,
     });
     // Its tags are pressable only as the tags in use list them now, so one that became a
     // finding since the list was read can't be put in the Tag field.
@@ -528,6 +701,7 @@ pub fn loaded(r: Result<Read, String>) -> Loaded {
 pub fn land(s: &mut State, key: &str, loaded: Loaded) {
     if let Some(o) = s.sessions.open.as_mut().filter(|o| o.key == key) {
         o.loaded = loaded;
+        o.start_at_event();
     }
 }
 
@@ -535,6 +709,35 @@ pub fn land(s: &mut State, key: &str, loaded: Loaded) {
 /// show it here, where Back returns to `from`. A refusal or failure is handed to `failed`, for
 /// the screen that asked, and nothing moves.
 pub fn open_key(s: &mut State, key: &str, from: Screen, failed: fn(&mut State, String)) {
+    open_from(s, key, None, from, failed);
+}
+
+/// Open a finding's appearance with the value still covered. A full fingerprint
+/// disambiguates findings whose short forms happen to match.
+pub fn open_event(
+    s: &mut State,
+    key: &str,
+    event: u64,
+    fingerprint: Option<String>,
+    from: Screen,
+    failed: fn(&mut State, String),
+) {
+    let jump = Jump {
+        event,
+        query: fingerprint.map(|f| format!("#{f}")).unwrap_or_default(),
+    };
+    open_from(s, key, Some(jump), from, failed);
+}
+
+fn open_from(
+    s: &mut State,
+    key: &str,
+    jump: Option<Jump>,
+    from: Screen,
+    failed: fn(&mut State, String),
+) {
+    s.sessions.cross_open = s.sessions.cross_open.wrapping_add(1);
+    let request = s.sessions.cross_open;
     let key = key.to_string();
     s.ask(Job::new("read session", move |core| {
         let r = read::read(
@@ -560,22 +763,33 @@ pub fn open_key(s: &mut State, key: &str, from: Screen, failed: fn(&mut State, S
             Ok(Read::Text(_)) => Err("the read path answered as for a model".into()),
             Err(e) => Err(format!("Could not open {key}: {}", jobs::line(e))),
         };
-        Box::new(move |s: &mut State| match got {
-            Ok((row, loaded)) => {
-                s.sessions.menu = None;
-                s.sessions.open = Some(Open {
-                    key: row.facts.key(),
-                    row,
-                    loaded,
-                    revealed: BTreeSet::new(),
-                    from: Some(from),
-                    new_tag: TextEdit::default(),
-                    tag_error: None,
-                    tagging: false,
-                });
-                nav::go(s, Screen::Sessions);
+        Box::new(move |s: &mut State| {
+            if s.screen != from || s.sessions.cross_open != request {
+                return;
             }
-            Err(e) => failed(s, e),
+            match got {
+                Ok((row, loaded)) => {
+                    s.sessions.menu = None;
+                    let mut opened = Open {
+                        key: row.facts.key(),
+                        row,
+                        loaded,
+                        revealed: BTreeSet::new(),
+                        from: Some(from),
+                        new_tag: TextEdit::default(),
+                        tag_error: None,
+                        tagging: false,
+                        find: Find::default(),
+                        jump,
+                        event_block: None,
+                        pending_scroll: false,
+                    };
+                    opened.start_at_event();
+                    s.sessions.open = Some(opened);
+                    nav::go(s, Screen::Sessions);
+                }
+                Err(e) => failed(s, e),
+            }
         })
     }));
 }
