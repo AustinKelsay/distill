@@ -782,27 +782,32 @@ fn mark(p: &Paint, size: f32, kind: Option<Kind>) -> El {
 fn inspector(s: &State, p: &Paint) -> Option<El> {
     let st = &s.findings;
     let selected = st.selected.as_deref()?;
-    let list = st.list.as_ref()?;
-    let row_data = list
-        .rows
-        .iter()
-        .find(|r| r.fingerprint.as_str() == selected);
+    let row_data = st.list.as_ref().and_then(|list| {
+        list.rows
+            .iter()
+            .find(|r| r.fingerprint.as_str() == selected)
+    });
     let found = st.lookup.as_ref().and_then(|lookup| lookup.found.first());
-    let (fingerprint, kinds, first_seen, last_seen) = if let Some(r) = row_data {
-        (&r.fingerprint, &r.kinds, r.first_seen, r.last_seen)
-    } else {
-        // A refreshed first page may no longer contain the selected row.
-        // Its filtered lookup still has the dates and kind labels we need.
-        let f = found?;
+    // A refresh can move the selection beyond the first page. Keep the
+    // fingerprint and close control available even if the lookup fails.
+    let (kinds, first_seen, last_seen) = if let Some(r) = row_data {
+        (r.kinds.as_slice(), r.first_seen, r.last_seen)
+    } else if let Some(f) = found {
         (
-            &f.fingerprint,
-            &f.kinds,
+            f.kinds.as_slice(),
             f.sessions.iter().filter_map(|a| a.started_at).min(),
             f.sessions.iter().filter_map(|a| a.ended_at).max(),
         )
+    } else {
+        (&[][..], None, None)
     };
-    let short = format!("#{}", fingerprint.short());
-    let fp = format!("#{}", fingerprint.as_str());
+    let title = if kinds.is_empty() {
+        "Finding".to_string()
+    } else {
+        names(kinds)
+    };
+    let short = format!("#{:.*}", distill_core::findings::SHORT_LEN, selected);
+    let fp = format!("#{selected}");
     let close = Button::new(if p.width < 980.0 {
         "Back to results"
     } else {
@@ -850,7 +855,7 @@ fn inspector(s: &State, p: &Paint) -> Option<El> {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(1.0)
-                        .child(text(names(kinds)).font(p.heading()).color(p.ink()).wrap())
+                        .child(text(title).font(p.heading()).color(p.ink()).wrap())
                         .child(
                             row()
                                 .center_y()
@@ -884,7 +889,9 @@ fn inspector(s: &State, p: &Paint) -> Option<El> {
     if places.is_some() {
         dates = dates.child(fact("Events", events.to_string()));
     }
-    detail = detail.child(dates);
+    if row_data.is_some() || found.is_some() {
+        detail = detail.child(dates);
+    }
     let mut actions = row().w_full().center_y().justify_between().flex_wrap();
     let show_history = kinds.iter().any(|k| k.class() == Class::Secret);
     if show_history {

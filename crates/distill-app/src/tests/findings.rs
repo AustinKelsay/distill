@@ -314,6 +314,37 @@ fn a_selected_fingerprint_can_be_inspected_beyond_the_refreshed_first_page() {
 }
 
 #[test]
+fn off_page_lookup_errors_keep_the_inspector_open_without_event_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    let fp = listed(&rt)[0].clone();
+    press(&mut rt, "finding-0");
+    // The refreshed first page no longer includes the pending selection.
+    rt.update(|s, _| {
+        let page = s.findings.list.as_mut().unwrap();
+        page.rows.remove(0);
+        page.next = Some(page.rows.len());
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "Looking for matching sessions"));
+    assert!(rt.find("open-first-event").is_none());
+
+    // Make the audited lookup fail in the temporary home.
+    let log = core.home.read_log_path();
+    std::fs::rename(&log, log.with_extension("saved")).unwrap();
+    std::fs::create_dir(log).unwrap();
+    assert_eq!(run_jobs(&mut rt, &core), ["where found"]);
+    assert!(shows(&rt, &format!("#{fp}")));
+    assert!(shows(&rt, "Could not find its sessions"));
+    assert!(rt.find("open-first-event").is_none());
+    assert!(rt.find("finding-history").is_none());
+    press(&mut rt, "close-inspector");
+    assert!(rt.find("inspector").is_none());
+    assert!(rt.find("finding-0").is_some());
+}
+
+#[test]
 fn narrow_findings_can_return_from_the_inspector_to_results() {
     let mut rt = runtime_sized(crate::fixture::findings_where(), (860.0, 600.0));
     assert!(rt.find("inspector").is_some());
