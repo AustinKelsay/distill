@@ -38,7 +38,7 @@
           add-tag: Add
             label: Add
           input:
-        text: ⌘F
+        text: {{find-shortcut}}
           prev-match: Previous match
           next-match: Next match
           clear-find: Clear session search
