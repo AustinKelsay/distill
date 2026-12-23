@@ -34,7 +34,12 @@ fn covered_values_are_not_in_the_tree_dump() {
     let host = ["build-box", ".tail0000", ".ts.net"].concat();
     let person = "Avery Example";
 
-    for scene in ["sessions", "sessions-search", "sessions-open"] {
+    for scene in [
+        "sessions",
+        "sessions-search",
+        "sessions-open",
+        "sessions-match",
+    ] {
         let Some(t) = tree(scene, dir.path()) else {
             return;
         };

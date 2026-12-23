@@ -97,6 +97,7 @@ fn on(screen: Screen) -> State {
 pub fn findings_listed() -> State {
     let mut s = on(Screen::Findings);
     s.findings.list = Some(exposed_secrets());
+    s.findings.totals = Some((4, 88));
     s
 }
 
@@ -150,6 +151,50 @@ pub fn findings_where() -> State {
                 ),
             ],
         }],
+        pending: 3,
+    });
+    s
+}
+
+/// Search results with a token selected, including the linked-machine filter.
+pub fn findings_search() -> State {
+    let mut s = findings_where();
+    s.overview = super::primary().overview;
+    let fp = fingerprint("7e");
+    let findings = &mut s.findings;
+    findings.query.replace_text("token");
+    findings.submitted = "token".into();
+    findings.totals = Some((24, 88));
+    findings.selected = Some(fp.as_str().into());
+    let lookup = findings.lookup.as_mut().unwrap();
+    lookup.asked = fp.as_str().into();
+    lookup.found[0].fingerprint = fp;
+    lookup.found[0].kinds = vec![Kind::GithubToken];
+    lookup.found[0].sessions[0].events = vec![14, 21];
+    let rows = [
+        ("7e", Kind::GithubToken, 4, "09-02", "11-14"),
+        ("f2", Kind::SlackToken, 3, "10-18", "11-12"),
+        ("04", Kind::Bearer, 3, "08-10", "11-08"),
+        ("b2", Kind::GithubToken, 2, "10-20", "11-03"),
+        ("5c", Kind::Bearer, 2, "08-30", "10-27"),
+        ("8c", Kind::SlackToken, 1, "10-18", "10-18"),
+        ("d5", Kind::GithubToken, 1, "10-03", "10-03"),
+    ]
+    .map(|(pair, kind, n, start, end)| {
+        spread(
+            pair,
+            &[kind],
+            n,
+            &[Harness::ClaudeCode, Harness::Codex],
+            &format!("2026-{start}T09:14:00Z"),
+            &format!("2026-{end}T17:40:00Z"),
+        )
+    })
+    .to_vec();
+    findings.list = Some(Fingerprints {
+        total: rows.len() as u64,
+        rows,
+        next: None,
         pending: 3,
     });
     s

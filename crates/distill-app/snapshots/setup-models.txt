@@ -1,62 +1,77 @@
         title: DISTILL
-      text: Your session archive
       nav: Screens
-        nav-setup: Setup
-        text: Setup
+      text: ARCHIVE
         nav-overview: Overview
         text: Overview
         nav-sessions: Sessions
         text: Sessions
+      text: PRIVACY
         nav-findings: Findings
         text: Findings
         nav-reveals: Reveals
         text: Reveals
         nav-read-log: Read log
         text: Read log
+        nav-setup: Setup
+        text: Setup
         nav-guide: Guide
         text: Guide
-        steps: Setup steps
-          step-0: Harnesses
-          text: 1 Harnesses
-          step-1: Home folder
-          text: 2 Home folder
-          step-2: Trusted providers
-          text: 3 Trusted providers
-          step-3: Models
-          text: 4 Models
-          step-4: Privacy
-          text: 5 Privacy
-          step-5: Backups
-          text: 6 Backups
-          step-6: Machines
-          text: 7 Machines
-          step-7: Schedule
-          text: 8 Schedule
-        text: Step 4 of 8
-          step-title: Models
-        text: The models that organize the archive
-            text: Run models on
-            text: Where the card and detail scan models run: Ollama, a local OpenAI-compatible server on loopback, or a trusted remote provider.
+        title: Setup
+      text: Step 4 of 8
+        setup-guide: Setup guide
+          label: Setup guide
+      steps: Setup steps
+      text: CONFIGURATION
+        step-0: Harnesses
+        text: 1
+        text: Harnesses
+        step-1: Home folder
+        text: 2
+        text: Home folder
+        step-2: Trusted providers
+        text: 3
+        text: Trusted providers
+        step-3: Models
+        text: 4
+        text: Models
+        step-4: Privacy
+        text: 5
+        text: Privacy
+        step-5: Backups
+        text: 6
+        text: Backups
+        step-6: Machines
+        text: 7
+        text: Machines
+        step-7: Schedule
+        text: 8
+        text: Schedule
+        step-title: Models
+      text: The models that organize the archive
+          text: WHERE MODELS RUN
+            text: Cards and detail scans
+            text: Choose Ollama, a local server, or a trusted remote provider.
               runs-at-trigger: Run models on
                 text: This machine (Ollama)
-            text: Semantic index on
-            text: Always runs on this machine. Leave on Same local runtime, or pick a second local server for embeddings.
+            text: Embeddings
+            text: Search by meaning always runs on this machine.
               embeddings-at-trigger: Semantic index on
                 text: Same local runtime
-            text: Cards
-            text: Writes each session's title, summary, tags and outcome.
-              card-model-trigger: Cards
+          text: MODEL SELECTION
+            text: Session cards
+            text: Writes titles, summaries, tags, and outcomes.
+              card-model-trigger: Session cards
                 text: qwen-small:4b
             text: Semantic index
-            text: Builds the semantic index from what you wrote and each card for search by meaning.
+            text: Indexes your words and card summaries for search by meaning.
               embedding-model-trigger: Semantic index
                 text: embed-text:v1
             text: Detail scan
-            text: Finds names, addresses, phone numbers and client names that no pattern can.
+            text: Finds names, addresses, phone numbers, and companies.
               detail-model-trigger: Detail scan
                 text: Same as the card model
             text: Sessions per tick
-            text: How many sessions the card and detail scan steps take per tick, newest first. More catches up sooner and sends more to the models; either way the model steps stop after 30 minutes, half the schedule's interval. The semantic index runs on this machine and takes every waiting session in that time.
+            text: Applies to cards and detail scans, newest first.
             radiogroup: Sessions per tick
               segment0: 25
                 label: 25
@@ -67,8 +82,10 @@
               segment3: 200
                 label: 200
           leaves: Cards, the detail scan and the semantic index run in Ollama on this machine: no session text leaves it.
+          model-pace-note: How many sessions the card and detail scan steps take per tick, newest first. More catches up sooner and sends more to the models; either way the model steps stop after 30 minutes, half the schedule's interval. The semantic index runs on this machine and takes every waiting session in that time.
           models-note: Stored on this machine: qwen-small:4b, embed-text:v1. Models Ollama serves from a cloud are not offered.
         text: A model that is not set means its step is skipped; the detail scan falls back to the card model. The semantic index always runs on this machine (Ollama or a local OpenAI-compatible server).
+      text: Next up · Privacy
         back: Back
           label: Back
         next: Next

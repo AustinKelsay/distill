@@ -26,8 +26,8 @@ mod search;
 mod tags;
 mod transform;
 pub use fingerprints::{
-    Answer, Appearance, Appearances, FindingFilter, Fingerprints, Kinds, Lookup, Order, Spread,
-    fingerprints, where_found,
+    Answer, Appearance, Appearances, FindingFilter, FindingSearch, Fingerprints, Kinds, Lookup,
+    Order, Spread, fingerprints, search_fingerprints, where_found, where_found_filtered,
 };
 pub use list::{
     Filter, Listed, ListedKeys, Opening, PAGE_MAX, Page, Row, Rows, date, list, list_all, list_keys,

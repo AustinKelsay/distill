@@ -24,6 +24,11 @@ pub type Scene = (&'static str, fn(&mut State));
 
 pub const SCENES: &[Scene] = &[
     ("guide", |s| *s = base(None)),
+    ("guide-findings", |s| {
+        *s = running();
+        s.screen = crate::nav::Screen::Guide;
+        s.guide.focus_findings();
+    }),
     ("setup-harnesses", |s| setup_step(s, 0)),
     ("setup-home", |s| setup_step(s, 1)),
     ("setup-providers", |s| setup_step(s, 2)),
@@ -44,8 +49,13 @@ pub const SCENES: &[Scene] = &[
     ("sessions-search", |s| *s = sessions_searched()),
     ("sessions-machines", |s| *s = sessions_on_primary()),
     ("sessions-open", |s| *s = session_covered()),
+    ("sessions-match", |s| {
+        *s = session_covered();
+        crate::screens::sessions::fixture_jump(s, 3, &"04".repeat(32));
+    }),
     ("sessions-open-shown", |s| *s = session_revealed()),
     ("findings", |s| *s = findings_listed()),
+    ("findings-search", |s| *s = findings_search()),
     ("findings-where", |s| *s = findings_where()),
     ("reveals", |s| *s = reveals_waiting()),
     ("reveals-confirm", |s| *s = reveals_confirming()),

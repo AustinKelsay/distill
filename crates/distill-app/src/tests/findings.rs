@@ -48,13 +48,12 @@ fn the_rotation_list_groups_secrets_by_fingerprint_most_sessions_first() {
     let key = short(&core, Kind::AnthropicKey);
     let pass = short(&core, Kind::AssignedSecret);
     assert_eq!(listed(&rt), [key.clone(), pass.clone()]);
+    assert_eq!(rt.state.findings.totals, Some((2, 1)));
     let all = everything(&rt);
     assert!(all.contains(&format!("#{key}")), "{all}");
-    assert!(all.contains("‹anthropic key›"), "{all}");
+    assert!(all.contains("Anthropic key"), "{all}");
     assert!(all.contains("2 sessions"), "{all}");
-    assert!(all.contains("Claude Code"), "{all}");
-    assert!(all.contains("First seen Nov 10, 2026"), "{all}");
-    assert!(all.contains("last seen Nov 12, 2026"), "{all}");
+    assert!(all.contains("Nov 12"), "{all}");
     assert!(all.contains("2 fingerprints"), "{all}");
     assert!(!all.contains("‹email›"), "secrets only by default: {all}");
     assert_no_value(&rt, "findings");
@@ -75,6 +74,7 @@ fn the_filters_are_the_findings_commands() {
     let dir = tempfile::tempdir().unwrap();
     let core = home(dir.path());
     let mut rt = on_findings(&core);
+    press(&mut rt, "findings-more-filters");
     for key in [
         "filter-kind-trigger",
         "filter-harness-trigger",
@@ -93,7 +93,7 @@ fn the_filters_are_the_findings_commands() {
         s.findings.filters.kinds = Kinds::PersonalDetails
     });
     assert_eq!(listed(&rt), [email]);
-    assert!(shows(&rt, "‹email›"));
+    assert!(shows(&rt, "Email"));
     rerun(&mut rt, &core, |s| {
         s.findings.filters.kinds = Kinds::Only(Kind::AssignedSecret)
     });
@@ -126,6 +126,41 @@ fn the_filters_are_the_findings_commands() {
 }
 
 #[test]
+fn replacing_the_search_scope_drops_previous_category_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    assert_eq!(rt.state.findings.totals, Some((2, 1)));
+    rt.update(|s, _| s.findings.filters.harness = Some(distill_core::Harness::Codex));
+    press(&mut rt, "findings-submit");
+    assert!(rt.state.findings.loading);
+    assert_eq!(rt.state.findings.totals, None);
+    run_jobs(&mut rt, &core);
+    assert_eq!(rt.state.findings.totals, Some((0, 0)));
+}
+
+#[test]
+fn clearing_a_specific_type_keeps_only_its_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    press(&mut rt, "findings-more-filters");
+    for (kind, category, total) in [
+        (Kind::AssignedSecret, Kinds::Secrets, 2),
+        (Kind::Email, Kinds::PersonalDetails, 1),
+    ] {
+        rerun(&mut rt, &core, |s| {
+            s.findings.filters.kinds = Kinds::Only(kind)
+        });
+        press(&mut rt, "findings-clear");
+        run_jobs(&mut rt, &core);
+        assert_eq!(rt.state.findings.filters.kinds, category);
+        assert_eq!(listed(&rt).len(), total);
+        assert!(rt.find("findings-clear").is_none());
+    }
+}
+
+#[test]
 fn a_fingerprint_lists_its_sessions_and_opens_one_in_the_sessions_screen() {
     let dir = tempfile::tempdir().unwrap();
     let core = home(dir.path());
@@ -136,11 +171,11 @@ fn a_fingerprint_lists_its_sessions_and_opens_one_in_the_sessions_screen() {
     assert!(all.contains("claude-code/aaaa"), "{all}");
     assert!(all.contains("claude-code/bbbb"), "{all}");
     assert!(all.contains("/work/ops"), "{all}");
-    assert!(all.contains("event 0"), "{all}");
+    assert!(all.contains("Open event 0"), "{all}");
     assert_no_value(&rt, "where found");
 
     // Newest first: bbbb, then aaaa.
-    press(&mut rt, "open-where-1");
+    press(&mut rt, "where-1-event-0");
     assert_eq!(run_jobs(&mut rt, &core), ["read session"]);
     assert_eq!(rt.state.screen, Screen::Sessions);
     let open = rt.state.sessions.open.as_ref().expect("a session open");
@@ -168,12 +203,172 @@ fn a_fingerprint_lists_its_sessions_and_opens_one_in_the_sessions_screen() {
 }
 
 #[test]
+fn returning_from_an_event_refreshes_the_submitted_search_and_selected_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    rt.update(|s, _| s.findings.query.replace_text("anthropic"));
+    press(&mut rt, "findings-submit");
+    run_jobs(&mut rt, &core);
+    press(&mut rt, "finding-0");
+    run_jobs(&mut rt, &core);
+    let selected = rt.state.findings.selected.clone().unwrap();
+    rt.update(|s, _| {
+        s.findings.query.replace_text("not submitted");
+        s.findings.filters.since.replace_text("2026-12-01");
+    });
+    press(&mut rt, "open-first-event");
+    run_jobs(&mut rt, &core);
+    assert_eq!(rt.state.screen, Screen::Sessions);
+
+    // A new session has the selected key and a new password while the reader is open.
+    let root = dir.path().join("harness/claude/-w");
+    let sample = std::fs::read_to_string(root.join("aaaa.jsonl")).unwrap();
+    std::fs::write(
+        root.join("cccc.jsonl"),
+        sample.replace(&fake_password(), &format!("{}-new", fake_password())),
+    )
+    .unwrap();
+    let config = core.home.load_config().unwrap();
+    distill_core::tick::tick_with(&core.home, &config, &core.runtime).unwrap();
+
+    press(&mut rt, "back");
+    run_jobs(&mut rt, &core);
+    let st = &rt.state.findings;
+    assert_eq!(st.totals, Some((3, 1)));
+    assert_eq!(st.submitted, "anthropic");
+    assert_eq!(st.query.text, "not submitted");
+    assert_eq!(st.filters.since.text, "2026-12-01");
+    assert_eq!(st.selected.as_ref(), Some(&selected));
+    let page = st.list.as_ref().unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.rows[0].sessions, 3);
+    assert!(shows(&rt, "claude-code/cccc"));
+    assert_no_value(&rt, "refreshed findings");
+}
+
+#[test]
 fn unscanned_sessions_note_refers_to_the_next_scheduled_run() {
     let rt = runtime_sized(crate::fixture::findings_listed(), (1080.0, 1200.0));
     assert!(
-        shows(&rt, "the next scheduled run scans them."),
+        shows(&rt, "waiting for the next scheduled scan"),
         "{:?}",
         texts(&rt)
     );
     assert!(!shows(&rt, "next tick"), "{:?}", texts(&rt));
+}
+
+#[test]
+fn search_combines_fingerprints_types_and_session_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    let fp = short(&core, Kind::AnthropicKey);
+
+    // A second search queued before the first lands replaces it.
+    rt.update(|s, _| s.findings.query.replace_text("does not match"));
+    press(&mut rt, "findings-submit");
+    rt.update(|s, _| s.findings.query.replace_text("ANTHROPIC"));
+    press(&mut rt, "findings-submit");
+    run_jobs(&mut rt, &core);
+    assert_eq!(listed(&rt), std::slice::from_ref(&fp));
+
+    press(&mut rt, "findings-more-filters");
+    rerun(&mut rt, &core, |s| {
+        s.findings
+            .query
+            .replace_text(format!("#{}", fp.to_uppercase()));
+        s.findings.filters.since.replace_text("2026-11-11");
+    });
+    assert_eq!(listed(&rt), [fp]);
+    press(&mut rt, "finding-0");
+    run_jobs(&mut rt, &core);
+    assert!(shows(&rt, "claude-code/bbbb"));
+    assert!(
+        !shows(&rt, "claude-code/aaaa"),
+        "the inspector shares the list filter"
+    );
+    assert_no_value(&rt, "findings search");
+
+    press(&mut rt, "findings-tab-details");
+    run_jobs(&mut rt, &core);
+    assert!(listed(&rt).is_empty());
+    assert!(rt.state.findings.selected.is_none());
+    press(&mut rt, "findings-clear");
+    run_jobs(&mut rt, &core);
+    assert_eq!(listed(&rt), [short(&core, Kind::Email)]);
+}
+
+#[test]
+fn a_selected_fingerprint_can_be_inspected_beyond_the_refreshed_first_page() {
+    let mut s = crate::fixture::findings_where();
+    let selected = s.findings.selected.as_ref().unwrap();
+    let page = s.findings.list.as_mut().unwrap();
+    page.rows.retain(|row| row.fingerprint.as_str() != selected);
+    page.next = Some(page.rows.len());
+    let mut rt = runtime_sized(s, (1080.0, 780.0));
+    assert!(rt.find("inspector").is_some());
+    assert!(rt.find("open-first-event").is_some());
+    press(&mut rt, "close-inspector");
+    assert!(rt.find("inspector").is_none());
+}
+
+#[test]
+fn off_page_lookup_errors_keep_the_inspector_open_without_event_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    let fp = listed(&rt)[0].clone();
+    press(&mut rt, "finding-0");
+    // The refreshed first page no longer includes the pending selection.
+    rt.update(|s, _| {
+        let page = s.findings.list.as_mut().unwrap();
+        page.rows.remove(0);
+        page.next = Some(page.rows.len());
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "Looking for matching sessions"));
+    assert!(rt.find("open-first-event").is_none());
+
+    // Make the audited lookup fail in the temporary home.
+    let log = core.home.read_log_path();
+    std::fs::rename(&log, log.with_extension("saved")).unwrap();
+    std::fs::create_dir(log).unwrap();
+    assert_eq!(run_jobs(&mut rt, &core), ["where found"]);
+    assert!(shows(&rt, &format!("#{fp}")));
+    assert!(shows(&rt, "Could not find its sessions"));
+    assert!(rt.find("open-first-event").is_none());
+    assert!(rt.find("finding-history").is_none());
+    press(&mut rt, "close-inspector");
+    assert!(rt.find("inspector").is_none());
+    assert!(rt.find("finding-0").is_some());
+}
+
+#[test]
+fn narrow_findings_can_return_from_the_inspector_to_results() {
+    let mut rt = runtime_sized(crate::fixture::findings_where(), (860.0, 600.0));
+    assert!(rt.find("inspector").is_some());
+    assert!(rt.find("finding-0").is_none());
+    press(&mut rt, "close-inspector");
+    assert!(rt.find("finding-0").is_some());
+    assert!(rt.find("inspector").is_none());
+}
+
+#[test]
+fn split_view_gives_both_panes_room_to_read() {
+    for width in [980.0, 1080.0] {
+        let rt = runtime_sized(crate::fixture::findings_where(), (width, 780.0));
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect("pane present")
+                .rect
+        };
+        let [list_x, _, list_w, _] = rect("results");
+        let [pane_x, _, pane_w, _] = rect("inspector");
+        assert!(list_w >= 300.0, "{list_w}");
+        assert!(pane_w >= 340.0, "{pane_w}");
+        assert!(pane_x >= list_x + list_w && pane_x + pane_w <= width);
+    }
 }

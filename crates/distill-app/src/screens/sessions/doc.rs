@@ -2,7 +2,9 @@
 //! then cut into rows of at most [`BLOCK_LINES`] lines for the virtual list (the workaround from
 //! #84: one row per event made the first frame showing a 127 KB tool result take 49 ms).
 
-use distill_core::findings::{Field, Finding};
+use std::ops::Range;
+
+use distill_core::findings::{Field, Finding, Fingerprint};
 use distill_core::model::{Event, EventKind};
 use distill_core::read::Excerpt;
 use serde_json::Value;
@@ -48,6 +50,15 @@ pub struct SessionDoc {
     /// How many findings, and how many of them secrets.
     pub findings: usize,
     pub secrets: usize,
+    fingerprints: Vec<Fingerprint>,
+}
+
+/// One match in event coordinates, which may span multiple virtual rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub block: usize,
+    pub last_block: usize,
+    pub range: Range<usize>,
 }
 
 impl SessionDoc {
@@ -57,9 +68,74 @@ impl SessionDoc {
         SessionDoc {
             findings: x.findings.len(),
             secrets: x.findings.iter().filter(|f| f.is_secret()).count(),
+            fingerprints: x.findings.iter().map(|f| f.fingerprint.clone()).collect(),
             events,
             blocks,
         }
+    }
+
+    pub fn event_block(&self, seq: u64) -> Option<usize> {
+        self.blocks
+            .iter()
+            .position(|b| self.events[b.event].seq == seq)
+    }
+
+    pub fn fingerprint(&self, mark: &Mark) -> Option<&Fingerprint> {
+        self.fingerprints
+            .get(mark.id.strip_prefix('f')?.parse::<usize>().ok()?)
+    }
+
+    /// Search visible text and cover metadata. Searching never inspects what a cover hides,
+    /// even if the owner has temporarily shown it in the reader.
+    pub fn find(&self, query: &str) -> Vec<Match> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let fp = query.trim_start_matches('#');
+        let search_fingerprint = !fp.is_empty()
+            && (query.starts_with('#') || fp.len() >= 8)
+            && fp.bytes().all(|b| b.is_ascii_hexdigit());
+        let explicit_fingerprint = search_fingerprint && query.starts_with('#');
+        let fold = rune_kit::search::Fold::default();
+        let mut found = Vec::new();
+        // Search continuous visible runs before splitting highlights for drawing.
+        // A long tool result may be split in the middle of a word or a phrase.
+        let mut block = 0;
+        for (index, event) in self.events.iter().enumerate() {
+            let mut record = |range: Range<usize>| {
+                while self.blocks[block].event < index || self.blocks[block].end <= range.start {
+                    block += 1;
+                }
+                let first = block;
+                while self.blocks[block].end < range.end {
+                    block += 1;
+                }
+                found.push(Match {
+                    block: first,
+                    last_block: block,
+                    range,
+                });
+            };
+            let mut at = 0;
+            for mark in event.marks.iter().map(Some).chain([None]) {
+                let until = mark.map_or(event.text.len(), |m| m.start);
+                if !explicit_fingerprint {
+                    for r in fold.find(&event.text[at..until], query) {
+                        record(at + r.start..at + r.end);
+                    }
+                }
+                if let Some(m) = mark {
+                    if (search_fingerprint && self.fingerprint(m).is_some_and(|f| f.matches(fp)))
+                        || fold.contains(&cover::chip(m.kind), query)
+                    {
+                        record(m.start..m.end);
+                    }
+                    at = m.end;
+                }
+            }
+        }
+        found
     }
 }
 
@@ -338,6 +414,23 @@ mod tests {
                 .all(|w| w[1].start == w[0].end || w[1].start == w[0].end + 1)
         );
         assert_eq!(b.last().unwrap().end, text.len());
+    }
+
+    #[test]
+    fn a_phrase_or_word_across_a_virtual_row_boundary_is_one_match() {
+        let mut x = crate::fixture::deploy_excerpt();
+        x.events.truncate(1);
+        x.findings.clear();
+        for (filler, phrase) in [
+            (BLOCK_BYTES - 5, "alpha beta"),
+            (BLOCK_BYTES - 2, "alphabet"),
+        ] {
+            x.events[0].text = Some(format!("{}{phrase}", "x".repeat(filler)));
+            let doc = SessionDoc::of(&x);
+            let hits = doc.find(phrase);
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].block, hits[0].last_block), (0, 1));
+        }
     }
 
     #[test]

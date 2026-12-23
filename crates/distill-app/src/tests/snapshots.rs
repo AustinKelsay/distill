@@ -29,13 +29,25 @@ pub fn dump(rt: &Runtime<State>) -> String {
             .count();
         let name = e.key.clone().unwrap_or_else(|| e.role.to_string());
         out.push_str(&format!(
-            "{}{name}: {}\n",
+            "{}{name}:{}{}\n",
             "  ".repeat(depth.saturating_sub(1)),
+            if shown.is_empty() { "" } else { " " },
             shown.replace('\n', "\\n")
         ));
     }
     out
 }
+
+// Keep one snapshot per scene while still checking the platform-specific hint.
+fn find_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "text: ⌘F\n"
+    } else {
+        "text: Ctrl+F\n"
+    }
+}
+
+const FIND_HINT: &str = "text: {{find-shortcut}}\n";
 
 fn snapshot_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("snapshots")
@@ -58,11 +70,11 @@ fn every_screen_matches_its_snapshot() {
         let path = snapshot_dir().join(format!("{name}.txt"));
         if update {
             std::fs::create_dir_all(snapshot_dir()).unwrap();
-            std::fs::write(&path, &got).unwrap();
+            std::fs::write(&path, got.replace(find_hint(), FIND_HINT)).unwrap();
             continue;
         }
         match std::fs::read_to_string(&path) {
-            Ok(want) if want == got => {}
+            Ok(want) if want.replace(FIND_HINT, find_hint()) == got => {}
             Ok(_) => failed.push(format!("{name}: differs from {}", path.display())),
             Err(_) => failed.push(format!("{name}: no snapshot at {}", path.display())),
         }

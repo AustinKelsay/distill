@@ -1,48 +1,70 @@
         title: DISTILL
-      text: Your session archive
       nav: Screens
-        nav-setup: Setup
-        text: Setup
+      text: ARCHIVE
         nav-overview: Overview
         text: Overview
         nav-sessions: Sessions
         text: Sessions
+      text: PRIVACY
         nav-findings: Findings
         text: Findings
         nav-reveals: Reveals
         text: Reveals
         nav-read-log: Read log
         text: Read log
+        nav-setup: Setup
+        text: Setup
         nav-guide: Guide
         text: Guide
+    text: Local archive
+    text: No sweep yet
       text: Overview
         sweep: No sweep yet
           last-sweep: No sweep yet
         refresh: Refresh
-          label: Refresh
+        text: Refresh
           text: Sessions
             value: 0
           text: Raw archive
             value: 0 B
-          text: Harnesses captured
+          text: Harnesses
             value: 2
-        progress: Progress
-            title: Progress
+        text: Review
+        text: No reveal requests are waiting.
+        text: Requests that need your approval will appear here.
+          open-reveals: Open Reveals
+          text: Open Reveals
+        text: Findings unavailable
+        text: Findings will appear after the first scan.
+          open-findings: Browse findings
+          text: Browse findings
+        text: Set up a backup
+        text: Choose a destination for an encrypted copy.
+          review-backups: View backups
+          text: View backups
+        text: Archive progress
+          jump-runs: Recent runs
+          text: Recent runs
           text: Scan for findings
-              value: Not yet available
-            detail: 
+            value: Not yet available
+            detail:
           text: Word index
-              value: Not yet available
-            detail: 
+            value: Not yet available
+            detail:
           text: Cards
-              value: Not yet available
+            value: Not yet available
             detail: Skipped: no card_model is set
           text: Semantic index
-              value: Not yet available
-            detail: 
+            value: Not yet available
+            detail:
           text: Detail scan
-              value: Not yet available
-            detail: 
+            value: Not yet available
+            detail:
+          jump-backups: Backups
+          text: Backups
+          jump-activity: What left this machine
+          text: What left this machine
+        text: Hourly schedule
         backups: Backups
             title: Backups
             message: No backup target is set up, so this archive is the only copy.
@@ -52,9 +74,6 @@
             title: Recent runs
             cadence: Hourly · sweep to models
           message: No runs yet: the schedule's first run will show here.
-        reveals: Reveal requests
-            title: Reveal requests
-            message: No reveal requests are waiting.
         left: What left this machine
             title: What left this machine
             name: Where

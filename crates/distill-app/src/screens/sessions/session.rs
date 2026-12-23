@@ -6,15 +6,15 @@ use std::borrow::Cow;
 
 use distill_core::model::EventKind;
 use distill_core::read::Opening;
-use rune::{Color, El, GrowthSpec, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
+use rune::{Color, El, GrowthSpec, ScrollSpec, TextHighlight, Tx, col, rich, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 
 use super::doc::SessionDoc;
 use super::list::{facts_line, outcome_label};
 use super::{Loaded, Open, card_marks, marks};
 use crate::State;
 use crate::cover;
-use crate::ui::{Paint, count, dot};
+use crate::ui::{Paint, count};
 
 pub fn view(s: &State, o: &Open, p: &Paint) -> El {
     let body = match &o.loaded {
@@ -23,12 +23,11 @@ pub fn view(s: &State, o: &Open, p: &Paint) -> El {
         Loaded::Failed(e) => p.empty("failed", &format!("Could not read the session: {e}")),
         Loaded::Shown { doc, .. } => events(o, doc, p),
     };
-    col()
-        .w_full()
-        .h_full()
-        .child(header(s, o, p))
-        .child(p.separator())
-        .child(body.grow(1.0).min_h(0.0))
+    let mut layout = col().w_full().h_full().child(header(s, o, p));
+    if let Some(doc) = o.doc() {
+        layout = layout.child(find_bar(o, doc, p));
+    }
+    layout.child(p.separator()).child(body.grow(1.0).min_h(0.0))
 }
 
 fn shown(o: &Open) -> impl Fn(&str) -> bool + '_ {
@@ -155,38 +154,121 @@ fn header(s: &State, o: &Open, p: &Paint) -> El {
             );
         }
     }
-    if let Some(d) = o.doc() {
-        let note = if d.findings == 0 {
-            "No secrets or personal details found.".to_string()
-        } else {
-            let open = o.revealed.iter().filter(|id| id.starts_with('f')).count();
-            let mut n = format!(
-                "{} blurred ({} secret{}). Click one to show it; closing the session blurs it again.",
-                count(d.findings as u64, "finding"),
-                d.secrets,
-                if d.secrets == 1 { "" } else { "s" }
-            );
-            if open > 0 {
-                n = format!("{open} shown. {n}");
-            }
-            n
-        };
-        about = about.child(p.note(note).key("findings-note"));
-    }
-    let back = Button::new("Back")
-        .variant(ButtonVariant::Ghost)
-        .on_press(super::close)
-        .build(&p.k)
-        .key("back");
-    row()
+    let back = Button::new(match o.from {
+        Some(from) => format!("Back to {}", crate::nav::entry(from).label),
+        None => "Back to Sessions".into(),
+    })
+    .icon(crate::icons::glyph("left"))
+    .control_size(ControlSize::Small)
+    .variant(ButtonVariant::Ghost)
+    .on_press(super::close)
+    .build(&p.k)
+    .key("back");
+    let shown = o.revealed.len();
+    let status = if shown == 0 {
+        "Values hidden".into()
+    } else {
+        format!("{} shown", count(shown as u64, "value"))
+    };
+    col()
         .key("session-header")
         .w_full()
         .px(28.0)
-        .pt(18.0)
+        .pt(12.0)
         .pb(16.0)
-        .gap(14.0)
-        .child(col().pt(2.0).child(back))
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(back)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(p.icon("lock", 13.0, p.muted()))
+                        .child(p.note(status)),
+                ),
+        )
         .child(about)
+}
+
+fn find_bar(o: &Open, doc: &SessionDoc, p: &Paint) -> El {
+    let find = &o.find;
+    let idle = find.query != find.edit.text.trim() || find.query.is_empty();
+    let has_matches = !find.hits.is_empty();
+    let summary = if idle {
+        if cfg!(target_os = "macos") {
+            "⌘F".into()
+        } else {
+            "Ctrl+F".into()
+        }
+    } else if has_matches {
+        format!("{} of {}", find.current + 1, find.hits.len())
+    } else {
+        "No matches".into()
+    };
+    let step = |previous: bool| {
+        IconButton::new(if previous {
+            p.k.glyph.chevron_up
+        } else {
+            p.k.glyph.chevron_down
+        })
+        .label(if previous {
+            "Previous match"
+        } else {
+            "Next match"
+        })
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(find.edit.text.trim().is_empty() || (!idle && !has_matches))
+        .on_press_tx(move |s, tx| super::step_match(s, tx, previous))
+        .build(&p.k)
+        .key(if previous { "prev-match" } else { "next-match" })
+    };
+    let clear = IconButton::new(p.k.glyph.clear)
+        .label("Clear session search")
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(find.edit.text.is_empty())
+        .on_press(super::clear_find)
+        .build(&p.k)
+        .key("clear-find");
+    let field = TextInput::new(&find.edit)
+        .height(38.0)
+        .label("Find in session")
+        .placeholder("Find in session by text, finding type, or fingerprint")
+        .leading_icon(p.k.glyph.search)
+        .on_edit(|s: &mut State| &mut s.sessions.open.as_mut().expect("an open session").find.edit)
+        .on_submit(|s, tx| super::step_match(s, tx, false))
+        .trailing(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(p.note(summary))
+                .child(step(true))
+                .child(step(false))
+                .child(clear),
+        )
+        .build(&p.k)
+        .key("session-find");
+    let note = if doc.findings == 0 {
+        "No secrets or personal details found.".to_owned()
+    } else {
+        format!(
+            "{} · {}. Select a cover to show its value. Leaving the session hides it again.",
+            count(doc.findings as u64, "finding"),
+            count(doc.secrets as u64, "secret"),
+        )
+    };
+    col()
+        .w_full()
+        .px(28.0)
+        .pb(12.0)
+        .gap(9.0)
+        .child(row().w_full().child(field.grow(1.0).min_w(0.0)))
+        .child(p.note(note).key("findings-note"))
 }
 
 fn events(o: &Open, doc: &SessionDoc, p: &Paint) -> El {
@@ -279,11 +361,27 @@ fn block(o: &Open, i: usize, p: &Paint) -> El {
     };
     let e = &doc.events[b.event];
     let l = look(p, e.kind, e.is_error);
+    let chosen = o.find.hits.get(o.find.current);
+    let active = chosen.map_or(o.event_block == Some(i), |hit| hit.block == i);
     let mut c = col()
         .w_full()
         .px(28.0)
-        .pt(if b.first { 16.0 } else { 0.0 })
-        .gap(6.0);
+        .pt(if b.first { 8.0 } else { 0.0 })
+        .pb(2.0);
+    if b.first && i > 0 {
+        c = c.child(p.separator());
+    }
+    let mut event = col()
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(if b.first { 10.0 } else { 0.0 });
+    if active {
+        event = event
+            .fill(p.brand_soft())
+            .radius(9.0)
+            .border(p.hair, p.brand.alpha(0.50));
+    }
     if b.first {
         let mut label = format!("Event {}, {}", e.seq, l.words);
         let mut shown = l.shown.to_string();
@@ -306,15 +404,35 @@ fn block(o: &Open, i: usize, p: &Paint) -> El {
             .key("event-head")
             .role("heading")
             .label(label)
+            .w_full()
             .gap(8.0)
             .center_y()
-            .child(dot(l.mark, 8.0))
+            .child(
+                row()
+                    .size(27.0, 27.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(l.mark.alpha(0.16))
+                    .child(p.icon(
+                        match e.kind {
+                            EventKind::User => "user",
+                            EventKind::Assistant => "spark",
+                            EventKind::ToolCall => "terminal",
+                            EventKind::ToolResult => "layers",
+                            _ => "info",
+                        },
+                        15.0,
+                        l.mark,
+                    ))
+                    .a11y_hidden(),
+            )
             .child(
                 text(shown)
                     .font(p.k.ty.ui_medium)
                     .color(if l.quiet { p.muted() } else { p.ink() })
                     .a11y_hidden(),
             )
+            .child(col().grow(1.0))
             .child(
                 text(format!("#{}", e.seq))
                     .font(p.caption())
@@ -329,7 +447,7 @@ fn block(o: &Open, i: usize, p: &Paint) -> El {
                     .a11y_hidden(),
             );
         }
-        c = c.child(head);
+        event = event.child(head);
     }
     let src = &e.text[b.start..b.end];
     let ms: Vec<cover::Mark> = e
@@ -346,7 +464,40 @@ fn block(o: &Open, i: usize, p: &Paint) -> El {
         text("(no text)").font(p.caption()).color(p.faint())
     } else {
         let font = if l.mono { p.mono() } else { p.text().lh(20.0) };
-        cover::text(p, src, &ms, shown(o), true)
+        let covered = cover::cover(p, src, &ms, shown(o), true);
+        let from = o.find.hits.partition_point(|m| m.last_block < i);
+        let highlights = o.find.hits[from..]
+            .iter()
+            .take_while(|m| m.block <= i)
+            .filter_map(|m| {
+                let range = covered_range(
+                    m.range.start.saturating_sub(b.start)..m.range.end.min(b.end) - b.start,
+                    &ms,
+                    &covered,
+                )?;
+                let current = chosen == Some(m);
+                let mut mark = TextHighlight::new(
+                    range,
+                    if current {
+                        p.brand_soft()
+                    } else {
+                        p.warn().alpha(0.20)
+                    },
+                );
+                if current && m.block == i {
+                    mark = mark.key("reader-match").ring(p.brand, 1.0);
+                }
+                Some(mark)
+            })
+            .collect::<Vec<_>>();
+        let mut visible = rich(covered.text, covered.spans).text_highlights(highlights);
+        for link in covered.links {
+            visible = visible.link(link);
+        }
+        for range in covered.uncopied {
+            visible = visible.uncopied(range);
+        }
+        visible
             .key(format!("text-{i}"))
             .font(font)
             .color(if l.quiet { p.muted() } else { p.ink() })
@@ -357,16 +508,43 @@ fn block(o: &Open, i: usize, p: &Paint) -> El {
     };
     // Tool calls and results sit on a quiet fill; messages and reasoning on the page.
     let body = if l.mono {
-        col()
-            .w_full()
-            .px(12.0)
-            .py(if b.first { 8.0 } else { 0.0 })
-            .fill(p.t.hover)
-            .child(body)
+        col().w_full().pl(35.0).child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(if b.first { 8.0 } else { 0.0 })
+                .radius(7.0)
+                .fill(p.t.hover)
+                .child(body),
+        )
     } else {
-        col().w_full().pl(16.0).child(body)
+        col().w_full().pl(35.0).child(body)
     };
-    c.child(body)
+    c.child(event.child(body))
+}
+
+/// Translate a matched visible substring or a matched cover to the rich text's
+/// coordinates. Each cover has a link on its label and one padding character on
+/// either side.
+fn covered_range(
+    source: std::ops::Range<usize>,
+    marks: &[cover::Mark],
+    covered: &cover::Covered,
+) -> Option<std::ops::Range<usize>> {
+    let mut src_at = 0;
+    let mut out_at = 0;
+    for (m, pads) in marks.iter().zip(covered.uncopied.as_chunks::<2>().0) {
+        let rendered = pads[0].end..pads[1].start;
+        if source.end <= m.start {
+            break;
+        }
+        if source.start < m.end {
+            return (source.start == m.start && source.end == m.end).then_some(rendered);
+        }
+        src_at = m.end;
+        out_at = pads[1].end;
+    }
+    Some(out_at + source.start - src_at..out_at + source.end - src_at)
 }
 
 /// `10:00:05` from an RFC 3339 time, in UTC.
