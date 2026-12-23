@@ -126,6 +126,41 @@ fn the_filters_are_the_findings_commands() {
 }
 
 #[test]
+fn replacing_the_search_scope_drops_previous_category_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    assert_eq!(rt.state.findings.totals, Some((2, 1)));
+    rt.update(|s, _| s.findings.filters.harness = Some(distill_core::Harness::Codex));
+    press(&mut rt, "findings-submit");
+    assert!(rt.state.findings.loading);
+    assert_eq!(rt.state.findings.totals, None);
+    run_jobs(&mut rt, &core);
+    assert_eq!(rt.state.findings.totals, Some((0, 0)));
+}
+
+#[test]
+fn clearing_a_specific_type_keeps_only_its_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    press(&mut rt, "findings-more-filters");
+    for (kind, category, total) in [
+        (Kind::AssignedSecret, Kinds::Secrets, 2),
+        (Kind::Email, Kinds::PersonalDetails, 1),
+    ] {
+        rerun(&mut rt, &core, |s| {
+            s.findings.filters.kinds = Kinds::Only(kind)
+        });
+        press(&mut rt, "findings-clear");
+        run_jobs(&mut rt, &core);
+        assert_eq!(rt.state.findings.filters.kinds, category);
+        assert_eq!(listed(&rt).len(), total);
+        assert!(rt.find("findings-clear").is_none());
+    }
+}
+
+#[test]
 fn a_fingerprint_lists_its_sessions_and_opens_one_in_the_sessions_screen() {
     let dir = tempfile::tempdir().unwrap();
     let core = home(dir.path());

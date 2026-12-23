@@ -204,9 +204,15 @@ fn a_search_shows_the_matching_passage_with_its_findings_covered() {
 
     press(&mut rt, "jump-0");
     assert_eq!(run_jobs(&mut rt, &core), ["tags", "read session"]);
-    assert_eq!(
-        rt.state.sessions.open.as_ref().unwrap().key,
-        "claude-code/aaaa"
+    let open = rt.state.sessions.open.as_ref().unwrap();
+    assert_eq!(open.key, "claude-code/aaaa");
+    let block = open.doc().unwrap().event_block(4).expect("tool result");
+    let target = format!("/block-{block}/");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("reader-match") && e.path.contains(&target)),
+        "the reader should highlight the matching tool result in event 4"
     );
     assert!(!everything(&rt).contains(&fake_email()));
     press(&mut rt, "back");

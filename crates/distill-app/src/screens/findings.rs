@@ -93,6 +93,7 @@ pub fn apply(s: &mut State) {
     st.submitted = st.query.text.trim().to_string();
     st.order = st.filters.order;
     st.list = None;
+    st.totals = None;
     close_inspector(s);
     ask_page(s, 0);
 }
@@ -108,7 +109,7 @@ fn close_inspector(s: &mut State) {
 fn clear(s: &mut State) {
     let st = &mut s.findings;
     st.filters = Filters {
-        kinds: st.filters.kinds,
+        kinds: category(st.filters.kinds),
         ..Filters::default()
     };
     st.query.replace_text("");
