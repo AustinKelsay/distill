@@ -73,8 +73,12 @@ impl Filters {
 
 pub fn open(s: &mut State) {
     s.findings.menu = None;
-    // Returning from an event keeps the selected fingerprint and the loaded page in view.
-    if s.findings.selected.is_none() {
+    // A scan may have finished while the reader was open. Refresh the last
+    // submitted search and selection without submitting edits in the form.
+    if let Some(fp) = s.findings.selected.clone() {
+        ask_page(s, 0);
+        select(s, fp);
+    } else {
         apply(s);
     }
 }
@@ -92,8 +96,6 @@ pub fn apply(s: &mut State) {
     st.filter_error = None;
     st.submitted = st.query.text.trim().to_string();
     st.order = st.filters.order;
-    st.list = None;
-    st.totals = None;
     close_inspector(s);
     ask_page(s, 0);
 }
@@ -126,6 +128,10 @@ fn more(s: &mut State) {
 
 fn ask_page(s: &mut State, offset: usize) {
     let st = &mut s.findings;
+    if offset == 0 {
+        st.list = None;
+        st.totals = None;
+    }
     st.loading = true;
     st.error = None;
     st.page_request += 1;
@@ -165,7 +171,16 @@ fn ask_page(s: &mut State, offset: usize) {
                         rows.append(&mut got.rows);
                         got.rows = rows;
                     }
+                    // If the refreshed search is complete, an absent selection
+                    // no longer matches. Invalidate its in-flight lookup too.
+                    let missing = got.next.is_none()
+                        && st.selected.as_ref().is_some_and(|fp| {
+                            !got.rows.iter().any(|row| row.fingerprint.as_str() == fp)
+                        });
                     st.list = Some(got);
+                    if missing {
+                        close_inspector(s);
+                    }
                 }
                 Ok(Answer::Refused(why)) => st.error = Some(why),
                 Err(e) => st.error = Some(format!("Could not list the findings: {e}")),
@@ -195,6 +210,7 @@ fn select(s: &mut State, fingerprint: String) {
                 return;
             }
             match r {
+                Ok(Answer::Served(found)) if found.found.is_empty() => close_inspector(s),
                 Ok(Answer::Served(found)) => st.lookup = Some(found),
                 Ok(Answer::Refused(why)) => st.lookup_error = Some(why),
                 Err(e) => st.lookup_error = Some(format!("Could not find its sessions: {e}")),
@@ -315,27 +331,15 @@ pub fn view(s: &State, p: &Paint, layer: &mut Vec<El>) -> El {
         }
     }
 
-    let selected = st.list.as_ref().and_then(|list| {
-        list.rows
-            .iter()
-            .find(|r| Some(r.fingerprint.as_str()) == st.selected.as_deref())
-    });
-    let compact = p.width < 980.0;
-    body = body.child(match selected {
-        Some(spread) if compact => inspector(s, p, spread).w_full(),
-        Some(spread) => row()
+    body = body.child(match inspector(s, p) {
+        Some(detail) if p.width < 980.0 => detail.w_full(),
+        Some(detail) => row()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .gap(20.0)
             .child(list(st, p, layer).grow(1.0).min_w(0.0))
-            .child(
-                inspector(s, p, spread)
-                    .grow(0.0)
-                    .w(344.0)
-                    .min_w(344.0)
-                    .h_full(),
-            ),
+            .child(detail.grow(0.0).w(344.0).min_w(344.0).h_full()),
         None => list(st, p, layer).w_full(),
     });
     if let Some(list) = &st.list
@@ -775,10 +779,30 @@ fn mark(p: &Paint, size: f32, kind: Option<Kind>) -> El {
         .a11y_hidden()
 }
 
-fn inspector(s: &State, p: &Paint, spread: &Spread) -> El {
+fn inspector(s: &State, p: &Paint) -> Option<El> {
     let st = &s.findings;
-    let short = format!("#{}", spread.fingerprint.short());
-    let fp = format!("#{}", spread.fingerprint.as_str());
+    let selected = st.selected.as_deref()?;
+    let list = st.list.as_ref()?;
+    let row_data = list
+        .rows
+        .iter()
+        .find(|r| r.fingerprint.as_str() == selected);
+    let found = st.lookup.as_ref().and_then(|lookup| lookup.found.first());
+    let (fingerprint, kinds, first_seen, last_seen) = if let Some(r) = row_data {
+        (&r.fingerprint, &r.kinds, r.first_seen, r.last_seen)
+    } else {
+        // A refreshed first page may no longer contain the selected row.
+        // Its filtered lookup still has the dates and kind labels we need.
+        let f = found?;
+        (
+            &f.fingerprint,
+            &f.kinds,
+            f.sessions.iter().filter_map(|a| a.started_at).min(),
+            f.sessions.iter().filter_map(|a| a.ended_at).max(),
+        )
+    };
+    let short = format!("#{}", fingerprint.short());
+    let fp = format!("#{}", fingerprint.as_str());
     let close = Button::new(if p.width < 980.0 {
         "Back to results"
     } else {
@@ -820,18 +844,13 @@ fn inspector(s: &State, p: &Paint, spread: &Spread) -> El {
                 .w_full()
                 .center_y()
                 .gap(9.0)
-                .child(mark(p, 38.0, spread.kinds.first().copied()))
+                .child(mark(p, 38.0, kinds.first().copied()))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(1.0)
-                        .child(
-                            text(names(&spread.kinds))
-                                .font(p.heading())
-                                .color(p.ink())
-                                .wrap(),
-                        )
+                        .child(text(names(kinds)).font(p.heading()).color(p.ink()).wrap())
                         .child(
                             row()
                                 .center_y()
@@ -842,13 +861,9 @@ fn inspector(s: &State, p: &Paint, spread: &Spread) -> El {
                 )
                 .child(close),
         );
-    let first = day(spread.first_seen);
-    let last = day(spread.last_seen);
-    let places = st
-        .lookup
-        .as_ref()
-        .and_then(|lookup| lookup.found.first())
-        .map(|l| l.sessions.as_slice());
+    let first = day(first_seen);
+    let last = day(last_seen);
+    let places = found.map(|l| l.sessions.as_slice());
     let events: usize = places
         .unwrap_or_default()
         .iter()
@@ -871,7 +886,7 @@ fn inspector(s: &State, p: &Paint, spread: &Spread) -> El {
     }
     detail = detail.child(dates);
     let mut actions = row().w_full().center_y().justify_between().flex_wrap();
-    let show_history = spread.kinds.iter().any(|k| k.class() == Class::Secret);
+    let show_history = kinds.iter().any(|k| k.class() == Class::Secret);
     if show_history {
         actions = actions.child(history);
     }
@@ -911,7 +926,7 @@ fn inspector(s: &State, p: &Paint, spread: &Spread) -> El {
             (Some(_), _) => "No matching sessions remain.",
             (_, Some(_)) => "Could not load matching sessions.",
         };
-        return detail.child(p.note(message));
+        return Some(detail.child(p.note(message)));
     };
     detail = detail.child(
         row()
@@ -934,7 +949,7 @@ fn inspector(s: &State, p: &Paint, spread: &Spread) -> El {
             .child(p.separator())
             .child(appearance_row(s, p, i, appearance));
     }
-    detail
+    Some(detail)
 }
 
 fn day(date: Option<chrono::DateTime<chrono::Utc>>) -> String {

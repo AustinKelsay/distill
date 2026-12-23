@@ -203,6 +203,51 @@ fn a_fingerprint_lists_its_sessions_and_opens_one_in_the_sessions_screen() {
 }
 
 #[test]
+fn returning_from_an_event_refreshes_the_submitted_search_and_selected_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = home(dir.path());
+    let mut rt = on_findings(&core);
+    rt.update(|s, _| s.findings.query.replace_text("anthropic"));
+    press(&mut rt, "findings-submit");
+    run_jobs(&mut rt, &core);
+    press(&mut rt, "finding-0");
+    run_jobs(&mut rt, &core);
+    let selected = rt.state.findings.selected.clone().unwrap();
+    rt.update(|s, _| {
+        s.findings.query.replace_text("not submitted");
+        s.findings.filters.since.replace_text("2026-12-01");
+    });
+    press(&mut rt, "open-first-event");
+    run_jobs(&mut rt, &core);
+    assert_eq!(rt.state.screen, Screen::Sessions);
+
+    // A new session has the selected key and a new password while the reader is open.
+    let root = dir.path().join("harness/claude/-w");
+    let sample = std::fs::read_to_string(root.join("aaaa.jsonl")).unwrap();
+    std::fs::write(
+        root.join("cccc.jsonl"),
+        sample.replace(&fake_password(), &format!("{}-new", fake_password())),
+    )
+    .unwrap();
+    let config = core.home.load_config().unwrap();
+    distill_core::tick::tick_with(&core.home, &config, &core.runtime).unwrap();
+
+    press(&mut rt, "back");
+    run_jobs(&mut rt, &core);
+    let st = &rt.state.findings;
+    assert_eq!(st.totals, Some((3, 1)));
+    assert_eq!(st.submitted, "anthropic");
+    assert_eq!(st.query.text, "not submitted");
+    assert_eq!(st.filters.since.text, "2026-12-01");
+    assert_eq!(st.selected.as_ref(), Some(&selected));
+    let page = st.list.as_ref().unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.rows[0].sessions, 3);
+    assert!(shows(&rt, "claude-code/cccc"));
+    assert_no_value(&rt, "refreshed findings");
+}
+
+#[test]
 fn unscanned_sessions_note_refers_to_the_next_scheduled_run() {
     let rt = runtime_sized(crate::fixture::findings_listed(), (1080.0, 1200.0));
     assert!(
@@ -252,6 +297,20 @@ fn search_combines_fingerprints_types_and_session_filters() {
     press(&mut rt, "findings-clear");
     run_jobs(&mut rt, &core);
     assert_eq!(listed(&rt), [short(&core, Kind::Email)]);
+}
+
+#[test]
+fn a_selected_fingerprint_can_be_inspected_beyond_the_refreshed_first_page() {
+    let mut s = crate::fixture::findings_where();
+    let selected = s.findings.selected.as_ref().unwrap();
+    let page = s.findings.list.as_mut().unwrap();
+    page.rows.retain(|row| row.fingerprint.as_str() != selected);
+    page.next = Some(page.rows.len());
+    let mut rt = runtime_sized(s, (1080.0, 780.0));
+    assert!(rt.find("inspector").is_some());
+    assert!(rt.find("open-first-event").is_some());
+    press(&mut rt, "close-inspector");
+    assert!(rt.find("inspector").is_none());
 }
 
 #[test]
