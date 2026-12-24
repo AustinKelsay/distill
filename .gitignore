@@ -2,3 +2,6 @@
 *.png.actual
 *.png.diff
 /.claude/
+
+# Disposable evaluation traces and checkpoints
+/evals/results/
