@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "project": "distill",
-  "commit": "640977ae2d5abae8ef7b713336c5d31e4cda10e8",
-  "evaluatedAt": "2026-12-24T21:42:44.854Z",
+  "commit": "b0347dbb84b6917bc521318d7b0c2203a96cedef",
+  "evaluatedAt": "2026-12-24T21:52:39.505Z",
   "status": "pass",
   "summary": "Synthetic Claude Code capture, exclusions, word search and local read decisions. No model or live archive.",
   "environment": "darwin/arm64 v26.15.1 guide-v1",
@@ -13,15 +13,15 @@
   "metrics": [
     [
       "capture_ms",
-      548
+      528
     ],
     [
       "search_ms",
-      179
+      173
     ],
     [
       "reads_ms",
-      200
+      185
     ]
   ],
   "reportPath": "evals/REPORT.md"
