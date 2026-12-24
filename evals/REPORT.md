@@ -16,7 +16,7 @@ node evals/verify.mjs validate
 node evals/verify.mjs run
 ```
 
-The runner rebuilds the product and fingerprints the output and prints a run ID. It checks a correct observation, an empty result and a plausible wrong result for every case. Each measurement gets a temporary directory. Checkpoints and raw measurements stay under the ignored `evals/results/<id>/`.
+The runner overrides `CARGO_TARGET_DIR` and checks that Cargo produced `target/debug/distill` before fingerprinting the binary and printing a run ID. If your Cargo configuration adds a target triple, use a native build without a target override. It checks a correct observation, an empty result and a plausible wrong result for every case. Each measurement gets a temporary directory. Checkpoints and raw measurements stay under the ignored `evals/results/<id>/`.
 
 ## Compare or publish
 

@@ -122,25 +122,51 @@ function execute(home, bin, args, allowFailure = false) {
     throw Error(bin + " failed: " + r.stderr.slice(-600));
   return r;
 }
+const executable = "target/debug/distill";
 function buildDigest() {
-  const target = "target/debug/distill";
-  const files = fs.statSync(target).isDirectory()
-    ? fs
-        .readdirSync(target, { recursive: true })
-        .map((f) => path.join(target, f))
-        .filter((f) => fs.statSync(f).isFile())
-        .sort()
-    : [target];
-  assert.ok(files.length, "Build is empty");
-  return hash(JSON.stringify(files.map((f) => [f, hash(fs.readFileSync(f))])));
+  return hash(fs.readFileSync(executable));
+}
+function build() {
+  // Override redirected target directories. Cargo can also add a target
+  // triple, so verify the reported binary before trusting an existing file.
+  const output = execFileSync(
+    "cargo",
+    [
+      "build",
+      "--locked",
+      "-p",
+      "distill-cli",
+      "--bin",
+      "distill",
+      "--target-dir",
+      "target",
+      "--message-format=json-render-diagnostics",
+    ],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+      maxBuffer: Infinity,
+    },
+  );
+  const artifacts = output
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((item) => item.reason === "compiler-artifact" && item.executable)
+    .map((item) => item.executable);
+  assert.ok(
+    artifacts.includes(path.resolve(executable)),
+    "Cargo did not build " +
+      executable +
+      ". Check the configured build target.",
+  );
 }
 async function run(spec) {
   const commit = source();
   const key = command === "resume" ? id : randomUUID();
   const folder = runDir(key);
   if (command === "run") {
-    const [bin, ...args] = ["cargo", "build", "--locked", "-p", "distill-cli"];
-    execFileSync(bin, args, { stdio: "inherit" });
+    build();
     assert.equal(source(), commit);
     assert.deepEqual(fingerprint(), spec);
   }
