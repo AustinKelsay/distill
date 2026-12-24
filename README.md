@@ -23,6 +23,8 @@ harnesses ──sweep──▶ raw archive ──parse──▶ events and sessi
 
 Terms are defined in [`GLOSSARY.md`](GLOSSARY.md), decisions in [`docs/adr/`](docs/adr/), and known limits in [`docs/known-gaps.md`](docs/known-gaps.md).
 
+[Visual guide](guides/README.md) · [Local evals](evals/REPORT.md)
+
 ## Set up
 
 ```sh
