@@ -4,6 +4,24 @@
 
 Every gate executes the compiled `distill` and `distill-mcp` binaries inside an isolated temporary `HOME` and `DISTILL_HOME` with synthetic archives, zero network access, and clean teardown.
 
+## Observed run (`c1c3ad57`)
+
+- **Commit:** `c1c3ad57f130df951c702d2073ed11395b0c1f4d`
+- **Evaluated at:** `2026-12-26T23:56:39.939Z`
+- **Environment:** `darwin/arm64 v26.15.1 distill-evals-v2`
+- **Hard gates:** `6/6` passed (`0` failed)
+- **Adversarial grader calibration:** `24/24` checks passed (`0` false passes, `0` false misses)
+- **Retrieval soft metrics:** `hit_at_1 = 1.0`, `recall_at_5 = 1.0`, `mrr = 1.0`, `negative_fp_rate = 0.0`
+
+| Gate | Status | Elapsed | Soft metrics |
+| --- | --- | ---: | --- |
+| `multi-harness-capture` | PASS | 573 ms | — |
+| `secret-detection-and-redaction` | PASS | 285 ms | — |
+| `trust-gating-and-audit-log` | PASS | 218 ms | — |
+| `reveal-and-mcp-contract` | PASS | 547 ms | — |
+| `encrypted-backup-and-restore` | PASS | 581 ms | — |
+| `retrieval-quality` | PASS | 463 ms | `hit_at_1=1`, `recall_at_5=1`, `mrr=1`, `negative_fp_rate=0` |
+
 ## Hard gates & soft metrics
 
 1. **`multi-harness-capture`** — Seeds synthetic sessions across three harnesses (`claude-code`, `codex`, `pi`) plus an excluded path (`/work/excluded`). Verifies `distill sweep` and `distill tick` ingest all expected harnesses, omit the excluded path, and stay idempotent (`new = 0`) on repeat sweep.

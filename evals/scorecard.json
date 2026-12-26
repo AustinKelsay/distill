@@ -1,28 +1,60 @@
 {
   "schema": 1,
   "project": "distill",
-  "commit": "b0347dbb84b6917bc521318d7b0c2203a96cedef",
-  "evaluatedAt": "2026-12-24T21:52:39.505Z",
+  "commit": "c1c3ad57f130df951c702d2073ed11395b0c1f4d",
+  "evaluatedAt": "2026-12-26T23:56:39.939Z",
   "status": "pass",
-  "summary": "Synthetic Claude Code capture, exclusions, word search and local read decisions. No model or live archive.",
-  "environment": "darwin/arm64 v26.15.1 guide-v1",
+  "summary": "Hermetic multi-harness capture, secret redaction, trust gating, audit logging, reveal/MCP contracts, encrypted backup/restore, and retrieval metrics on synthetic archives.",
+  "environment": "darwin/arm64 v26.15.1 distill-evals-v2",
   "gates": {
-    "passed": 3,
+    "passed": 6,
     "failed": 0
   },
   "metrics": [
     [
-      "capture_ms",
-      528
+      "grader_calibration",
+      "24/24"
     ],
     [
-      "search_ms",
-      173
+      "multi_harness_capture_ms",
+      573
     ],
     [
-      "reads_ms",
-      185
+      "secret_detection_and_redaction_ms",
+      285
+    ],
+    [
+      "trust_gating_and_audit_log_ms",
+      218
+    ],
+    [
+      "reveal_and_mcp_contract_ms",
+      547
+    ],
+    [
+      "encrypted_backup_and_restore_ms",
+      581
+    ],
+    [
+      "hit_at_1",
+      1
+    ],
+    [
+      "recall_at_5",
+      1
+    ],
+    [
+      "mrr",
+      1
+    ],
+    [
+      "negative_fp_rate",
+      0
+    ],
+    [
+      "retrieval_quality_ms",
+      463
     ]
   ],
-  "reportPath": "evals/REPORT.md"
+  "reportPath": "evals/report.md"
 }
