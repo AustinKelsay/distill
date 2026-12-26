@@ -1,0 +1,241 @@
+{
+  "meta": {
+    "product": "DISTILL",
+    "slug": "distill",
+    "hero": "Find the session. Keep it private.",
+    "summary": "Follow a deployment from its first match to the read log, using a synthetic desktop archive.",
+    "accent": "#8cf7cd",
+    "mid": "#10443e",
+    "dark": "#082425",
+    "gold": "#f5db9a",
+    "source": "Desktop fixtures",
+    "practice": "Archive rehearsal"
+  },
+  "prep": "Start in Setup on a disposable test profile. These screens use synthetic desktop fixtures. To rehearse a sweep, redaction check, and refusal without touching your live archive, open Archive rehearsal and run the isolated CLI commands. Leave scheduling off.",
+  "lessons": [
+    {
+      "key": "setup",
+      "title": "Choose what to archive",
+      "intro": "Start in Setup with a disposable profile. Decide which sources belong in your archive before scheduling a sweep.",
+      "question": "Which folder should you check before importing anything?",
+      "choices": ["Home folder", "Read log"],
+      "answer": 0,
+      "explanation": "The Home folder contains the archive and its configuration. Keep it out of shared folders.",
+      "steps": [
+        {
+          "title": "Pick a source",
+          "caption": "Enable only the tools you want to archive.",
+          "body": "In Setup, open Harnesses. Compare each tool’s name with its detected files. A missing source may have a different storage location. Leave it off until you recognize it.",
+          "snapshot": "setup-harnesses",
+          "image": "step-setup-1.png",
+          "roi": [194, 86, 876, 510]
+        },
+        {
+          "title": "Check the home",
+          "caption": "Find the folder that holds your archive.",
+          "body": "Open Home folder. Read the location above the folder list. Keep the archive in a private local directory. If you need another location, exit before importing and set DISTILL_HOME.",
+          "snapshot": "setup-home",
+          "image": "step-setup-2.png",
+          "roi": [194, 86, 876, 520]
+        },
+        {
+          "title": "Review the first sweep",
+          "caption": "Compare the session count with your sources.",
+          "body": "On Overview, read Sessions, Raw archive and Harnesses together. This example shows 5,529 sessions across six harnesses. Refresh to check the latest sweep time. An unexpected count is a reason to revisit Harnesses.",
+          "snapshot": "overview",
+          "image": "step-setup-3.png",
+          "roi": [194, 10, 876, 200]
+        }
+      ]
+    },
+    {
+      "key": "search",
+      "title": "Recover a deployment",
+      "intro": "You remember shipping to staging, but you cannot remember which chat contained the command.",
+      "question": "Where did this search term appear?",
+      "choices": ["In a session title only", "In a tool result"],
+      "answer": 1,
+      "explanation": "Jump to event 4 takes you into the conversation where the tool result was recorded.",
+      "steps": [
+        {
+          "title": "Start with one word",
+          "caption": "Open Sessions and search for deploy.",
+          "body": "Use the search field above the session list. If a filter from a previous search is active, Clear all appears beside More filters. A broad first term is useful when you remember the action better than the title.",
+          "snapshot": "sessions",
+          "image": "step-search-1.png",
+          "roi": [194, 10, 876, 435]
+        },
+        {
+          "title": "Read the match",
+          "caption": "Look for the words around the highlight.",
+          "body": "In the matching row, read Matched in a tool result. The masked host and email stay hidden while you check the staging tag and completion message. Select Jump to event 4.",
+          "snapshot": "sessions-search",
+          "image": "step-search-2.png",
+          "roi": [194, 10, 876, 460]
+        },
+        {
+          "title": "Check the outcome",
+          "caption": "Read the tool result below the command.",
+          "body": "Follow the highlighted event into the thread. Look below the Bash command for its output. The command is a request; the tool result confirms the deploy finished. Use Back to Sessions at the top to return.",
+          "snapshot": "sessions-open",
+          "image": "step-search-3.png",
+          "roi": [194, 0, 878, 780],
+          "videoPan": [[194, 0, 886, 570], [194, 210, 886, 570]]
+        }
+      ]
+    },
+    {
+      "key": "findings",
+      "title": "Trace a repeated finding",
+      "intro": "A single exposed value can turn up across several sessions. Find its footprint without revealing the value.",
+      "question": "What should you compare across sessions?",
+      "choices": ["The fingerprint", "The session title"],
+      "answer": 0,
+      "explanation": "The same fingerprint groups occurrences even when conversation titles differ.",
+      "steps": [
+        {
+          "title": "Open Findings",
+          "caption": "Choose Exposed secrets to see fingerprints.",
+          "body": "Check the category before reading the count. This sample shows four distinct fingerprints. The numbers beside each row count affected sessions. The notice below the table flags sessions still waiting to be scanned.",
+          "snapshot": "findings",
+          "image": "step-findings-1.png",
+          "roi": [194, 10, 876, 765],
+          "videoPan": [[194, 10, 886, 570], [194, 210, 886, 570]]
+        },
+        {
+          "title": "Narrow the list",
+          "caption": "Search for token and inspect the matches.",
+          "body": "Use the type or fingerprint search box. If there are too many results, restrict the harness or machine. Use Clear search and filters before looking for a different type of finding.",
+          "snapshot": "findings-search",
+          "image": "step-findings-2.png",
+          "roi": [194, 10, 876, 468]
+        },
+        {
+          "title": "Follow one fingerprint",
+          "caption": "Select a row to see where it appeared.",
+          "body": "Choose the Anthropic key row in the unfiltered example. The details panel lists the four affected sessions. Use Open event 0 to inspect the context while keeping its value hidden.",
+          "snapshot": "findings-where",
+          "image": "step-findings-3.png",
+          "roi": [194, 198, 876, 550],
+          "videoPan": [[188, 196, 892, 573], [194, 206, 886, 570]]
+        }
+      ]
+    },
+    {
+      "key": "trust",
+      "title": "Set the reading rules",
+      "intro": "Decide which programs may read your sessions and what the app will hide when you open one.",
+      "question": "Does hiding personal details in the app change every trusted read?",
+      "choices": ["Yes", "No"],
+      "answer": 1,
+      "explanation": "A trusted caller can receive personal details unless it requests placeholders for all findings.",
+      "steps": [
+        {
+          "title": "Check the reader",
+          "caption": "Open Trusted providers before allowing access.",
+          "body": "In Setup, inspect which providers are trusted. Local programs are listed separately. Trust applies to programs using the provider. Leave an unfamiliar provider untrusted until you know where its data goes.",
+          "snapshot": "setup-providers",
+          "image": "step-trust-1.png",
+          "roi": [406, 92, 666, 610],
+          "videoPan": [[188, 92, 892, 573], [188, 136, 892, 573]]
+        },
+        {
+          "title": "Review model choices",
+          "caption": "Check which runtime handles each job.",
+          "body": "In Models, compare the text and embedding selections. Cards and detail scans depend on the selected text model. Local word search still finds exact terms without an embedding model.",
+          "snapshot": "setup-models",
+          "image": "step-trust-2.png",
+          "roi": [406, 92, 666, 520]
+        },
+        {
+          "title": "Separate two rules",
+          "caption": "Check secrets and personal details separately.",
+          "body": "Open Privacy. Secret detection is always on. Personal details can remain visible to trusted callers even when the desktop masks them. Request placeholders for all findings when that distinction matters.",
+          "snapshot": "setup-privacy",
+          "image": "step-trust-3.png",
+          "roi": [406, 92, 666, 540]
+        }
+      ]
+    },
+    {
+      "key": "requests",
+      "title": "Decide on a reveal",
+      "intro": "A caller has asked to see a protected value. Check who asked, what they need and when the request expires.",
+      "question": "What is the safe choice for an unfamiliar request?",
+      "choices": ["Deny", "Approve and investigate later"],
+      "answer": 0,
+      "explanation": "Deny keeps this request from collecting the requested value.",
+      "steps": [
+        {
+          "title": "Find pending requests",
+          "caption": "Look under Review for waiting requests.",
+          "body": "On Overview, choose Review requests. The badge next to Reveals in the sidebar also shows the queue length. You can inspect every pending request before deciding whether to release anything.",
+          "snapshot": "overview",
+          "image": "step-requests-1.png",
+          "roi": [0, 208, 1074, 224],
+          "videoPan": [[0, 0, 1080, 694], [0, 48, 1080, 694]],
+          "highlight": [198, 244, 868, 56]
+        },
+        {
+          "title": "Identify the caller",
+          "caption": "Compare the caller, session and expiry.",
+          "body": "In Reveals, read the provider and model at the top of the request card. Match the fingerprint to the value you expect and check the remaining time. Stop if the request belongs to another session.",
+          "snapshot": "reveals",
+          "image": "step-requests-2.png",
+          "roi": [194, 12, 876, 244],
+          "videoPan": [[190, 0, 890, 572], [190, 24, 890, 572]],
+          "highlight": [208, 118, 852, 134]
+        },
+        {
+          "title": "Read the reason",
+          "caption": "Deny a request you cannot account for.",
+          "body": "Read Reason from the model and the expiry time above the action buttons. A plausible explanation alone is insufficient. If you cannot independently confirm the need, choose Deny. This walkthrough grants no access.",
+          "snapshot": "reveals",
+          "image": "step-requests-3.png",
+          "roi": [204, 248, 858, 386],
+          "videoPan": [[190, 102, 890, 572], [190, 208, 890, 572]],
+          "highlight": [208, 250, 852, 112]
+        }
+      ]
+    },
+    {
+      "key": "audit",
+      "title": "Audit the read log",
+      "intro": "Trace the difference between an ordinary read, an attempted access and an approved reveal.",
+      "question": "Which row shows retrieval after approval?",
+      "choices": ["Requested", "Collected"],
+      "answer": 1,
+      "explanation": "An approval records permission. Collected records the subsequent retrieval.",
+      "steps": [
+        {
+          "title": "Choose an interval",
+          "caption": "Open Read log and use Caller & dates.",
+          "body": "Filter by caller or session and set the time window with Caller & dates. Check the UTC label above the table and compare nearby rows in the same interval before drawing a conclusion.",
+          "snapshot": "read-log",
+          "image": "step-audit-1.png",
+          "roi": [194, 12, 876, 320]
+        },
+        {
+          "title": "Inspect a refusal",
+          "caption": "Find Refused and read across to Activity.",
+          "body": "This sample shows unknown-cloud/x being refused on codex/rollout-0042. Check the provider spelling and caller before changing trust settings. A refusal proves an attempted read was blocked.",
+          "snapshot": "read-log",
+          "image": "step-audit-2.png",
+          "roi": [194, 452, 876, 206],
+          "videoPan": [[190, 208, 890, 572], [190, 208, 890, 572]],
+          "highlight": [198, 574, 868, 84]
+        },
+        {
+          "title": "Trace the decision",
+          "caption": "Match Approved and Collected by request ID.",
+          "body": "Read chronologically across the approval and collection rows. Match request 77c0e1d2a3b4c5d6 between Approved and Collected to confirm retrieval after permission. Compare with Requested entries above before clearing filters.",
+          "snapshot": "read-log",
+          "image": "step-audit-3.png",
+          "roi": [194, 650, 876, 130],
+          "videoPan": [[190, 208, 890, 572], [190, 208, 890, 572]],
+          "highlight": [198, 658, 868, 120]
+        }
+      ]
+    }
+  ]
+}
