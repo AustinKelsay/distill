@@ -86,6 +86,23 @@ impl Context {
     }
 }
 
+const FLAG_NAME: &str = r"(?:--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)";
+
+/// Adjacent quoted, escaped and bare fragments make one shell word.
+/// Only an unquoted, unescaped backtick can close a Markdown code span.
+fn shell_word(markdown: bool) -> String {
+    let delimiter = if markdown { "`" } else { "" };
+    format!(r#"(?:[^\s"'|;\\{delimiter}]|\\[^\r\n]|"(?:[^"\\]|\\[^\r\n])*"|'[^']*')+"#)
+}
+
+fn single_argument(code: &str) -> bool {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    WORD.get_or_init(|| {
+        Regex::new(&format!(r"\A{}\z", shell_word(false))).expect("valid shell word")
+    })
+    .is_match(code)
+}
+
 /// Split only at inline commands. A trailing flag can take an adjacent
 /// inline literal, but cannot consume prose or the next command.
 fn command_sections(
@@ -95,11 +112,16 @@ fn command_sections(
     let mut sections = Vec::new();
     let mut from = 0;
     if text.contains('`') && (text.contains("--") || text.contains("-u")) {
-        // Consume quoted shell values as a unit. Backticks inside them are data.
+        // Only credential assignments and flags introduce protected words.
+        // A colon in prose does not turn the following quotation into a value.
         static DELIMITERS: OnceLock<Regex> = OnceLock::new();
         let delimiters = DELIMITERS.get_or_init(|| {
-            Regex::new(r#"(?s)(?:[=:]|--[\w-]+|-u)[ \t]*(?:"(?:[^"\\]|\\.)*"|'[^']*')|`+|[\r\n]"#)
-                .expect("valid command delimiter regex")
+            let assignment = super::assign::ASSIGNMENT_PREFIX;
+            let word = shell_word(true);
+            Regex::new(&format!(
+                r"(?:(?:{assignment})|{FLAG_NAME}(?:[ \t]+|=)){word}|`+|[\r\n]"
+            ))
+            .expect("valid command delimiter regex")
         });
         let mut opening = None;
         let mut pending = Context::Plain;
@@ -135,6 +157,7 @@ fn command_sections(
                 let gap = &text[from..start - ticks];
                 if !gap.is_empty()
                     && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                    && single_argument(code)
                     && let Some(r) = pending.argument(&text[arg.clone()])
                 {
                     values.push(unquote(text, arg.start + r.start..arg.start + r.end));
@@ -213,12 +236,11 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
 
 fn flags(text: &str, context: Context, out: &mut Vec<Range<usize>>) {
     static FLAG: OnceLock<Regex> = OnceLock::new();
-    // Read one shell word, including spaces inside quotes. The quotes
-    // can enclose either the whole pair or just its password.
     let flag = FLAG.get_or_init(|| {
-            Regex::new(r#"(?:^|[\s`])(--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)(?:[ \t]+|=)((?:[^\s"'|;\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*')+)"#)
-                .expect("valid credential flag regex")
-        });
+        let word = shell_word(false);
+        Regex::new(&format!(r"(?:^|[\s`])({FLAG_NAME})(?:[ \t]+|=)({word})"))
+            .expect("valid credential flag regex")
+    });
     for c in flag.captures_iter(text) {
         let word = c.get(2).expect("argument");
         let attached = matches!(context, Context::ArrayItem)

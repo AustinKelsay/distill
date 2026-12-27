@@ -11,11 +11,14 @@ use regex::Regex;
 /// `_SECRET: `, or `\"GH_TOKEN\":\n  \"` in JSON that sits inside a string. The name may carry
 /// any prefix, since a bare `\b` would stop at the `_`, and may follow an escaped newline
 /// (`\npassword=`), where `\b` finds no boundary after the `n`. `scan_value` finds where the value ends.
-const ASSIGNMENT_HEAD: &str = r#"(?i)(?:\b|\\+[nrtbf])(?P<name>(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|passphrase|x-access-key|secret|(?:client|webhook|signing)[_-]?secret|secret[_-]?(?:access[_-]?)?key|token|personalaccesstoken|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key))\b(?P<nq>\\*["'])?(?:\s|\\+[nrtf])*[:=](?:\s|\\+[nrtf])*(?P<q>\\*["'])?"#;
+pub(super) const ASSIGNMENT_PREFIX: &str = r#"(?i)(?:\b|\\+[nrtbf])(?P<name>(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|passphrase|x-access-key|secret|(?:client|webhook|signing)[_-]?secret|secret[_-]?(?:access[_-]?)?key|token|personalaccesstoken|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key))\b(?P<nq>\\*["'])?(?:\s|\\+[nrtf])*[:=](?:\s|\\+[nrtf])*"#;
 
 fn assignment_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(ASSIGNMENT_HEAD).expect("valid assignment regex"))
+    RE.get_or_init(|| {
+        Regex::new(&format!(r#"{ASSIGNMENT_PREFIX}(?P<q>\\*["'])?"#))
+            .expect("valid assignment regex")
+    })
 }
 
 /// Only unquoted, colon-separated diagnostic messages. Do not discard
@@ -87,6 +90,10 @@ pub(super) fn assignments(
         let ctx = Context {
             json_text,
             json_key: nq.is_some_and(|q| q.ends_with('"')),
+            outer_quote: text[..head_start]
+                .bytes()
+                .next_back()
+                .filter(|b| matches!(b, b'\'' | b'"')),
             key_indent: indent.min(head_start - line_start),
         };
         if memo.work > budget {
@@ -234,6 +241,8 @@ struct Context {
     json_text: bool,
     /// The name was a quoted JSON key, so a bare value is a JSON number, literal or container.
     json_key: bool,
+    /// The quote around a whole assignment in prose, as in `say "password=…"`.
+    outer_quote: Option<u8>,
     /// Indent of the line the name is on; a YAML block's lines are indented more.
     key_indent: usize,
 }
@@ -430,7 +439,11 @@ fn bare_end(b: &[u8], ctx: &Context) -> usize {
             b' ' | b'\t' | b'\n' | b'\r' => break,
             // A quoted piece of the same shell word (`abc"def"`): through its closing quote, if
             // that is on this line.
-            q @ (b'"' | b'\'') if continues_word(b.get(i + 1).copied(), ctx) => {
+            q @ (b'"' | b'\'') if !ctx.json_text && !ctx.json_key => {
+                let continues = continues_word(b.get(i + 1).copied(), ctx);
+                if !continues && ctx.outer_quote == Some(q) {
+                    break;
+                }
                 // In double quotes a backslash escapes the next character (`"a\"b"`); in
                 // single quotes it does not. An escaped `\n` ends the line, as in text that is
                 // itself escaped, so the piece never runs on across lines.
@@ -445,7 +458,9 @@ fn bare_end(b: &[u8], ctx: &Context) -> usize {
                     }
                 };
                 match close {
+                    // A complete quoted fragment can start with whitespace.
                     Some(j) => i = j + 1,
+                    None if !continues => break,
                     // Never closed on this line (the text was cut): the piece is still part of
                     // the value, up to where the line ends.
                     None => {

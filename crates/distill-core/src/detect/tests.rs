@@ -2820,6 +2820,48 @@ fn a_flag_can_take_an_adjacent_inline_literal() {
 }
 
 #[test]
+fn quoting_prose_does_not_hide_inline_commands() {
+    let value = s(&["Cedar", "9!", "Lawn?7"]);
+    for line in [
+        format!(r#"The instruction says: "Run `deploy` with `--password` `{value}`.""#),
+        format!(r#"The instruction says: "Run (`deploy --password {value}`).""#),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+    }
+}
+
+#[test]
+fn adjacent_inline_commands_are_not_flag_values() {
+    for line in [
+        "Use `deploy --password` `deploy --help` for syntax.",
+        "Document `--password` `deploy --version` and `--help`.",
+        "Try `--password` `'deploy' '--help'`.",
+    ] {
+        assert!(found(line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn joined_shell_fragments_stay_one_credential() {
+    let value = s(&["Cedar", "9!", "Lawn?7"]);
+    let prefixed = format!("{value}' `--token` Quay7?'");
+    let joined = format!(r#"'{value}'"'"' `--token` Quay7?'"#);
+    for (command, expected) in [
+        (format!("APP_PASSWORD={prefixed} deploy"), prefixed.as_str()),
+        (format!("deploy --password {prefixed}"), prefixed.as_str()),
+        (
+            format!("deploy --password {joined}"),
+            &joined[1..joined.len() - 1],
+        ),
+    ] {
+        assert_eq!(found(&command), hits(Kind::AssignedSecret, &[expected]));
+        let input = json!({"command":command});
+        assert_eq!(places(&input)[0].3, expected);
+        assert_eq!(detect(&input.to_string())[0].value, expected);
+    }
+}
+
+#[test]
 fn backticks_inside_a_quoted_password_are_literal() {
     let value = s(&["Cedar", "9! ", "`--token` ", "Quay", "7?"]);
     for command in [
