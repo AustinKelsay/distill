@@ -74,21 +74,34 @@ pub(super) fn assignments(
             line_start = seen + nl + 1;
             outer_quote = None;
         }
-        // A prose quotation can enclose a whole command, including words
-        // before the assignment. Track it once per line, ignoring apostrophes.
-        let mut escaped = false;
-        for i in seen.max(line_start)..head_start {
-            let b = text.as_bytes()[i];
-            if !escaped && matches!(b, b'\'' | b'"') {
-                if outer_quote == Some(b) {
+        // Skip complete shell assignments and option values in the prefix. In
+        // NOTE=abc" x "def, neither quote encloses the next assignment.
+        static PREFIX: OnceLock<Regex> = OnceLock::new();
+        let prefix = PREFIX.get_or_init(|| {
+            let word = super::context::shell_word(false);
+            Regex::new(&format!(r#"(?:[\w-]+=|--?[\w-]+[ \t]+){word}|["']"#))
+                .expect("valid prefix regex")
+        });
+        let start = seen.max(line_start);
+        for mark in prefix
+            .find_iter(&text[start..head_start])
+            .filter(|m| m.len() == 1)
+        {
+            let at = start + mark.start();
+            let q = text.as_bytes()[at];
+            let before = &text[line_start..at];
+            if outer_quote == Some(q) {
+                // Backslashes are literal inside single-quoted shell words.
+                if q == b'\'' || before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
                     outer_quote = None;
-                } else if outer_quote.is_none()
-                    && (i == line_start || !text.as_bytes()[i - 1].is_ascii_alphanumeric())
-                {
-                    outer_quote = Some(b);
                 }
+            } else if outer_quote.is_none()
+                && !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '`' | '\\'))
+                && text[at + 1..]
+                    .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                outer_quote = Some(q);
             }
-            escaped = !escaped && b == b'\\';
         }
         seen = head_start;
         // A YAML sequence entry's `- ` counts as indent: its fields line up after it.

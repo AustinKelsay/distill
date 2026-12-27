@@ -2838,6 +2838,7 @@ fn quoting_prose_does_not_hide_inline_commands() {
     for line in [
         format!(r#"The instruction says: "Run `deploy` with `--password` `{value}`.""#),
         format!(r#"The instruction says: "Run (`deploy --password {value}`).""#),
+        format!("Here's how: run `deploy --password` `'{value}'` and it's done."),
     ] {
         assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
     }
@@ -2867,6 +2868,49 @@ fn earlier_literal_backticks_do_not_hide_inline_passwords() {
             "{line}"
         );
         assert_eq!(places(&json!({"command":line}))[0].3, value);
+    }
+}
+
+#[test]
+fn a_literal_backtick_run_does_not_replace_the_command_delimiter() {
+    let value = s(&["Cedar", "9!", "Lawn?7"]);
+    for (ticks, literal) in [("`", "``"), ("``", "`"), ("`", "`")] {
+        let label = format!("--label 'use a {literal} mark'");
+        for prefix in [
+            format!("Pass {ticks}deploy {label} --password{ticks}"),
+            format!("Run deploy {label} with {ticks}--password{ticks}"),
+        ] {
+            let line = format!("{prefix} `{value}` to deploy.");
+            assert_eq!(
+                found(&line),
+                hits(Kind::AssignedSecret, &[&value]),
+                "{line}"
+            );
+            assert_eq!(places(&json!({"command":line}))[0].3, value);
+        }
+    }
+}
+
+#[test]
+fn earlier_quotes_do_not_truncate_a_joined_password() {
+    let tail = s(&[" Lawn", "7?", "Field9!"]);
+    for prefix in [
+        r"deploy --label 'C:\stage\' --env",
+        "For the café's service, run",
+        "After the `'` marker, run",
+        r#"NOTE=abc" def!""#,
+        r#"deploy --label abc" x "def"#,
+    ] {
+        for quote in ['\'', '"'] {
+            let value = format!("xy{quote}{tail}{quote}");
+            let line = format!("{prefix} APP_PASSWORD={value} deploy.");
+            assert_eq!(
+                found(&line),
+                hits(Kind::AssignedSecret, &[&value]),
+                "{line}"
+            );
+            assert_eq!(places(&json!({"command":line}))[0].3, value);
+        }
     }
 }
 

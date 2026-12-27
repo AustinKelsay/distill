@@ -1,6 +1,7 @@
 //! Credentials in command arguments, HTTP headers and explicit statements.
 //! The same context applies to a decoded JSON string and a parsed tool argument.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -88,11 +89,13 @@ impl Context {
 
 const FLAG_NAME: &str = r"(?:--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)";
 
+const QUOTED: &str = r#""(?:[^"\\]|\\[^\r\n])*"|'[^']*'"#;
+
 /// Adjacent quoted, escaped and bare fragments make one shell word.
 /// Only an unquoted, unescaped backtick can close a Markdown code span.
-fn shell_word(markdown: bool) -> String {
+pub(super) fn shell_word(markdown: bool) -> String {
     let delimiter = if markdown { "`" } else { "" };
-    format!(r#"(?:[^\s"'|;\\{delimiter}]|\\[^\r\n]|"(?:[^"\\]|\\[^\r\n])*"|'[^']*')+"#)
+    format!(r#"(?:[^\s"'|;\\{delimiter}]|\\[^\r\n]|{QUOTED})+"#)
 }
 
 fn inline_argument(code: &str, pending: Context) -> bool {
@@ -110,6 +113,25 @@ fn inline_argument(code: &str, pending: Context) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b"-_./".contains(&b))
             }))
+}
+
+/// Backticks inside a quoted shell fragment belong to the word. Keep
+/// scanning quotations that may themselves contain inline commands.
+fn literal_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    static QUOTES: OnceLock<Regex> = OnceLock::new();
+    let quotes = QUOTES.get_or_init(|| {
+        // Anchor a quoted value at a word boundary or after an option.
+        // An apostrophe in prose must not pair with a later argument.
+        Regex::new(&format!(
+            r#"(?:^|[ \t=]|--?[\w-]+(?:[ \t]+|=)[^\s"'`]*)({QUOTED})"#
+        ))
+        .expect("valid shell quotes")
+    });
+    quotes.captures_iter(text).filter_map(|c| {
+        let m = c.get(1).expect("quoted argument");
+        let word = m.as_str();
+        (word.contains('`') && !word.contains("--") && !word.contains("-u")).then(|| m.range())
+    })
 }
 
 /// Split only at inline commands. A trailing flag can take an adjacent
@@ -132,29 +154,28 @@ fn command_sections(
             ))
             .expect("valid command delimiter regex")
         });
-        let mut opening = None;
+        // Each run length pairs only with itself. A stray run in a label
+        // cannot replace an opener or block a command of a different width.
+        let mut literals = literal_quotes(text).peekable();
+        let mut openings = HashMap::new();
         let mut pending = Context::Plain;
         for d in delimiters.find_iter(text) {
             if d.as_str().contains(['\r', '\n']) {
-                opening = None;
+                openings.clear();
                 continue;
             }
             if !d.as_str().starts_with('`') {
                 continue;
             }
-            let Some((start, ticks)) = opening else {
-                opening = Some((d.end(), d.len()));
+            while literals.next_if(|r| r.end <= d.start()).is_some() {}
+            if literals.peek().is_some_and(|r| r.start <= d.start()) {
+                continue;
+            }
+            let ticks = d.len();
+            let Some(start) = openings.remove(&ticks) else {
+                openings.insert(ticks, d.end());
                 continue;
             };
-            // Shorter runs are literal inside a longer code delimiter.
-            if d.len() < ticks {
-                continue;
-            }
-            if ticks != d.len() {
-                opening = Some((d.end(), d.len()));
-                continue;
-            }
-            opening = None;
             let code = &text[start..d.start()];
             let arg = unquote(text, start..d.start());
             if arg.start == start
@@ -163,6 +184,7 @@ fn command_sections(
                     !matches!(Context::after(flag), Context::Plain)
                 })
             {
+                openings.clear();
                 sections.extend([from..start - ticks, start..d.start()]);
                 from = d.end();
                 let last = code.split_whitespace().next_back().unwrap_or_default();
@@ -174,6 +196,7 @@ fn command_sections(
                     && inline_argument(code, pending)
                     && let Some(r) = pending.argument(&text[arg.clone()])
                 {
+                    openings.clear();
                     values.push(unquote(text, arg.start + r.start..arg.start + r.end));
                 }
                 pending = Context::Plain;
@@ -182,7 +205,7 @@ fn command_sections(
             {
                 // A stray backtick in a label can make a later opener
                 // look like a closer. Retry it at a word boundary.
-                opening = Some((d.end(), d.len()));
+                openings.insert(ticks, d.end());
             }
         }
     }
