@@ -257,9 +257,9 @@
         "title": "Detect exposed credentials and replace values on read",
         "command": "distill --json read claude-code/tide --provider local",
         "lines": [
-          "findings: 1 (anthropic_key #e4c3933e)",
+          "findings: 1 (anthropic_key #7abc90c4)",
           "search \"lantern\" -> claude-code/tide (excluded /demo/skip omitted)",
-          "placeholder: [secret: anthropic_key #e4c3933e] (raw value absent)"
+          "placeholder: [secret: anthropic_key #7abc90c4] (raw value absent)"
         ],
         "mark": 2
       },
@@ -267,7 +267,7 @@
         "id": "trust",
         "tag": "Trust gate & audit log",
         "title": "Refuse an unknown provider and record both decisions",
-        "command": "distill --json read claude-code/tide --provider example-invalid",
+        "command": "distill --json read claude-code/tide --provider local >/dev/null && { distill --json read claude-code/tide --provider example-invalid && exit 1 || true; } && distill --json reads",
         "lines": [
           "exit status: 1 (refused; zero stdout leaked)",
           "stderr: error: refused: Provider \"example-invalid\" is not listed. The owner can add it as a trusted remote provider with `distill providers add example-invalid --trusted`.",

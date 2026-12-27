@@ -358,7 +358,8 @@ function runDisposableCliRehearsal(bin) {
           id: "trust",
           tag: "Trust gate & audit log",
           title: "Refuse an unknown provider and record both decisions",
-          command: "distill --json read claude-code/tide --provider example-invalid",
+          command:
+            "distill --json read claude-code/tide --provider local >/dev/null && { distill --json read claude-code/tide --provider example-invalid && exit 1 || true; } && distill --json reads",
           lines: [
             `exit status: ${refused.status} (refused; zero stdout leaked)`,
             `stderr: ${refusedFirstLine}`,

@@ -42,9 +42,9 @@ keys: claude-code/tide, codex/map
 ```
 
 ```text
-findings: 1 (anthropic_key #e4c3933e)
+findings: 1 (anthropic_key #7abc90c4)
 search "lantern" -> claude-code/tide (excluded /demo/skip omitted)
-placeholder: [secret: anthropic_key #e4c3933e] (raw value absent)
+placeholder: [secret: anthropic_key #7abc90c4] (raw value absent)
 ```
 
 ## 3. Refuse an unknown provider and record both decisions
@@ -56,7 +56,7 @@ placeholder: [secret: anthropic_key #e4c3933e] (raw value absent)
   trap 'rm -rf "$REHEARSAL"' EXIT
   node guides/fixtures/reset.mjs --sandbox "$REHEARSAL" --swept
   export HOME="$REHEARSAL" DISTILL_HOME="$REHEARSAL/archive" PATH="$PWD/target/debug:$PATH"
-  distill --json read claude-code/tide --provider example-invalid
+  distill --json read claude-code/tide --provider local >/dev/null && { distill --json read claude-code/tide --provider example-invalid && exit 1 || true; } && distill --json reads
 )
 ```
 
