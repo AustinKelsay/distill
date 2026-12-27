@@ -199,7 +199,7 @@ fn inline_spans(
 ) {
     let mut next = HashMap::new();
     let mut spans: Vec<Option<InlineSpan>> = vec![None; runs.len()];
-    let mut command: Option<(usize, usize)> = None;
+    let mut command: Option<(usize, bool)> = None;
     for (i, run) in runs.iter().enumerate().rev() {
         let Some(end) = next.insert(run.len(), i) else {
             continue;
@@ -216,11 +216,15 @@ fn inline_spans(
                 through = value.end;
             }
         }
+        let mut direct = Vec::new();
+        if flag.is_some() && through == end {
+            flags(code, Context::Plain, &mut direct);
+        }
         // Keep a complete command when its closer doubles as a possible
         // opener in the following prose. A plain span at that boundary
         // can only be used as the adjacent value of a preceding flag.
-        let overlap = command.filter(|&(start, finish)| start <= end && end < finish);
-        let argument_only = overlap.is_some_and(|(start, _)| {
+        let overlap = command.filter(|&(start, _)| start <= end);
+        let argument_only = overlap.is_some_and(|(start, guarded)| {
             if flag.is_none()
                 || (start < end && inline_command(&text[run.end..runs[start].start]).is_none())
             {
@@ -229,9 +233,13 @@ fn inline_spans(
             if through > end {
                 return false;
             }
-            let mut direct = Vec::new();
-            flags(code, Context::Plain, &mut direct);
-            direct.is_empty()
+            // A flag mention cannot claim a password that starts in
+            // the next command. A guarded later command only yields
+            // when its opener sits inside an earlier password literal.
+            let boundary = runs[start].start - run.end;
+            !direct
+                .iter()
+                .any(|arg| arg.start < boundary && (!guarded || arg.end > boundary))
         });
         spans[i] = Some(InlineSpan {
             end,
@@ -239,7 +247,7 @@ fn inline_spans(
             through,
             argument_only,
         });
-        if argument_only || (overlap.is_some() && through == end) {
+        if argument_only {
             continue;
         }
         // A flag with a separate argument establishes its own boundary.
@@ -254,7 +262,7 @@ fn inline_spans(
                     && !code.starts_with(char::is_whitespace)
                     && !code.ends_with(char::is_whitespace)))
         {
-            command = Some((i, through));
+            command = Some((i, through > end || !direct.is_empty()));
         }
     }
     let mut at = 0;

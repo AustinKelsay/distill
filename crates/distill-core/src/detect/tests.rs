@@ -2867,6 +2867,7 @@ fn adjacent_inline_commands_are_not_flag_values() {
 fn earlier_literal_backticks_do_not_hide_inline_passwords() {
     let value = s(&["Cedar", "9!", "Lawn?7"]);
     let prefix = "Run printf '%s' prefix'show a ` marker 'suffix first.";
+    let mention = prefix.replace("marker ", "marker --user ");
     let punctuated = format!("!{value}!");
     let literal = format!("{value}!`Quay1");
     for (line, expected) in [
@@ -2884,6 +2885,10 @@ fn earlier_literal_backticks_do_not_hide_inline_passwords() {
         ),
         (
             format!("Run ``deploy --password {literal}``. See --user (`name`)."),
+            &literal,
+        ),
+        (
+            format!("{mention} Run ``deploy --password {literal}``."),
             &literal,
         ),
         (
