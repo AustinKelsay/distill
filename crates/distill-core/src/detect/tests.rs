@@ -2044,6 +2044,8 @@ fn password_instructions_leave_settings_and_examples_readable() {
         "Use Ctrl+F2 to log in.",
         "Use `Ctrl+F2 shortcut` to log in.",
         "Type 'at least 12 characters' as your password.",
+        r#"Enter "12 characters, no spaces!" as the password hint."#,
+        "Use `12 characters, no spaces!` when prompted for a password hint.",
         "Use OAuth2+PKCE to authenticate.",
         "For the office Wi-Fi, use WPA2+AES.",
         "For guest WLAN use 5GHz+6GHz.",
@@ -2819,8 +2821,13 @@ fn a_flag_can_take_an_adjacent_inline_literal() {
     for line in [
         format!("Run `deploy` with `--password` `{value}`."),
         format!("Run ``deploy --password`` `'{value}'`."),
+        format!("Use ``deploy`` with `--password` `{value}`."),
     ] {
         assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+    }
+    for phrase in [format!("{value} Quay7?"), s(&["Cedar", " Lake", "7!"])] {
+        let line = format!("Pass `--password` `{phrase}` to deploy.");
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&phrase]));
     }
     assert!(found("Use `--password` `$INPUT_PASSWORD`.").is_empty());
 }
@@ -2842,8 +2849,35 @@ fn adjacent_inline_commands_are_not_flag_values() {
         "Use `deploy --password` `deploy --help` for syntax.",
         "Document `--password` `deploy --version` and `--help`.",
         "Try `--password` `'deploy' '--help'`.",
+        "Try `--password` `deploy --label release9!`.",
+        "Try `--password` `echo build9!`.",
     ] {
         assert!(found(line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn earlier_literal_backticks_do_not_hide_inline_passwords() {
+    let value = s(&["Cedar", "9!", "Lawn?7"]);
+    for label in ["'copy the ` mark'", r"'copy the \` mark'", r"copy\`mark"] {
+        let line = format!("Run deploy --label {label} with `--password` `{value}`.");
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&value]),
+            "{line}"
+        );
+        assert_eq!(places(&json!({"command":line}))[0].3, value);
+    }
+}
+
+#[test]
+fn a_quoted_export_ends_before_the_next_command() {
+    let value = s(&["Cedar", "9!", "Lawn?7"]);
+    for (q, inner) in [('"', "'"), ('\'', "\"")] {
+        for v in [value.clone(), format!("{inner}{value}{inner}")] {
+            let line = format!("Run {q}export APP_PASSWORD={v}{q}, then {q}deploy --dry-run{q}.");
+            assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+        }
     }
 }
 

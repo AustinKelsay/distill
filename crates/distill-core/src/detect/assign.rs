@@ -54,6 +54,7 @@ pub(super) fn assignments(
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     // The start of the current line, found incrementally so a long line is read once.
     let (mut line_start, mut seen) = (0, 0);
+    let mut outer_quote = None;
     // The current line's leading run of indent, measured once per line.
     let mut indent_of: Option<(usize, usize)> = None;
     // Scanning normally reads each byte a few times. Only adversarial text (thousands of
@@ -71,6 +72,23 @@ pub(super) fn assignments(
         let next_c = assignment_head().captures_at(text, name_end);
         if let Some(nl) = text[seen..head_start].rfind('\n') {
             line_start = seen + nl + 1;
+            outer_quote = None;
+        }
+        // A prose quotation can enclose a whole command, including words
+        // before the assignment. Track it once per line, ignoring apostrophes.
+        let mut escaped = false;
+        for i in seen.max(line_start)..head_start {
+            let b = text.as_bytes()[i];
+            if !escaped && matches!(b, b'\'' | b'"') {
+                if outer_quote == Some(b) {
+                    outer_quote = None;
+                } else if outer_quote.is_none()
+                    && (i == line_start || !text.as_bytes()[i - 1].is_ascii_alphanumeric())
+                {
+                    outer_quote = Some(b);
+                }
+            }
+            escaped = !escaped && b == b'\\';
         }
         seen = head_start;
         // A YAML sequence entry's `- ` counts as indent: its fields line up after it.
@@ -90,10 +108,7 @@ pub(super) fn assignments(
         let ctx = Context {
             json_text,
             json_key: nq.is_some_and(|q| q.ends_with('"')),
-            outer_quote: text[..head_start]
-                .bytes()
-                .next_back()
-                .filter(|b| matches!(b, b'\'' | b'"')),
+            outer_quote,
             key_indent: indent.min(head_start - line_start),
         };
         if memo.work > budget {
@@ -297,7 +312,9 @@ fn scan_value(
                                 // The whole word goes, opening quote included, so no quote is
                                 // left unmatched.
                                 let end = memo.word_end(b, close + 1, ctx);
-                                return Some((at - q.len(), char_end(text, end)));
+                                if end > close + 1 {
+                                    return Some((at - q.len(), char_end(text, end)));
+                                }
                             }
                             return Some((at, close));
                         }

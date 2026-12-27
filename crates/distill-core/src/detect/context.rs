@@ -95,12 +95,21 @@ fn shell_word(markdown: bool) -> String {
     format!(r#"(?:[^\s"'|;\\{delimiter}]|\\[^\r\n]|"(?:[^"\\]|\\[^\r\n])*"|'[^']*')+"#)
 }
 
-fn single_argument(code: &str) -> bool {
+fn inline_argument(code: &str, pending: Context) -> bool {
     static WORD: OnceLock<Regex> = OnceLock::new();
-    WORD.get_or_init(|| {
+    let word = WORD.get_or_init(|| {
         Regex::new(&format!(r"\A{}\z", shell_word(false))).expect("valid shell word")
-    })
-    .is_match(code)
+    });
+    // Markdown itself can delimit a password with spaces. Check the whole
+    // phrase for a mix of characters, but avoid commands like `echo build9!`.
+    word.is_match(code)
+        || (matches!(pending, Context::Password)
+            && weak::mixed_password(code)
+            && code.split_whitespace().next().is_some_and(|first| {
+                !first
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b"-_./".contains(&b))
+            }))
 }
 
 /// Split only at inline commands. A trailing flag can take an adjacent
@@ -119,7 +128,7 @@ fn command_sections(
             let assignment = super::assign::ASSIGNMENT_PREFIX;
             let word = shell_word(true);
             Regex::new(&format!(
-                r"(?:(?:{assignment})|{FLAG_NAME}(?:[ \t]+|=)){word}|`+|[\r\n]"
+                r"(?:(?:{assignment})|{FLAG_NAME}(?:[ \t]+|=)){word}|\\[\\`]|`+|[\r\n]"
             ))
             .expect("valid command delimiter regex")
         });
@@ -137,7 +146,12 @@ fn command_sections(
                 opening = Some((d.end(), d.len()));
                 continue;
             };
+            // Shorter runs are literal inside a longer code delimiter.
+            if d.len() < ticks {
+                continue;
+            }
             if ticks != d.len() {
+                opening = Some((d.end(), d.len()));
                 continue;
             }
             opening = None;
@@ -157,12 +171,18 @@ fn command_sections(
                 let gap = &text[from..start - ticks];
                 if !gap.is_empty()
                     && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
-                    && single_argument(code)
+                    && inline_argument(code, pending)
                     && let Some(r) = pending.argument(&text[arg.clone()])
                 {
                     values.push(unquote(text, arg.start + r.start..arg.start + r.end));
                 }
                 pending = Context::Plain;
+            } else if code.ends_with(|c: char| !c.is_alphanumeric())
+                && text[d.end()..].starts_with(|c: char| !c.is_whitespace())
+            {
+                // A stray backtick in a label can make a later opener
+                // look like a closer. Retry it at a word boundary.
+                opening = Some((d.end(), d.len()));
             }
         }
     }
@@ -369,7 +389,7 @@ fn password_instructions(text: &str, out: &mut Vec<Range<usize>>) {
             r"(?P<target>[ \t]+(?:to|on)[ \t]+(?:(?P<web>(?:the[ \t]+)?(?:[\w-]+[ \t]+)?",
             r"(?:site|website|portal|app|dashboard))|[\w-]+))?",
             r"|(?:as|when[ \t]+(?:prompted|(?:the[ \t]+)?[\w-]+[ \t]+asks)[ \t]+for)",
-            r"[ \t]+(?:(?:your|a|the)[ \t]+)?password)\b",
+            r"[ \t]+(?:(?:your|a|the)[ \t]+)?password(?P<hint>[ \t-]+hints?)?)\b",
         ))
         .expect("valid password purpose regex")
     });
@@ -382,6 +402,9 @@ fn password_instructions(text: &str, out: &mut Vec<Range<usize>>) {
             let Some(suffix) = purpose.captures(&text[word.end()..]) else {
                 continue;
             };
+            if suffix.name("hint").is_some() {
+                continue;
+            }
             suffix.name("login").is_none()
                 || (suffix.name("target").is_some()
                     && login_password(value, suffix.name("web").is_some()))
