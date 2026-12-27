@@ -2866,6 +2866,10 @@ fn adjacent_inline_commands_are_not_flag_values() {
 #[test]
 fn earlier_literal_backticks_do_not_hide_inline_passwords() {
     let value = s(&["Cedar", "9!", "Lawn?7"]);
+    let line = format!(
+        "Run NOTE='show a ` marker --dry-run' deploy, then pass ``deploy --password`` `{value}`."
+    );
+    assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
     for label in ["'copy the ` mark'", r"'copy the \` mark'", r"copy\`mark"] {
         let line = format!("Run deploy --label {label} with `--password` `{value}`.");
         assert_eq!(

@@ -120,10 +120,10 @@ fn inline_argument(code: &str, pending: Context) -> bool {
 fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     static QUOTES: OnceLock<Regex> = OnceLock::new();
     let quotes = QUOTES.get_or_init(|| {
-        // Anchor a quoted value at a word boundary or after an option.
+        // A quote can start a word or follow a bare assignment or option prefix.
         // An apostrophe in prose must not pair with a later argument.
         Regex::new(&format!(
-            r#"(?:^|[ \t=]|(--?[\w-]+(?:[ \t]+|=)[^\s"'`]*))({QUOTED})"#
+            r#"(?:^|[ \t]|=[^\s"'`]*|(--?[\w-]+(?:[ \t]+|=)[^\s"'`]*))({QUOTED})"#
         ))
         .expect("valid shell quotes")
     });
@@ -136,7 +136,7 @@ fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             if !word.contains('`') {
                 continue;
             }
-            if c.get(1).is_none() && (word.contains("--") || word.contains("-u")) {
+            if c.get(1).is_none() && quotes.is_match(&word[1..word.len() - 1]) {
                 // Quoted prose can enclose the entire command. Look inside
                 // it for option values instead of treating it as one value.
                 from = m.start() + 1;
@@ -148,30 +148,29 @@ fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// Pair runs in opening order. Inside a matched span, runs of any
-/// other width are literal. An unmatched opener cannot hide a later pair.
+/// Pair runs in opening order. Inside a recognized command or argument,
+/// backticks of other widths are literal. Otherwise try the inner runs.
 fn inline_spans(
     text: &str,
     runs: &mut Vec<Range<usize>>,
     boundaries: &mut Vec<Range<usize>>,
     values: &mut Vec<Range<usize>>,
 ) {
-    let last: HashMap<_, _> = runs.iter().map(|r| (r.len(), r.start)).collect();
-    let mut opening: Option<Range<usize>> = None;
+    // Link each opener to the next run of its width in one pass.
+    let mut next = HashMap::new();
+    let mut closes = vec![None; runs.len()];
+    for (i, run) in runs.iter().enumerate().rev() {
+        closes[i] = next.insert(run.len(), i);
+    }
     let mut pending = None;
-    for d in runs.drain(..) {
-        let ticks = d.len();
-        let Some(open) = &opening else {
-            if d.start < last[&ticks] {
-                opening = Some(d);
-            }
-            continue;
-        };
-        if open.len() != ticks {
-            continue;
-        }
+    let mut at = 0;
+    while at < runs.len() {
+        let open = &runs[at];
+        let close = closes[at];
+        at += 1;
+        let Some(end) = close else { continue };
+        let d = &runs[end];
         let start = open.end;
-        opening = None;
         let code = &text[start..d.start];
         let arg = unquote(text, start..d.start);
         if arg.start == start
@@ -180,28 +179,31 @@ fn inline_spans(
                 !matches!(Context::after(flag), Context::Plain)
             })
         {
-            boundaries.extend([start - ticks..start, d.clone()]);
+            boundaries.extend([open.clone(), d.clone()]);
+            at = end + 1;
             let last = code.split_whitespace().next_back().unwrap_or_default();
             let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
             pending = (!matches!(flag, Context::Plain)).then_some((flag, d.end));
         } else if let Some((pending, from)) = pending.take() {
-            let gap = &text[from..start - ticks];
+            let gap = &text[from..open.start];
             if !gap.is_empty()
                 && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
                 && inline_argument(code, pending)
                 && let Some(r) = pending.argument(&text[arg.clone()])
             {
                 values.push(unquote(text, arg.start + r.start..arg.start + r.end));
+                at = end + 1;
             }
-        } else if d.start < last[&ticks]
-            && code.ends_with(|c: char| !c.is_alphanumeric())
-            && text[d.end..].starts_with(|c: char| !c.is_whitespace())
+        } else if at == end
+            && !(code.ends_with(|c: char| !c.is_alphanumeric())
+                && text[d.end..].starts_with(|c: char| !c.is_whitespace()))
         {
-            // A stray backtick in a label can make a later opener
-            // look like a closer. Retry it at a word boundary.
-            opening = Some(d);
+            // Skip a plain code span unless the closer could itself open
+            // the next word after a stray backtick.
+            at += 1;
         }
     }
+    runs.clear();
 }
 
 /// Split only at inline commands. A trailing flag can take an adjacent
