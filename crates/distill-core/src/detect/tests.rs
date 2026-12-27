@@ -1724,3 +1724,1074 @@ fn detect_personal_recovers_details_overlapping_secrets_in_text_and_nested_json(
     assert_eq!(json_hits[0].value, email);
     assert!(outer[json_hits[0].range.clone()].contains("riley.person"));
 }
+
+#[test]
+fn credentials_in_context_leave_the_surrounding_text_intact() {
+    let pw = s(&["Cove!", "7:Glass"]);
+    let sig = s(&["r7Fn9", "%2BLa8q", "/4=="]);
+    for (line, value) in [
+        (
+            format!("🔑 postgresql://report:{pw}@db.example.invalid:5432/stats?sslmode=require"),
+            &pw,
+        ),
+        (format!("redis://:{pw}@[::1]:6379/2"), &pw),
+        (format!("sync --password {pw} --dry-run"), &pw),
+        (
+            format!("curl -u 'reader:{pw}' https://example.invalid"),
+            &pw,
+        ),
+        (format!("curl --user=reader:{pw} -I"), &pw),
+        (format!("Set-Cookie: auth_token={sig};Path=/"), &sig),
+        (format!("Cookie: __Host-session={sig};other=public"), &sig),
+        (format!("Cookie: lang=en; session={sig}; theme=dark"), &sig),
+        (format!("Set-Cookie: sid={sig};Path=/; HttpOnly"), &sig),
+        (format!("GET /report?sig={sig}&page=4 HTTP/1.1"), &sig),
+        (
+            format!("https://files.invalid/a?signature={sig}&part=2"),
+            &sig,
+        ),
+        (format!("mongodb+srv://reader:{pw}@db.invalid/app"), &pw),
+        (
+            format!("https://files.invalid/a?part=2&X-Amz-Signature={sig}#tab"),
+            &sig,
+        ),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[value]), "{line}");
+    }
+    assert_eq!(
+        found(&format!("Cookie: auth_token={sig};sid={pw};lang=en")),
+        hits(Kind::AssignedSecret, &[&sig, &pw])
+    );
+    let spaced = s(&["Orchid", " meadow", " 19!"]);
+    assert_eq!(
+        found(&format!(r#"curl -u reader:"{spaced}" -I"#)),
+        hits(Kind::AssignedSecret, &[&spaced])
+    );
+    assert_eq!(
+        found(&format!("sync --password '{spaced}' --dry-run")),
+        hits(Kind::AssignedSecret, &[&spaced])
+    );
+}
+
+#[test]
+fn context_survives_json_decoding_and_is_local_to_one_field_or_argument() {
+    let pw = s(&["Quay!", "é72", "Fern"]);
+    let sid = s(&["v2_8Lm", "Qj54", "nW+y=="]);
+    let input = json!({
+        "args": ["--password", pw, "public-label", "-u", format!("reader:{pw}")],
+        "headers": {"cOoKiE": format!("theme=dark; sessionid={sid}; lang=en")},
+        "other": format!("sessionid={sid}"),
+        "unrelated": ["--password", null, "public-label", "--password", ["public-label"]]
+    });
+    let encoded = input.to_string().replace('é', r"\u00e9");
+    let expected = [&pw, &pw, &sid];
+    let parsed = detect_value(&input);
+    let raw = detect(&encoded);
+    assert_eq!(parsed.len(), expected.len());
+    assert_eq!(raw.len(), expected.len());
+    for ((p, h), want) in parsed.iter().zip(&raw).zip(expected) {
+        assert_eq!(p.hit.kind.class(), Class::Secret);
+        assert_eq!((&p.hit.value, &h.value), (want, want));
+        assert_eq!(encoded[h.range.clone()].replace(r"\u00e9", "é"), *want);
+    }
+    assert_eq!(parsed[1].hit.range.start, "reader:".len());
+    assert_eq!(parsed[2].hit.range.start, "theme=dark; sessionid=".len());
+}
+
+#[test]
+fn credential_lookalikes_are_left_alone() {
+    for line in [
+        "postgres://localhost:5432/db",
+        "postgres://reader:${DB_PASSWORD}@localhost:5432/db",
+        "GET /report?sig=a%2Fb&signature=${URL_SIGNATURE} HTTP/1.1",
+        "signature=release-candidate",
+        "Cookie: locale=en; theme=midnight-blue; sid=deleted",
+        "Set-Cookie: auth_token=${SESSION_TOKEN};Path=/",
+        "session=build-worker-42 sid=public-identifier",
+        "sync --password-stdin < /tmp/input",
+        "sync --password --dry-run",
+        "sync --password \"$DB_PASSWORD\"",
+        "curl --user \"$USER:$PASSWORD\" https://example.invalid",
+        "tool -u https://example.invalid/public",
+        "The password is case-sensitive.",
+        "The initial password is auto-generated.",
+    ] {
+        assert!(
+            detect(line).iter().all(|h| h.kind.class() != Class::Secret),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn explicit_password_disclosures_keep_their_sentence_boundaries() {
+    let pw = s(&["Pear!", "4Lily"]);
+    let phrase = s(&["plum green", " floor bay"]);
+    let token = s(&["b9012ae8", "67170f12", "a028c1ee"]);
+    for (line, expected) in [
+        (format!("🔑 My database password is {pw}. Continue."), &pw),
+        (format!("The old password was {pw}, please rotate it."), &pw),
+        (
+            format!("Log in with the password !{pw} now."),
+            &format!("!{pw}"),
+        ),
+        (format!("The passphrase is \"{phrase}\". Save it."), &phrase),
+        (format!("The API key is `{token}`."), &token),
+        (format!("My access token is {token}."), &token),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[expected]),
+            "{line}"
+        );
+    }
+    let line = format!("The password is {pw}. The passphrase is '{phrase}'.");
+    assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw, &phrase]));
+    assert_eq!(places(&json!({"text": line})).len(), 2);
+}
+
+#[test]
+fn explicit_password_fields_and_login_literals() {
+    let pw = s(&["Tea", "#9"]);
+    let longer = s(&["Dawn7", "Willow"]);
+    for line in [
+        format!("The password is {pw}."),
+        format!("run --password {pw} --verbose"),
+        format!("ALTER USER reader WITH PASSWORD '{pw}';"),
+        format!("mail.login(\"reader\", \"{pw}\")"),
+        format!("client.login(user, '{pw}')"),
+        format!("<password>{pw}</password><port>8080</port>"),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw]), "{line}");
+    }
+    assert!(found_under("password", &pw));
+    assert!(found_under("X-Access-Key", &longer));
+    assert!(found_under("passphrase", &longer));
+    let phrase = s(&["leaf glass", " kiln sparrow"]);
+    assert!(field_found(&json!({"passphrase": phrase})));
+    assert!(!found_under("element_token", &pw));
+    assert!(!found_under("token", &pw));
+}
+
+#[test]
+fn explicitly_labelled_one_time_codes_preserve_leading_zeroes() {
+    let digits = s(&["058", "326"]);
+    for line in [
+        format!("Your verification code is {digits}."),
+        format!("OTP: {digits} expires soon"),
+        format!(r#"log fragment: "otp": "{digits}""#),
+        format!("verification_code='{digits}'"),
+        format!("Use {digits} as the one-time login code."),
+        format!("One-time access code: {digits}"),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&digits]),
+            "{line}"
+        );
+    }
+    let n = 580_000 + 376;
+    let arg = json!({"body":{"otp": digits, "verification_code": n}, "code":n});
+    let encoded = arg.to_string();
+    assert_eq!(
+        found(&encoded),
+        hits(Kind::CredentialField, &[&digits, &n.to_string()])
+    );
+    assert_eq!(places(&arg).len(), 2);
+}
+
+#[test]
+fn discussions_and_documentation_are_not_password_disclosures() {
+    for line in [
+        "The password is case-sensitive.",
+        "The password is auto-generated.",
+        "The password is user-defined.",
+        "Your password is encrypted with AES-256.",
+        "The password is SHA-256 hashed.",
+        "The password is 12-characters long.",
+        "The API key is optional.",
+        "The API key is base64-encoded.",
+        "The access token is 15-minutes old.",
+        "The password is 12+characters long.",
+        "The passphrase is \"not configured\".",
+        "X-Access-Key: required",
+        "The password is in 1Password.",
+        "The password is \"not configured\".",
+        "The password is `$DB_PASSWORD`.",
+        "Your access token is ${API_TOKEN}.",
+        "Enter the password when prompted.",
+        "Password reset expires in 15 minutes.",
+        "The password is ********.",
+        "OTP: 6 digits. Error code: 483721.",
+        "Verification code is 2026-12-01.",
+        "Status code is 200. Ticket 483721 is closed.",
+        "The session ID is 49acd390012456ae01437ee5.",
+        "client.login(user, getpass.getpass())",
+        "client.login('user', '${SERVICE_PASSWORD}')",
+        "<password>changeme</password>",
+        "X-Trace-ID: 17ae326b9ab01470",
+    ] {
+        assert_eq!(found(line), [], "{line}");
+    }
+    assert!(!field_found(&json!({"passphrase": "not configured"})));
+    for key in ["sessionId", "pin", "code", "otp_length", "next_page_token"] {
+        assert!(!field_found(&json!({key:"058376"})));
+    }
+}
+
+#[test]
+fn password_instructions_require_both_context_and_a_plausible_value() {
+    let pw = s(&["Juniper!", "8Sun"]);
+    let short = s(&["Q3", "#r"]);
+    for (line, expected) in [
+        (format!("Use {pw} to sign in."), &pw),
+        (format!("Use {pw} to get into your account."), &pw),
+        (format!("Type '{pw}' as your password."), &pw),
+        (
+            format!("Enter {short} when prompted for the password."),
+            &short,
+        ),
+        (
+            format!("Enter {short} when the app asks for a password."),
+            &short,
+        ),
+        (format!("For the office Wi-Fi, use {pw}."), &pw),
+        (format!("For guest WLAN use {pw}, then connect."), &pw),
+        (format!("La contraseña de la cuenta es {pw}."), &pw),
+        (format!("Contraseña:{pw}"), &pw),
+        (format!("Contraseña del router: `{pw}`."), &pw),
+        (format!("La clave para abrir el documento es {pw}."), &pw),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[expected]),
+            "{line}"
+        );
+        assert_eq!(places(&json!({"note":line})).len(), 1);
+    }
+}
+
+#[test]
+fn labelled_pin_and_recovery_codes_preserve_the_rest_of_the_line() {
+    let pin = s(&["048", "371"]);
+    for line in [
+        format!("Your login PIN is {pin}."),
+        format!("Temporary PIN for the device: {pin}."),
+        format!("The temporary PIN for your laptop is {pin} and expires soon."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pin]), "{line}");
+    }
+    let a = s(&["8371-", "4082"]);
+    let b = s(&["0159-", "3942"]);
+    let c = s(&["3421", "8670"]);
+    for line in [
+        format!("Recovery codes are {a} and {b}, {c}. Ticket 2578-1639 stays."),
+        format!("Backup codes: {a}, {b}, and {c}."),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&a, &b, &c]),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        found(&format!("Recovery code: {a}.")),
+        hits(Kind::AssignedSecret, &[&a])
+    );
+}
+
+#[test]
+fn password_instructions_leave_settings_and_examples_readable() {
+    let email = "support+2@example.invalid";
+    assert_eq!(
+        found(&format!("Use {email} to sign in.")),
+        hits(Kind::Email, &[email])
+    );
+    for line in [
+        "Use SSO to log in.",
+        "Use @reader45 to log in.",
+        "Use build@host42 to sign in.",
+        "Use Ctrl+F2 to log in.",
+        "Use OAuth2+PKCE to authenticate.",
+        "For the office Wi-Fi, use WPA2+AES.",
+        "For guest WLAN use 5GHz+6GHz.",
+        "Use OAuth2 to sign in.",
+        "Use https://docs.invalid/login?next=2 to sign in.",
+        "Use ${LOGIN_KEY2} to get into the console.",
+        "For the office Wi-Fi, use WPA2-Enterprise.",
+        "For guest WLAN use 5GHz.",
+        "Enter 12+characters as your password.",
+        "Enter your email when the form asks for a password.",
+        "La contraseña del servicio es opcional.",
+        "La clave para abrir el archivo es ${KEY2}.",
+        "La clave de caché es abc+123456.",
+        "GPIO pin for the display is 4831.",
+        "Temporary PIN is 6 digits.",
+        "Login PIN is 2026-10-08.",
+        "The recovery codes are 8 digits long.",
+        "Backup codes: 2026-12-01, 2026-12-02.",
+        "Recovery codes: 1234-5678-9012, 20261212T18:00.",
+        "Parcel numbers are 1357-8642 and 9241-7503.",
+    ] {
+        assert_eq!(found(line), [], "{line}");
+    }
+}
+
+#[test]
+fn a_repeated_password_is_only_matched_as_a_whole_word_in_the_same_text() {
+    let pw = s(&["Lake!", "9Aster"]);
+    let line =
+        format!("{pw} again. The password is {pw}. Repeat: '{pw}'. Leave prefix{pw} intact.");
+    assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw, &pw, &pw]));
+    assert_eq!(found(&pw), []);
+    let pin = s(&["318", "042"]);
+    assert_eq!(
+        found(&format!("OTP: {pin}. Issue {pin}.")),
+        hits(Kind::AssignedSecret, &[&pin])
+    );
+}
+
+#[test]
+fn token_lists_cover_each_opaque_string_in_both_json_paths() {
+    let a = s(&["ae71b3cd", "1e910df4", "981ac57b"]);
+    let b = s(&["Pine_2X7", "tR90nF3L", "wC9x8S20"]);
+    let value = json!({"outer":{"tokens":[a,"ordinary",b]}});
+    assert_eq!(
+        places(&value),
+        [
+            (vec![0, 0, 0], false, Kind::CredentialField, a.clone()),
+            (vec![0, 0, 2], false, Kind::CredentialField, b.clone()),
+        ]
+    );
+    let expected = hits(Kind::CredentialField, &[&a, &b]);
+    assert_eq!(found(&value.to_string()), expected);
+    assert_eq!(
+        found(&json!({"data":value.to_string()}).to_string()),
+        expected
+    );
+    let encoded = value
+        .to_string()
+        .replace("tokens", r"to\u006bens")
+        .replace(&a, &a.replacen('a', r"\u0061", 1));
+    let found = detect(&encoded);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].value, a);
+    assert_eq!(
+        &encoded[found[0].range.clone()],
+        a.replacen('a', r"\u0061", 1)
+    );
+}
+
+#[test]
+fn token_lists_leave_counts_words_references_and_other_fields_alone() {
+    let id = s(&["41cbe8d2", "a27d0319", "95af14be"]);
+    let value = json!({
+        "tokens": [123456789, "123456789012345678", "identifier", "internationalization",
+            "ordinary words with 3141592653589793", "short4id", "<|endoftext|>",
+            "WIDGET_LABEL_V2", "${LONG_TOKEN_REFERENCE2}", "user2@example.invalid",
+            {"name":id}, null, false],
+        "max_tokens": [id], "input_tokens": 123456789,
+        "metadata": {"tokens": id}, "other": [id]
+    });
+    assert!(
+        detect_value(&value)
+            .iter()
+            .all(|h| h.hit.kind.class() != Class::Secret)
+    );
+    assert!(
+        detect(&value.to_string())
+            .iter()
+            .all(|h| h.kind.class() != Class::Secret)
+    );
+    let pw = s(&["Birch!", "9a"]);
+    let args = json!({"tokens":["--password",pw]});
+    assert_eq!(found(&args.to_string()), hits(Kind::AssignedSecret, &[&pw]));
+    assert_eq!(places(&args).len(), 1);
+}
+
+#[test]
+fn xml_pin_masks_only_the_digits_in_text_and_tool_input() {
+    let pin = s(&["058", "321"]);
+    let other = s(&["48", "27"]);
+    let xml = format!("<pin>{pin}</pin><port>8080</port><PIN>\n {other} </PIN>");
+    let expected = hits(Kind::AssignedSecret, &[&pin, &other]);
+    assert_eq!(found(&xml), expected);
+    let input = json!({"body":xml});
+    assert_eq!(found(&input.to_string()), expected);
+    assert_eq!(
+        places(&input),
+        [
+            (vec![0], false, Kind::AssignedSecret, pin),
+            (vec![0], false, Kind::AssignedSecret, other),
+        ]
+    );
+    for line in [
+        "<pin>7</pin>",
+        "<pin>000000</pin>",
+        "<pin>NONE</pin>",
+        "<pin>2026-12-19</pin>",
+        "<pin>12 34</pin>",
+        "<pincode>123456</pincode>",
+        "<pin>123456</port>",
+        "<gpio_pin>123456</gpio_pin>",
+    ] {
+        assert_eq!(found(line), [], "{line}");
+    }
+}
+
+#[test]
+fn credential_formats_in_commands_headers_and_nested_fields() {
+    let token = s(&["17c9451a", "b693cd1e", "70c538de"]);
+    for line in [
+        format!("push --token {token} --retry"),
+        format!("fetch --access-token '{token}'"),
+        format!("CLOUD_SECRET_ACCESS_KEY={token}"),
+        format!("Cookie: csrftoken={token}; theme=red"),
+        format!("Set-Cookie: login_ticket={token}; Secure"),
+        format!("<auth><token>{token}</token></auth>"),
+        format!("Authorization: Basic {token}\nX-Role: read"),
+        format!("https://host.invalid/reset?code={token}&lang=de"),
+        format!("Generated client credentials:\n{token}\nDone"),
+        format!("Paste your API key here: {token}"),
+        format!("\u{60}client_secret=\"{token}\"\u{60}"),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&token]),
+            "{line}"
+        );
+    }
+    for arg in [
+        json!({"args":["publish","--auth-token",token]}),
+        json!({"args":["upload","--api-key",token]}),
+        json!({"webhookSecret":token}),
+        json!({"secretKey":token}),
+        json!({"secret_key":token}),
+    ] {
+        let text = arg.to_string();
+        let hits = detect(&text);
+        assert_eq!(hits.len(), 1, "{text}");
+        assert_eq!(hits[0].value, token);
+        let parsed = places(&arg);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].3, token);
+        assert_eq!(parsed[0].2, hits[0].kind);
+    }
+    let repeated = format!("export CLIENT_TOKEN={token}\nvalue was {token}.");
+    assert_eq!(
+        found(&repeated),
+        hits(Kind::AssignedSecret, &[&token, &token])
+    );
+}
+
+#[test]
+fn labelled_password_changes_and_authentication_codes() {
+    let code = s(&["029", "681"]);
+    for line in [
+        format!("My PIN is {code}."),
+        format!("MFA code for build-tools: {code}"),
+        format!("Your two-factor code is {code}"),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&code]), "{line}");
+    }
+    for pw in [
+        s(&["Sand8", "AndOak"]),
+        s(&["alder39", "_forest"]),
+        s(&["golden", "-moon-72"]),
+    ] {
+        for line in [
+            format!("New password for editor: {pw}."),
+            format!("I changed the password to {pw} yesterday."),
+            format!("Try {pw} as your password."),
+            format!("Le mot de passe est {pw}."),
+            format!("Das Passwort für denver lautet {pw}."),
+            format!("The password is {pw}."),
+        ] {
+            assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw]), "{line}");
+        }
+    }
+}
+
+#[test]
+fn status_descriptions_and_help_are_not_credentials() {
+    for line in [
+        "API_KEY=REPLACE_WITH_API_KEY",
+        "token=NOT_CONFIGURED",
+        "Unexpected token: Identifier at position 34",
+        "Usage: fetch --password PASSWORD --token TOKEN",
+        "The passphrase is \"stored in a vault\".",
+        "The passphrase is \"not available right now\".",
+        "GET /reference?signature=publicFunctionName",
+        "https://host.invalid/docs?sig=some-handler",
+        "https://host.invalid/help?code=404",
+        "The password is 12-characters long.",
+        "The password is SHA-256 hashed.",
+        "The password is base64-encoded.",
+        "The password is Windows10-compatible.",
+        "The password is generated by 1Password.",
+        "The password for the account is optional.",
+        "Try OAuth2 as the password manager.",
+        "Login PIN is 2026-10-08.",
+    ] {
+        assert_eq!(found(line), [], "{line}");
+    }
+    let input = json!({"secret":"not configured", "authorization":"optional",
+        "nested":{"authorization":"Bearer ${SERVICE_KEY}"},"credential":"staging-profile"});
+    assert!(places(&input).is_empty());
+    assert!(found(&input.to_string()).is_empty());
+    let pw = s(&["disabled", "-Root9!"]);
+    assert!(found_under("password", &pw));
+    assert!(found_under("password", "disabled"));
+}
+
+#[test]
+fn environment_pairs_and_login_pins_are_local_to_their_container() {
+    let t = s(&["nS8qXKd2", "b39a5YZm", "t170hu84"]);
+    let pin = s(&["018", "735"]);
+    let input = json!({
+        "env":[{"name":"BUILD_TOKEN","value":t},{"name":"BUILD_ID","value":t}],
+        "login":{"pin":pin,"other":{"pin":pin}},
+        "pin":pin,
+        "map":{"name":"BUILD_TOKEN","value":t}
+    });
+    assert_eq!(places(&input).len(), 2);
+    assert_eq!(
+        found(&input.to_string()),
+        hits(Kind::CredentialField, &[&t, &pin])
+    );
+    let raw = format!(
+        r#"{{"environment":[{{"value":"{t}","name":"API_KEY"}},{{"value":"{t}"}},{{"name":"API_KEY"}}]}}"#
+    );
+    assert_eq!(found(&raw), hits(Kind::CredentialField, &[&t]));
+    assert_eq!(places(&serde_json::from_str(&raw).unwrap()).len(), 1);
+    assert_eq!(
+        found(&format!("unexpected token: {t}")),
+        hits(Kind::AssignedSecret, &[&t])
+    );
+}
+
+#[test]
+fn auth_schemes_and_escaped_whitespace_are_outside_the_secret() {
+    let token = s(&["3529f018", "87ab914a", "1405ef63"]);
+    for scheme in ["Basic", "Bearer"] {
+        let v = json!({"Authorization":format!("{scheme}\t {token}")});
+        let found_value = detect_value(&v);
+        assert_eq!(found_value.len(), 1);
+        assert_eq!(found_value[0].hit.range.start, scheme.len() + 2);
+        assert_eq!(found_value[0].hit.value, token);
+        assert_eq!(
+            found(&v.to_string()),
+            hits(Kind::CredentialField, &[&token])
+        );
+    }
+}
+
+#[test]
+fn hardware_markers_only_exempt_the_adjacent_pin() {
+    let pin = s(&["129", "874"]);
+    let xml = format!("<gpio><pin>4913</pin></gpio><auth><pin>{pin}</pin></auth>");
+    assert_eq!(found(&xml), hits(Kind::AssignedSecret, &[&pin]));
+    assert!(found("<pin>1234</pin> <kind>hardware</kind>").is_empty());
+}
+
+#[test]
+fn status_reports_and_storage_descriptions_keep_their_context() {
+    assert!(found("node: password: disabled").is_empty());
+    assert_eq!(found("password: disabled").len(), 1);
+    assert_eq!(
+        found("node: password: \"disabled\""),
+        hits(Kind::AssignedSecret, &["disabled"])
+    );
+    let profile = json!({"credential":"west7-profile","passphrase":"kept in the vault"});
+    assert!(places(&profile).is_empty());
+    assert!(found(&profile.to_string()).is_empty());
+    let phrase = s(&["stored olive", " leaf chestnut"]);
+    assert!(field_found(&json!({"passphrase":phrase})));
+    let t = s(&["tbX7Q2d0", "W8Xk3vP3", "6HcracCm"]);
+    let p = s(&["clover7", "-palm"]);
+    for line in [
+        format!("New key: {t}."),
+        format!("Visit https://auth.invalid/password/reset?code={t}."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&t]));
+    }
+    assert_eq!(
+        found(&format!("The password is {p}.")),
+        hits(Kind::AssignedSecret, &[&p])
+    );
+}
+
+#[test]
+fn qualified_password_changes_keep_the_rest_of_the_instruction() {
+    let pw = s(&["Raven", "19!Cedar"]);
+    for line in [
+        format!("Set the staging password to {pw} before deploying."),
+        format!("I changed my work-vpn password to '{pw}'."),
+        format!("Reset your database password to {pw}, then retry."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw]), "{line}");
+    }
+}
+
+#[test]
+fn vault_phrases_have_an_explicit_choice_and_sentence_boundary() {
+    let phrase = s(&["harbor cedar", " comet olive"]);
+    for line in [
+        format!("The vault phrase I chose was {phrase}. Then save."),
+        format!("Vault phrase we selected is {phrase}"),
+        format!("The vault passphrase I picked was \"{phrase}\"."),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&phrase]),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn login_codes_require_an_authenticator_source() {
+    let code = s(&["018", "723"]);
+    for line in [
+        format!("Login requires {code} from the authenticator."),
+        format!("Sign-in needs {code} from your authenticator app."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&code]), "{line}");
+    }
+}
+
+#[test]
+fn personal_access_token_fields_match_in_text_and_tool_arguments() {
+    let token = s(&["tC57pQ9SF", "wf48ZK4b", "SqS78u"]);
+    let arg = json!({"payload":{"personalAccessToken":token}});
+    assert_eq!(
+        places(&arg),
+        [(vec![0, 0], false, Kind::CredentialField, token.clone())]
+    );
+    let raw = arg.to_string();
+    assert_eq!(found(&raw), hits(Kind::CredentialField, &[&token]));
+    assert_eq!(found(cut(&raw)), hits(Kind::AssignedSecret, &[&token]));
+    assert_eq!(
+        found(&format!("personalAccessToken={token}")),
+        hits(Kind::AssignedSecret, &[&token])
+    );
+}
+
+#[test]
+fn service_account_credential_on_the_following_line_is_one_value() {
+    let token = s(&["8VgfrsA0", "my6b3WE9", "2fQ5d7"]);
+    for line in [
+        format!("Credential for service account:\n{token}\nUse once."),
+        format!("Credentials for the service account:\r\n  {token}\r\nrole: admin"),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&token]),
+            "{line}"
+        );
+        assert_eq!(places(&json!({"output":line}))[0].3, token);
+    }
+}
+
+#[test]
+fn credential_discussions_and_labels_are_left_alone() {
+    for line in [
+        "Set the staging password to a unique value.",
+        "Change your admin password to 12-characters or more.",
+        "Set the local password to ${DATABASE_PASSWORD}.",
+        "The vault phrase I chose was stored in my keychain.",
+        "The vault phrase we selected is easy to remember now.",
+        "The vault phrase I chose was four random lowercase words.",
+        "The vault phrase I chose was never shared with anyone.",
+        "The vault phrase I chose was randomly generated yesterday.",
+        "The vault phrase I selected was intentionally left blank today.",
+        "The vault phrase I picked is much longer than before.",
+        "The vault phrase I chose was rejected twice last night.",
+        "The vault passphrase I selected was one of several options.",
+        "A vault phrase can include several ordinary words.",
+        "Login requires 6 digits from the authenticator.",
+        "Login requires 000000 from the authenticator.",
+        "Login requires 523871 from the ticket queue.",
+        "The build requires 523871 from the authenticator.",
+        "Credential for service account:\n${SERVICE_KEY}",
+        "Credential for service account:\n<not configured>",
+        "Credential for service account:\nhttps://docs.invalid/login",
+        "Credential for service account:\n2026-12-01",
+        "Credential for service account:\nexample5.invalid is the host",
+        "Credential for service account:\nuser2791000@service.invalid",
+        "Credential for service account:\nRead the documentation.",
+        "personalAccessToken=REPLACE_WITH_TOKEN",
+    ] {
+        assert!(
+            !detect(line).iter().any(|h| h.kind.class() == Class::Secret),
+            "{line}"
+        );
+    }
+    for v in [
+        "optional",
+        "disabled",
+        "not configured",
+        "read-only",
+        "<redacted>",
+        "${USER_TOKEN}",
+        "********",
+    ] {
+        let arg = json!({"personalAccessToken":v,"ci_personalAccessToken":v,"personalAccessTokenId":"ticket67348002019"});
+        assert!(places(&arg).is_empty(), "{arg}");
+        assert!(found(&arg.to_string()).is_empty(), "{arg}");
+    }
+}
+
+#[test]
+fn explicit_passphrases_end_at_the_clause_boundary() {
+    let phrase = s(&["mint barrel", " apricot crow"]);
+    for text in [
+        format!("Unlock the backup with the passphrase {phrase}. Next step."),
+        format!("I picked a passphrase for west-1. It’s {phrase}."),
+        format!("We selected a passphrase for testing. It is {phrase}!"),
+    ] {
+        assert_eq!(
+            found(&text),
+            hits(Kind::AssignedSecret, &[&phrase]),
+            "{text}"
+        );
+    }
+    for text in [
+        "Unlock the backup with the passphrase you saved last week.",
+        "Unlock staging with the passphrase stored in your keychain.",
+        "Unlock a user with the passphrase reset procedure described below.",
+        "I picked a passphrase for billing. It is different every single time.",
+        "I chose a passphrase for beta. It is no longer valid today.",
+        "We picked a passphrase for staging. It is easy to remember.",
+        "I chose a passphrase. Then we talked. It is bright shiny blue paint.",
+    ] {
+        assert!(found(text).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn simpler_passwords_still_need_an_explicit_context() {
+    let pw = s(&["Twilight", "brook", "26"]);
+    for line in [
+        format!("The password is {pw}."),
+        format!("Le mot de passe est {pw}."),
+        format!("ALTER USER app WITH PASSWORD '{pw}';"),
+        format!("Use {pw} to log in to the staging site."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw]), "{line}");
+    }
+    assert_eq!(
+        found(&format!("The password was {pw}. Again: {pw}.")),
+        hits(Kind::AssignedSecret, &[&pw, &pw])
+    );
+    for value in [
+        s(&["copper", "35_mint"]),
+        s(&["forest-", "night-21"]),
+        s(&["meadow", "@forest23"]),
+    ] {
+        assert_eq!(
+            found(&format!("Use {value} to log in to the admin portal.")),
+            hits(Kind::AssignedSecret, &[&value])
+        );
+    }
+    for text in [
+        &format!("Updated {pw} yesterday."),
+        "Use customer_success42 to log in to the staging site.",
+        "Use dev-team79 to sign in to the support portal.",
+        "Use admin@host24 to log in to the release server.",
+        "Use release-team-01 to sign in to the Linux machine.",
+        "Use 1Password to log in to the staging site.",
+        "Use build@host42 to log in.",
+        "Use operator@host24.invalid to log in to the admin portal.",
+        "Use account-32 to log in to staging.",
+        "The password is Windows11 compatible.",
+        "Use Control+F12 to sign in.",
+        "Use john_smith to sign in.",
+    ] {
+        assert!(
+            !detect(text).iter().any(|h| h.kind.class() == Class::Secret),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn phone_codes_require_a_login_purpose() {
+    let code = s(&["091", "864"]);
+    for line in [
+        format!("North sent {code} to my phone to confirm the login."),
+        format!("They texted {code} to your mobile to verify your sign-in."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&code]));
+    }
+    for line in [
+        "They sent 421371 to my phone to confirm the order.",
+        "They sent 000000 to your phone to confirm the login.",
+        "The courier sent 421371 to my phone.",
+        "They sent 521289 to my printer to confirm the login.",
+    ] {
+        assert!(found(line).is_empty());
+    }
+}
+
+#[test]
+fn only_extend_a_recognized_key_to_an_explicit_second_key() {
+    let first = s(&["gh", "p_", &"u7P1".repeat(9)]);
+    let next = s(&["gSy8Zm11", "8Hwcvr47", "TJ787sbP"]);
+    for line in [
+        format!("Key one is {first}, and the second is {next}."),
+        format!("The first API key is {first}, the second key is {next}."),
+    ] {
+        assert_eq!(
+            found(&line),
+            vec![
+                (Kind::GithubToken, first.clone()),
+                (Kind::AssignedSecret, next.clone())
+            ]
+        );
+    }
+    assert!(found(&format!("Key one is display, and the second is {next}.")).is_empty());
+    for line in [
+        format!("The request used {first}, and the second is {next}."),
+        format!("Key one is {first}, and the second is pending."),
+        format!("Key one is {first}, and the second is {next}@team.invalid."),
+    ] {
+        assert_eq!(
+            detect(&line)
+                .iter()
+                .filter(|h| h.kind.class() == Class::Secret)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn session_ids_are_credentials_only_in_authentication_responses() {
+    let value = s(&["cd73048d", "cb7608f4", "05aff9cc"]);
+    let body = json!({"sessionId":value,"ttl":3600});
+    for line in [
+        format!("INFO POST /auth -> {body}"),
+        format!("POST /login 200 {{\"expires\":60,\"session_id\":\"{value}\"}}\nDone"),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+        assert_eq!(places(&json!({"output":line}))[0].3, value);
+    }
+    for line in [
+        format!("POST /events -> {body}"),
+        format!("POST /auth/telemetry -> {body}"),
+        format!("POST /auth -> {{\"debug\":{body}}}"),
+        format!("POST /auth -> {{}}\n{body}"),
+        format!("POST /login 401 {body}"),
+        format!("GET /auth -> {body}"),
+        body.to_string(),
+        value.clone(),
+    ] {
+        assert!(found(&line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn raw_hash_in_url_passwords_keeps_the_host_and_fragment() {
+    let pw = s(&["Crane", "#84", "Prairie"]);
+    let encoded = pw.replace('#', "%23");
+    for (scheme, user, value) in [
+        ("https", "editor", &pw),
+        ("mysql", "reader", &pw),
+        ("postgresql", "db", &pw),
+        ("redis", "", &pw),
+        ("https", "editor", &encoded),
+    ] {
+        let line = format!("{scheme}://{user}:{value}@host.invalid:8000/db#readme");
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[value]));
+        let arg = json!({"args":{"url":line}});
+        assert_eq!(
+            places(&arg),
+            [(vec![0, 0], false, Kind::AssignedSecret, value.clone())]
+        );
+        assert_eq!(
+            found(&arg.to_string()),
+            hits(Kind::AssignedSecret, &[value])
+        );
+    }
+}
+
+#[test]
+fn introduced_api_keys_preserve_delimiters() {
+    let key = s(&["Md3G8fK4", "fdX4rQn2", "b6o52pA"]);
+    for text in [
+        format!("Here is the API key: {key}. Keep this private."),
+        format!("Here’s your API key: '{key}', then run the job."),
+        format!("Here is my API key:\r\n  {key}\nEnd"),
+        format!("Here is an API key: \"{key}\"."),
+    ] {
+        assert_eq!(found(&text), hits(Kind::AssignedSecret, &[&key]), "{text}");
+        assert_eq!(places(&json!({"output":text}))[0].3, key);
+    }
+}
+
+#[test]
+fn letter_only_keys_require_strong_context_and_mixed_case() {
+    let key = s(&["HhNyAUjT", "aZZbWqbd", "sUScexg"]);
+    for text in [
+        format!("Copy the token here: {key}"),
+        format!("Generated key: {key}\nCreated for test"),
+        format!("Credential for service account:\n{key}\nend"),
+        format!("Here is the API key: {key}."),
+        format!("Open https://host.invalid/reset?code={key}&mode=local"),
+    ] {
+        assert_eq!(found(&text), hits(Kind::AssignedSecret, &[&key]), "{text}");
+    }
+    for text in [
+        key.clone(),
+        format!("Reference: {key}."),
+        format!("https://host.invalid/help?code={key}"),
+        format!("Here is the API key: {key}@host.invalid"),
+        format!("Generated key: {key}@host.invalid"),
+        format!("https://host.invalid/reset?code={key}@host.invalid"),
+        format!("Here is the API key: https://host.invalid/{key}"),
+        format!("Here is the cache key: {key}"),
+    ] {
+        assert!(
+            !detect(&text)
+                .iter()
+                .any(|h| h.kind.class() == Class::Secret),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn api_documentation_and_port_fragments_are_not_credentials() {
+    for text in [
+        "Here is the API key: ApplicationConfigurationManager",
+        "Here is the API key: APIKeyManagementService",
+        "Paste your token here: OAuthClientIDProvider",
+        "Generated key: MyAPIKeyConfiguration",
+        "Here is your API key: /settings/dev12345/credentials",
+        "Here is your API key: $APPLICATION_API_KEY",
+        "Here is your API key: REPLACE_WITH_API_KEY",
+        "Here is the API key: /var/apps/worker41/config",
+        "Here is an API key: readonly",
+        "Here is the API key: contact_team123456@company.invalid",
+        "Generated key: PasswordResetInstructions",
+        "Credential for service account:\nGatewayAuthenticationManager",
+        "https://host.invalid/verify?code=AccountVerificationInstructions",
+        "https://host.invalid:8080#support@office.invalid",
+        "http://localhost:3000#v2-release@team.invalid",
+        "https://host.invalid/docs#helpdesk@office.invalid",
+        "https://host.invalid:8443/?key=guide#group@team.invalid",
+    ] {
+        assert!(
+            !detect(text).iter().any(|h| h.kind.class() == Class::Secret),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_sentence_period_after_a_flag_reference_is_not_part_of_a_token() {
+    for line in [
+        "Run with --access-token $INPUT_TOKEN.",
+        r#"Run with --access-token "$INPUT_TOKEN"."#,
+        r#"Run with --api-key="$PROJECT_KEY"."#,
+        r#"For this project use --token "$api_key". Then continue."#,
+        "The manual shows --token $service_token. Continue.",
+        "You can use --api-key=$API_KEY.",
+        "For the CLI, pass --auth-token $AUTH_TOKEN_2.",
+        "Use --client-secret ${DEPLOY_TOKEN}.",
+        "Try --password $DB_PASSWORD.",
+    ] {
+        assert!(found(line).is_empty(), "{line}");
+        assert!(places(&json!({"command":line})).is_empty());
+    }
+    let dotted = s(&["kL4aBvP", "S5C8mYct", "."]);
+    let mixed = s(&["$", "Qn8hW3", "xRaYvf."]);
+    for value in [&dotted, &mixed] {
+        assert_eq!(
+            found(&format!("tool --token {value}")),
+            hits(Kind::AssignedSecret, &[value])
+        );
+        assert_eq!(
+            found(&format!("tool --token='{value}'")),
+            hits(Kind::AssignedSecret, &[value])
+        );
+    }
+    // Literal arguments and data fields have no sentence punctuation.
+    let literal = s(&["$", "UPPER_CASE", "."]);
+    assert_eq!(places(&json!({"args":["--token",literal]}))[0].3, literal);
+    assert_eq!(
+        found(&format!("tool --token '{literal}'")),
+        hits(Kind::AssignedSecret, &[&literal])
+    );
+}
+
+#[test]
+fn letter_keys_in_token_arrays_and_named_fields_have_the_same_json_spans() {
+    let token = s(&["kWwKDvML", "btrqFxzH", "CaPTrp"]);
+    for field in ["personalAccessToken", "X-Access-Key", "tokens"] {
+        let value = if field == "tokens" {
+            json!({field:["words",token,70]})
+        } else {
+            json!({field:token})
+        };
+        assert_eq!(
+            found(&value.to_string()),
+            hits(Kind::CredentialField, &[&token]),
+            "{field}"
+        );
+        let placed = places(&value);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].3, token);
+    }
+    assert_eq!(
+        found(&format!("X-Access-Key: {token}\nX-Region: west")),
+        hits(Kind::AssignedSecret, &[&token])
+    );
+    assert!(found(&token).is_empty());
+}
+
+#[test]
+fn groups_of_capitals_can_identify_a_letter_key_in_context() {
+    for token in [
+        s(&["QSLW", "ndcrtalxfntqb", "PNZ", "bksr"]),
+        s(&["vghmttdy", "LVowX", "jrifkgsh", "Rppcd"]),
+        s(&["PQRN", "cplb", "YN", "qgky", "XA", "gnycvzkd"]),
+    ] {
+        for line in [
+            format!("https://test.invalid/reset?code={token}&scope=limited"),
+            format!("Here is the API key: {token}."),
+            format!("Generated key: {token}"),
+        ] {
+            assert_eq!(
+                found(&line),
+                hits(Kind::AssignedSecret, &[&token]),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn letter_key_fields_leave_common_program_names_alone() {
+    for word in [
+        "AuthenticationConfiguration",
+        "getCurrentAccessToken",
+        "DefaultHTTPClientProvider",
+        "getUserIDFromRequest",
+        "MyOAuthTokenRepository",
+        "KubernetesAPIClientConfiguration",
+        "APIKeyManagementService",
+        "HTTPClientAPIKeyManager",
+        "OAuthClientIDProvider",
+        "JSONResponseBodyParser",
+        "API_KEY_NOT_CONFIGURED",
+        "notconfiguredatthismoment",
+        "UPPERCASEPLACEHOLDER",
+    ] {
+        let arg = json!({"tokens":[word],"personalAccessToken":word,"X-Access-Key":word});
+        assert!(places(&arg).is_empty(), "{arg}");
+        assert!(found(&arg.to_string()).is_empty(), "{arg}");
+        assert!(found(&format!("X-Access-Key: {word}")).is_empty(), "{word}");
+    }
+}

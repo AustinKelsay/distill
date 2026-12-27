@@ -1,0 +1,555 @@
+//! Credentials in command arguments, HTTP headers and explicit statements.
+//! The same context applies to a decoded JSON string and a parsed tool argument.
+
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use super::weak;
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum Context {
+    #[default]
+    Plain,
+    Cookie,
+    Password,
+    Token,
+    User,
+}
+
+impl Context {
+    pub(super) fn after(flag: &str) -> Self {
+        match flag {
+            "--password" | "--passwd" => Self::Password,
+            "--token" | "--access-token" | "--auth-token" | "--api-key" | "--client-secret" => {
+                Self::Token
+            }
+            "-u" | "--user" => Self::User,
+            _ => Self::Plain,
+        }
+    }
+
+    /// A flag and its argument can be separate array elements. For a user/password
+    /// pair keep the username and colon. A URL after an unrelated -u is not a pair.
+    fn argument(self, word: &str) -> Option<Range<usize>> {
+        let value = match self {
+            Self::Password if !word.starts_with('-') && !matches!(word, "PASSWORD" | "PASSWD") => {
+                word
+            }
+            Self::Token if !word.starts_with('-') => {
+                return weak::can_be_secret("token", word).then_some(0..word.len());
+            }
+            Self::User => {
+                let (user, password) = word.split_once(':')?;
+                if user.contains('/') || password.starts_with("//") {
+                    return None;
+                }
+                password
+            }
+            _ => return None,
+        };
+        weak::can_be_secret("password", value).then_some(word.len() - value.len()..word.len())
+    }
+}
+
+pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    if matches!(context, Context::Cookie) {
+        cookies(text, 0, &mut out);
+    }
+    if text.contains(':') {
+        static HEADER: OnceLock<Regex> = OnceLock::new();
+        let header = HEADER.get_or_init(|| {
+            Regex::new(r"(?i)\b(?:set-)?cookie[ \t]*:").expect("valid header regex")
+        });
+        for h in header.find_iter(text) {
+            cookies(text, h.end(), &mut out);
+        }
+    }
+    // An auth_token cookie is also an assignment. Its semicolon belongs
+    // to the header, whereas a shell or config value can contain one.
+    out.sort_unstable_by_key(|r| r.start);
+    let assignments = super::assign::assignments(text, &out);
+    out.retain(|r| weak::can_be_secret("cookie", &text[r.clone()]));
+    out.extend(assignments);
+    // Skip the more detailed prose rules for ordinary log lines and tool output.
+    static CUE: OnceLock<Regex> = OnceLock::new();
+    let cue = CUE.get_or_init(|| {
+        Regex::new(
+            r"(?i)pass|key|token|use|enter|type|try|contrase|clave|recovery|backup|credential|vault",
+        )
+        .expect("valid disclosure cues")
+    });
+    if cue.is_match(text) {
+        disclosures(text, &mut out);
+        password_instructions(text, &mut out);
+        passphrases(text, &mut out);
+        key_instructions(text, &mut out);
+        introduced_api_keys(text, &mut out);
+        recovery_codes(text, &mut out);
+    }
+    if text.contains('{') && text.contains('/') {
+        super::json::auth_sessions(text, &mut out);
+    }
+    if let Some(range) = context.argument(text) {
+        out.push(range);
+    }
+    if text.contains("-u") || text.contains("--") {
+        static FLAG: OnceLock<Regex> = OnceLock::new();
+        // Read one shell word, including spaces inside quotes. The quotes
+        // can enclose either the whole pair or just its password.
+        let flag = FLAG.get_or_init(|| {
+            Regex::new(r#"(?:^|\s)(--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)(?:[ \t]+|=)((?:[^\s"'|;\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*')+)"#)
+                .expect("valid credential flag regex")
+        });
+        for c in flag.captures_iter(text) {
+            let word = c.get(2).expect("argument");
+            if weak::flag_reference_with_period(word.as_str()) {
+                continue;
+            }
+            let arg = unquote(text, word.range());
+            if let Some(r) = Context::after(&c[1]).argument(&text[arg.clone()]) {
+                out.push(unquote(text, arg.start + r.start..arg.start + r.end));
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.extend(repetitions(text, &out));
+    }
+    out
+}
+
+fn unquote(text: &str, range: Range<usize>) -> Range<usize> {
+    match text[range.clone()].as_bytes() {
+        [b'"', .., b'"'] | [b'\'', .., b'\''] | [b'`', .., b'`'] => range.start + 1..range.end - 1,
+        _ => range,
+    }
+}
+
+/// Read consecutive name/value pairs, stopping at the end of this header. A bare
+/// session ID in ordinary text can identify a conversation rather than a login.
+fn cookies(text: &str, mut at: usize, out: &mut Vec<Range<usize>>) {
+    static PAIR: OnceLock<Regex> = OnceLock::new();
+    let pair = PAIR.get_or_init(|| {
+        Regex::new(r#"^[ \t]*([\w.-]+)[ \t]*=[ \t]*"?([^\s;,"']*)"?[ \t]*(;?)"#)
+            .expect("valid cookie pair regex")
+    });
+    while let Some(c) = pair.captures(&text[at..]) {
+        let name = c[1].to_ascii_lowercase();
+        let name = name
+            .strip_prefix("__host-")
+            .or_else(|| name.strip_prefix("__secure-"))
+            .unwrap_or(&name);
+        if matches!(
+            name,
+            "session"
+                | "sessionid"
+                | "session_id"
+                | "sid"
+                | "auth_token"
+                | "login_ticket"
+                | "csrftoken"
+                | "csrf_token"
+                | "xsrf-token"
+                | "jsessionid"
+                | "phpsessid"
+                | "connect.sid"
+        ) {
+            let value = c.get(2).expect("cookie value");
+            out.push(at + value.start()..at + value.end());
+        }
+        if c[3].is_empty() {
+            break;
+        }
+        at += c.get(0).expect("whole pair").end();
+    }
+}
+
+/// In prose, require a password-like value or a clearly delimited passphrase.
+/// Never interpret the next ordinary word after "password is" as a credential.
+fn disclosures(text: &str, out: &mut Vec<Range<usize>>) {
+    static LITERAL: OnceLock<Regex> = OnceLock::new();
+    let literal = LITERAL.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(password|passwd|passphrase|api[ _-]key|(?:access|api|auth|registry|refresh|bearer)[ _-]token)",
+            r"[ \t]+(?:(?P<verb>is|was)[ \t]+)?",
+            r#"(?P<literal>"[^"\r\n]+"|'[^'\r\n]+'|`[^`\r\n]+`|(?P<bare>[^\s"'`]+))"#,
+        )).expect("valid disclosure regex")
+    });
+    for c in literal.captures_iter(text) {
+        let word = c.name("literal").expect("literal");
+        let quoted = c.name("bare").is_none();
+        let start = word.start() + usize::from(quoted);
+        let value = if quoted {
+            &text[start..word.end() - 1]
+        } else {
+            word.as_str().trim_end_matches(['.', ',', ';'])
+        };
+        let name = &c[1];
+        let password = name.eq_ignore_ascii_case("password") || name.eq_ignore_ascii_case("passwd");
+        let phrase = name.eq_ignore_ascii_case("passphrase");
+        let stated = c.name("verb").is_some();
+        let plausible = if password || phrase {
+            (quoted && phrase && weak::word_phrase(value) && !weak::phrase_description(value))
+                || (plausible_password(value)
+                    && (stated || quoted || value.starts_with(|c: char| c.is_ascii_punctuation())))
+        } else {
+            stated && !value.contains(char::is_whitespace) && weak::opaque_key(value)
+        };
+        if plausible && weak::can_be_secret(name, value) {
+            out.push(start..start + value.len());
+        }
+    }
+}
+
+/// Verbs like "use" are common outside authentication. Require a specific
+/// login instruction and a mixed literal. In Spanish, "clave" on its own
+/// can also mean a map key, so require an access or unlock phrase.
+fn password_instructions(text: &str, out: &mut Vec<Range<usize>>) {
+    static INSTRUCTION: OnceLock<Regex> = OnceLock::new();
+    static PURPOSE: OnceLock<Regex> = OnceLock::new();
+    let instruction = INSTRUCTION.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:",
+            r"(?P<verb>use|enter|type|try)[ \t]+",
+            r"|(?:changed?|updated?|set|reset)[ \t]+(?:(?:the|my|your)[ \t]+)?(?:[\w-]+[ \t]+)?password[ \t]+to[ \t]+",
+            r"|password[ \t]+for[ \t]+[\w.@-]+(?:[ \t]+is[ \t]+|[ \t]*[:=][ \t]*)",
+            r"|mot[ \t]+de[ \t]+passe(?:[ \t]+est[ \t]+|[ \t]*[:=][ \t]*)",
+            r"|passwort(?:[ \t]+für[ \t]+[\w.-]+)?(?:[ \t]+(?:lautet|ist)[ \t]+|[ \t]*[:=][ \t]*)",
+            r"|(?P<network>for)[ \t]+(?:the[ \t]+)?(?:[\w-]+[ \t]+)?(?:wi-?fi|wlan),?[ \t]+use[ \t]+",
+            r"|(?:contrase[ñn]a(?:[ \t]+(?:del|de(?:[ \t]+la)?)[ \t]+[\w-]+)?",
+            r"|clave[ \t]+(?:de[ \t]+acceso|para[ \t]+(?:abrir|desbloquear)(?:[ \t]+(?:el|la))?[ \t]+[\w-]+))",
+            r"(?:[ \t]+es[ \t]+|[ \t]*[:=][ \t]*)",
+            r")(?P<word>\S+)",
+        )).expect("valid password instruction regex")
+    });
+    let purpose = PURPOSE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)^[ \t]+(?:",
+            r"(?P<login>to[ \t]+(?:sign[ \t]+in|log[ \t]+in|get[ \t]+into|authenticate))",
+            r"(?P<target>[ \t]+(?:to|on)[ \t]+(?:(?P<web>(?:the[ \t]+)?(?:[\w-]+[ \t]+)?",
+            r"(?:site|website|portal|app|dashboard))|[\w-]+))?",
+            r"|(?:as|when[ \t]+(?:prompted|(?:the[ \t]+)?[\w-]+[ \t]+asks)[ \t]+for)",
+            r"[ \t]+(?:(?:your|a|the)[ \t]+)?password)\b",
+        ))
+        .expect("valid password purpose regex")
+    });
+    for c in instruction.captures_iter(text) {
+        let word = c.name("word").expect("instruction value");
+        let raw = word.as_str().trim_end_matches(['.', ',', ';']);
+        let range = unquote(text, word.start()..word.start() + raw.len());
+        let value = &text[range.clone()];
+        let password_context = if c.name("verb").is_some() {
+            let Some(suffix) = purpose.captures(&text[word.end()..]) else {
+                continue;
+            };
+            suffix.name("login").is_none()
+                || (suffix.name("target").is_some()
+                    && login_password(value, suffix.name("web").is_some()))
+        } else {
+            c.name("network").is_none()
+        };
+        if !value.contains("://")
+            && (password_context || (weak::mixed_password(value) && !login_setting(value)))
+            && plausible_password(value)
+            && weak::can_be_secret("password", value)
+        {
+            out.push(range);
+        }
+    }
+}
+
+/// Without an explicit password label, avoid ordinary numbered usernames
+/// like first_last23. A user@host or a machine name is especially likely
+/// for remote shells, so require a web destination for those shapes.
+fn login_password(value: &str, web: bool) -> bool {
+    static NUMBERED: OnceLock<Regex> = OnceLock::new();
+    static WEB: OnceLock<Regex> = OnceLock::new();
+    let numbered = NUMBERED.get_or_init(|| {
+        Regex::new(r"^(?:\p{Lu}\p{Ll}{7,}[0-9]{2,}|\p{L}{3,}[0-9]{2,}[-_]\p{L}{3,})$")
+            .expect("valid numbered password regex")
+    });
+    numbered.is_match(value)
+        || (web
+            && WEB
+                .get_or_init(|| {
+                    Regex::new(r"^(?:\p{L}{4,}@\p{L}{4,}|\p{L}{3,}[-_]\p{L}{3,}[-_])[0-9]{2,}$")
+                        .expect("valid web password regex")
+                })
+                .is_match(value))
+}
+
+/// In an instruction without the word "password", preserve usernames,
+/// keyboard shortcuts and combinations of settings like WPA2+AES. A plus
+/// between two mixed-case words still looks like a generated passphrase.
+fn login_setting(value: &str) -> bool {
+    value.contains('@')
+        || (value.contains('+')
+            && !value.split('+').all(|word| {
+                word.starts_with(char::is_alphabetic)
+                    && word.chars().any(char::is_lowercase)
+                    && word.chars().any(char::is_uppercase)
+            }))
+}
+
+/// A length requirement ("12+characters") can also look mixed.
+fn plausible_password(value: &str) -> bool {
+    (weak::mixed_password(value) || word_password(value))
+        && !value.split_once('+').is_some_and(|(n, unit)| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && unit.chars().all(char::is_alphabetic)
+        })
+}
+
+/// Accept multiple words and digits only in explicit password statements.
+/// A version, algorithm or length description often has a numeric suffix
+/// followed by a unit, as in "UTF8-encoded" or "12-characters".
+fn word_password(value: &str) -> bool {
+    if !value.bytes().any(|b| b.is_ascii_digit())
+        || !value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    let mut parts = value.split(['-', '_']);
+    let first = parts.next().unwrap_or_default();
+    let stem = first.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !stem.chars().any(char::is_lowercase) {
+        return false;
+    }
+    let joined = stem.chars().skip(1).any(char::is_uppercase);
+    let compound = parts.any(|part| part.chars().filter(|c| c.is_alphabetic()).nth(1).is_some());
+    let suffix = value.rsplit('-').next().unwrap_or_default();
+    if matches!(
+        suffix.to_ascii_lowercase().as_str(),
+        "encoded" | "encrypted" | "compatible" | "based" | "enabled" | "bit" | "bits" | "hashed"
+    ) {
+        return false;
+    }
+    // A long title-cased word with a numeric suffix can be a password
+    // even without a symbol. Exclude short product names like Windows11.
+    let numbered = first == value
+        && stem.starts_with(char::is_uppercase)
+        && stem.chars().all(char::is_alphabetic)
+        && stem.chars().count() >= weak::MIN_SECRET_CHARS
+        && first.len() - stem.len() >= 2;
+    joined
+        || numbered
+        || (compound
+            && (stem.len() < first.len()
+                || value.contains('_')
+                || value.ends_with(|c: char| c.is_ascii_digit())))
+}
+
+/// An unquoted list of words has no reliable delimiter inside a sentence.
+/// Require an explicit choice or unlock instruction and inspect the clause so a
+/// description of the phrase isn't shortened to a plausible-looking prefix.
+fn passphrases(text: &str, out: &mut Vec<Range<usize>>) {
+    static CHOICE: OnceLock<Regex> = OnceLock::new();
+    let choice = CHOICE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:",
+            r"vault[ \t]+(?:pass)?phrase[ \t]+(?:I|we)[ \t]+",
+            r"(?:chose|picked|selected|used|set)[ \t]+(?:is|was)",
+            r"|unlock[ \t]+(?:[\w-]+[ \t]+)+with[ \t]+(?:the[ \t]+)?passphrase",
+            r"|(?:I|we)[ \t]+(?:picked|chose|selected|set)[ \t]+(?:a|the|my|our)[ \t]+passphrase",
+            r"(?:[ \t]+for[ \t]+[\w-]+)?\.[ \t]+it(?:['’]s|[ \t]+is)",
+            r"|(?:my|our|the)[ \t]+passphrase[ \t]+for[ \t]+[\w-]+[ \t]+is",
+            r")[ \t]+([^.!?;\r\n]+)"
+        ))
+        .expect("valid passphrase regex")
+    });
+    for c in choice.captures_iter(text) {
+        let clause = c.get(1).expect("phrase");
+        let end = clause.start() + clause.as_str().trim_end().len();
+        let range = unquote(text, clause.start()..end);
+        let value = &text[range.clone()];
+        if weak::word_phrase(value)
+            && !describes_phrase(value)
+            && weak::can_be_field_secret("passphrase", value)
+        {
+            out.push(range);
+        }
+    }
+}
+
+fn describes_phrase(value: &str) -> bool {
+    static PROSE: OnceLock<Regex> = OnceLock::new();
+    // Be conservative with a bare clause. A leading adverb or past
+    // participle, comparison, or time reference suggests a description
+    // of the phrase ("rejected twice last night") rather than its value.
+    let prose = PROSE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:\p{L}{3,}(?:ed|ly))\b|",
+            r"\b(?:a|an|the|and|or|but|to|in|on|at|by|of|for|as|with|from|my|our|your|you|we|it|is|was|",
+            r"no|not|never|still|very|too|than|before|after|today|yesterday|tomorrow|",
+            r"words?|characters?|generated|stored|saved|shared|every|each|described|below|above)\b"
+        ))
+        .expect("valid description regex")
+    });
+    prose.is_match(value)
+}
+
+/// Read the complete word, so a path or an email cannot match by prefix.
+/// Quotes, line breaks before the key and trailing punctuation stay readable.
+fn introduced_api_keys(text: &str, out: &mut Vec<Range<usize>>) {
+    static INTRO: OnceLock<Regex> = OnceLock::new();
+    let intro = INTRO.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\bhere(?:[ \t]+is|['’]s)[ \t]+(?:(?:the|an|your|my|our|this)[ \t]+)?",
+            r"api[ \t]+key[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(\S+)"
+        ))
+        .expect("valid API key introduction regex")
+    });
+    for c in intro.captures_iter(text) {
+        let word = c.get(1).expect("key");
+        let literal = word.as_str().trim_end_matches(['.', ',', ';']);
+        let range = unquote(text, word.start()..word.start() + literal.len());
+        let value = &text[range.clone()];
+        if value.len() >= weak::MIN_ID_SHAPED_TOKEN_CHARS
+            && !value.starts_with('/')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_+/=".contains(&b))
+            && (weak::opaque_key(value) || weak::letter_key(value))
+            && weak::can_be_secret("key", value)
+        {
+            out.push(range);
+        }
+    }
+}
+
+/// An instruction to paste a key, or the output of a credential generator.
+/// Do not classify a hash or an arbitrary line of output on its own.
+fn key_instructions(text: &str, out: &mut Vec<Range<usize>>) {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    let re = KEY.get_or_init(|| Regex::new(concat!(
+        r"(?i)\b(?:",
+        r"(?:paste|copy|enter)[ \t]+(?:(?:this|your|the)[ \t]+)?(?:api[ \t]+)?(?:key|token)(?:[ \t]+(?:here|into[ \t]+[\w.-]+))?",
+        r"|(?:new|generated|temporary)[ \t]+(?:[\w.-]+[ \t]+)?(?:credentials?|key|token)",
+        r"|(?P<service>credentials?[ \t]+for[ \t]+(?:(?:the|a)[ \t]+)?service[ -]account))",
+        r"[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(?P<key>[a-z0-9_+/=-]+)"
+    )).expect("valid key instruction regex"));
+    for c in re.captures_iter(text) {
+        let v = c.name("key").expect("key");
+        let value = v.as_str();
+        let plausible = if c.name("service").is_some() {
+            // Require one opaque value on the line, not a prefix of a URL,
+            // account email, or an instruction with more words after it.
+            let tail = text[v.end()..].trim_start_matches([' ', '\t']);
+            (tail.is_empty() || tail.starts_with(['\r', '\n']))
+                && (weak::opaque_token(value) || weak::letter_key(value))
+        } else {
+            weak::opaque_key(value)
+                || weak::long_key(value)
+                || (weak::letter_key(value) && !text[v.end()..].starts_with('@'))
+        };
+        if plausible && weak::can_be_secret("key", value) {
+            out.push(v.range());
+        }
+    }
+}
+
+/// Only extend a known credential, never an arbitrary pair of cache keys.
+/// Keep the introduction and the second value in the same sentence.
+pub(super) fn second_key(text: &str, first: &Range<usize>) -> Option<Range<usize>> {
+    let tail = &text[first.end..];
+    if !tail.starts_with([',', ' ', '\t']) {
+        return None;
+    }
+    static SECOND: OnceLock<Regex> = OnceLock::new();
+    let second = SECOND.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)",
+            r"(?:(?:the[ \t]+)?second(?:[ \t]+key)?|key[ \t]+two)[ \t]+is[ \t]+(\S+)"
+        ))
+        .expect("valid second key regex")
+    });
+    let word = second.captures(tail)?.get(1)?;
+    let value = word.as_str().trim_end_matches(['.', ',', ';']);
+    if !weak::opaque_token(value) || !weak::can_be_secret("key", value) {
+        return None;
+    }
+    static FIRST: OnceLock<Regex> = OnceLock::new();
+    let label = FIRST.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:key[ \t]+one|first[ \t]+(?:api[ \t]+)?key)[ \t]+is[ \t]+\z")
+            .expect("valid first key regex")
+    });
+    let start = first.end + word.start();
+    label
+        .is_match(&text[..first.start])
+        .then_some(start..start + value.len())
+}
+
+/// Reuse only distinctive values explicitly disclosed in this string. Scan
+/// once for exact words, without spreading a match to other events or IDs.
+fn repetitions(text: &str, disclosed: &[Range<usize>]) -> Vec<Range<usize>> {
+    let values: std::collections::HashSet<_> = disclosed
+        .iter()
+        .map(|r| &text[r.clone()])
+        .filter(|v| {
+            v.chars().nth(weak::MIN_SECRET_CHARS - 1).is_some()
+                && (plausible_password(v) || weak::opaque_key(v))
+        })
+        .collect();
+    if values.is_empty() {
+        return Vec::new();
+    }
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    WORD.get_or_init(|| Regex::new(r#"[^\s"'`]+"#).expect("valid word regex"))
+        .find_iter(text)
+        .filter_map(|m| {
+            let word = m.as_str().trim_end_matches(['.', ',', ';']);
+            values
+                .contains(word)
+                .then_some(m.start()..m.start() + word.len())
+        })
+        .collect()
+}
+
+/// Numeric recovery codes can appear in a list. Stop at the first unrelated
+/// word and preserve the separators between codes.
+fn recovery_codes(text: &str, out: &mut Vec<Range<usize>>) {
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    static ITEM: OnceLock<Regex> = OnceLock::new();
+    let label = LABEL.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:backup|recovery)[ _-]codes?(?:[ \t]+(?:are|is)[ \t]+|[ \t]*[:=][ \t]*)",
+        )
+        .expect("valid recovery label regex")
+    });
+    let item = ITEM.get_or_init(|| Regex::new(
+        r"(?i)^(?P<v>[0-9]{4}-?[0-9]{4})\b(?P<sep>(?:,[ \t]*(?:and[ \t]+)?|[ \t]+(?:and|or)[ \t]+))?"
+    ).expect("valid recovery code regex"));
+    for h in label.find_iter(text) {
+        let mut at = h.end();
+        while let Some(c) = item.captures(&text[at..]) {
+            let code = &c["v"];
+            let end = at + code.len();
+            if text[end..].starts_with('-') {
+                break;
+            }
+            if weak::verification_code(&code.replace('-', "")) {
+                out.push(at..end);
+            }
+            let Some(sep) = c.name("sep") else { break };
+            at += sep.end();
+        }
+    }
+}
+
+/// Only use an immediately adjacent hardware marker. A separate GPIO section
+/// elsewhere in a document must not suppress a login PIN.
+pub(super) fn hardware_pin(text: &str, tag: Range<usize>) -> bool {
+    let before = text[..tag.start].trim_end();
+    let after = text[tag.end..].trim_start();
+    ["<gpio>", "<hardware>"]
+        .iter()
+        .any(|open| before.ends_with(open))
+        || ["<kind>hardware</kind>", "<type>gpio</type>"]
+            .iter()
+            .any(|marker| before.ends_with(marker) || after.starts_with(marker))
+}

@@ -8,7 +8,7 @@
 //! 1. pattern rules ([`rules`]), each a [`Kind`] and a regex: the secrets, then the personal
 //!    details (email addresses and their slugs, tailnet hosts, names and addresses), then the
 //!    rules made from the owner (their username inside paths, each of `personal_terms`);
-//! 2. secret assignments (`DB_PASSWORD=…`, `token: |` and a YAML block), [`Kind::AssignedSecret`];
+//! 2. secret assignments, explicit disclosures, session cookies and command arguments, [`Kind::AssignedSecret`];
 //! 3. in text that is JSON, every string decoded and detected on its own, and the value under a
 //!    credential-named key whole, [`Kind::CredentialField`].
 //!
@@ -22,6 +22,7 @@
 //! again.
 
 mod assign;
+mod context;
 mod json;
 mod weak;
 
@@ -32,8 +33,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use context::Context;
+use json::Field;
+
 /// The detector's version. Findings made by another version are out of date.
-pub const DETECTOR_VERSION: u32 = 6;
+pub const DETECTOR_VERSION: u32 = 16;
 
 /// How many levels of JSON inside JSON strings are read token by token; deeper text goes to the
 /// text scanner rather than risk the stack.
@@ -57,7 +61,7 @@ pub enum Kind {
     NostrSecret,
     /// The token after `Bearer`.
     Bearer,
-    /// The value of a credential-named assignment in text (`DB_PASSWORD=…`).
+    /// A credential in an assignment, URL, header or command argument.
     AssignedSecret,
     /// A value under a credential-named key in JSON (`{"password": …}`).
     CredentialField,
@@ -244,7 +248,7 @@ impl Detector {
 
     /// Everything the detector finds in `text`, in order, none overlapping.
     pub fn detect(&self, text: &str) -> Vec<Hit> {
-        self.detect_at(text, 0)
+        self.detect_at(text, 0, Context::Plain)
     }
 }
 
@@ -282,56 +286,66 @@ pub struct ValueHit {
 }
 
 /// Everything the detector finds in a JSON value: in every string and key, and under a
-/// credential-named key a string or any number whole, or each one of an array whole. An object under
+/// credential-named key a string or number, excluding the HTTP auth scheme, or each array item. An object under
 /// such a key is left to its own keys: a tool schema's `"password": {"type": "string"}` holds no
 /// secret.
 impl Detector {
     pub fn detect_value(&self, v: &Value) -> Vec<ValueHit> {
         let mut out = Vec::new();
-        self.walk(v, &mut Vec::new(), None, &mut out);
+        self.walk(v, &mut Vec::new(), Field::PLAIN, &mut out);
         out
     }
 
-    /// `secret` is the credential-named key the value sits under, if any. A value there that
+    /// `field` describes the key or preceding flag, if any. A value under a credential key that
     /// cannot be a secret (too short, an id, a placeholder) is read as any other.
-    fn walk(
-        &self,
-        v: &Value,
-        path: &mut Vec<usize>,
-        secret: Option<&str>,
-        out: &mut Vec<ValueHit>,
-    ) {
+    fn walk(&self, v: &Value, path: &mut Vec<usize>, field: Field<&str>, out: &mut Vec<ValueHit>) {
         let whole = |written: String| Hit {
             kind: Kind::CredentialField,
             range: 0..written.len(),
             value: written,
         };
-        let can_be = |value: &str| secret.is_some_and(|key| weak::can_be_field_secret(key, value));
-        match v {
-            Value::String(s) if can_be(s) => out.push(ValueHit {
-                path: path.clone(),
-                key: false,
-                hit: whole(s.clone()),
-            }),
-            Value::String(s) => out.extend(self.detect(s).into_iter().map(|hit| ValueHit {
-                path: path.clone(),
-                key: false,
-                hit,
-            })),
-            Value::Number(n) if secret.is_some_and(|key| weak::can_be_secret_number(key, n)) => out
+        match (v, field) {
+            (Value::String(s), _) => {
+                let mut push = |hit| {
+                    out.push(ValueHit {
+                        path: path.clone(),
+                        key: false,
+                        hit,
+                    })
+                };
+                if let Field::Secret(key) = field
+                    && let Some(hit) = json::field_hit(key, s)
+                {
+                    push(hit);
+                } else {
+                    for hit in self.detect_at(s, 0, field.context()) {
+                        push(hit);
+                    }
+                }
+            }
+            (Value::Number(n), Field::Secret(key)) if weak::can_be_secret_number(key, n) => out
                 .push(ValueHit {
                     path: path.clone(),
                     key: false,
                     hit: whole(n.to_string()),
                 }),
-            Value::Array(a) => {
+            (Value::Array(a), _) => {
+                let mut next = Context::Plain;
                 for (i, x) in a.iter().enumerate() {
                     path.push(i);
-                    self.walk(x, path, secret, out);
+                    let item = if let Some(arg) = x.as_str() {
+                        let item = field.argument(next);
+                        next = Context::after(arg);
+                        item
+                    } else {
+                        next = Context::Plain;
+                        field
+                    };
+                    self.walk(x, path, item, out);
                     path.pop();
                 }
             }
-            Value::Object(o) => {
+            (Value::Object(o), _) => {
                 for (i, (k, x)) in o.iter().enumerate() {
                     path.push(i);
                     out.extend(self.detect(k).into_iter().map(|hit| ValueHit {
@@ -339,8 +353,14 @@ impl Detector {
                         key: true,
                         hit,
                     }));
-                    let key = json::is_credential_key(k).then_some(k.as_str());
-                    self.walk(x, path, key, out);
+                    let mut child = field.member(k, k.as_str());
+                    if matches!(child, Field::EnvValue)
+                        && x.is_string()
+                        && let Some(name) = o.get("name").and_then(Value::as_str)
+                    {
+                        child = Field::env_key(name, name);
+                    }
+                    self.walk(x, path, child, out);
                     path.pop();
                 }
             }
@@ -427,20 +447,21 @@ impl Detector {
             .collect()
     }
 
-    fn detect_at(&self, text: &str, depth: u32) -> Vec<Hit> {
+    fn detect_at(&self, text: &str, depth: u32, context: Context) -> Vec<Hit> {
         if depth < MAX_JSON_DEPTH
             && let Some(hits) = json::detect_json(self, text, depth)
         {
             return hits;
         }
-        self.detect_text(text)
+        self.detect_text(text, context)
     }
 
     /// Text that is not JSON, or JSON that does not parse (a truncated snippet).
-    fn detect_text(&self, text: &str) -> Vec<Hit> {
+    fn detect_text(&self, text: &str, context: Context) -> Vec<Hit> {
         let mut hits = Vec::new();
         let all = rules().iter().chain(&self.owner_rules);
-        for (rank, rule) in all.clone().enumerate() {
+        let context_rank = all.clone().count();
+        for (rank, rule) in all.enumerate() {
             for c in rule.re.captures_iter(text) {
                 if !rule.check.is_none_or(|check| check(text, &c)) {
                     continue;
@@ -451,14 +472,18 @@ impl Detector {
                     (None, Some(keep)) => keep.end()..whole.end(),
                     (None, None) => whole.range(),
                 };
+                if rule.kind.class() == Class::Secret
+                    && let Some(second) = context::second_key(text, &range)
+                {
+                    hits.push((context_rank, Kind::AssignedSecret, second));
+                }
                 hits.push((rank, rule.kind, range));
             }
         }
-        let rank = all.count();
         hits.extend(
-            assign::assignments(text)
+            context::credentials(text, context)
                 .into_iter()
-                .map(|r| (rank, Kind::AssignedSecret, r)),
+                .map(|r| (context_rank, Kind::AssignedSecret, r)),
         );
         resolve(hits)
             .into_iter()
@@ -470,6 +495,12 @@ impl Detector {
             .collect()
     }
 }
+
+// A bare "pin" could describe hardware or a map location.
+const CODE_LABEL: &str = concat!(
+    r"(?:otp|(?:one[ _-]time(?:[ _-](?:login|access|verification))?|verification|login|mfa|2fa|two[ _-]factor)[ _-]code",
+    r"|(?:my|your|temporary|login|security|access|one[ _-]time)[ _-]pin)(?:[ \t]+for[ \t]+(?:(?:the|your)[ \t]+)?[\w-]+)?"
+);
 
 /// An email address, after a boundary the rule supplies.
 const EMAIL: &str = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b";
@@ -538,6 +569,78 @@ fn rules() -> &'static [Rule] {
             ),
             k(Kind::NostrSecret, r"nsec1[02-9ac-hj-np-z]{58}\b"),
             k(Kind::Bearer, r"(?i:bearer)\s+(?P<v>[A-Za-z0-9_\-\.=]{20,})"),
+            r(Kind::AssignedSecret, r"(?i)\bauthorization[ \t]*:[ \t]*basic[ \t]+(?P<v>[a-z0-9+/]+={0,2})")
+                .checked(|_, c| weak::can_be_secret("authorization", &c["v"])),
+            // Keep the user, host and database name. Redis permits an empty user.
+            r(
+                Kind::AssignedSecret,
+                r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|https?)://[^:/@?#\s"']*:(?P<v>[^/@?\s"']+)@[\w\[.-]"#,
+            ).checked(|_, c| {
+                let value = &c["v"];
+                // A pasted password may contain an unescaped '#'. Keep a
+                // numeric port followed by a fragment like :443#user@host.
+                value.split_once('#').is_none_or(|(prefix, _)| prefix.chars().any(char::is_alphabetic))
+                    && weak::can_be_secret("password", value)
+            }),
+            // Query signatures, including relative request targets in HTTP logs.
+            r(
+                Kind::AssignedSecret,
+                r"(?i)[?&](?:sig|(?P<provider>x-amz-|x-goog-)?signature)=(?P<v>[a-z0-9_+/%~=.-]+)",
+            ).checked(|_, c| {
+                let v = &c["v"];
+                // Public API docs use sig for function names. Keep long signatures,
+                // encoded values and provider-specific signatures.
+                (v.len() >= 32 || v.contains(|ch: char| ch.is_ascii_digit())
+                    || v.contains(['%', '=', '+', '/']) || c.name("provider").is_some())
+                    && weak::can_be_secret("signature", v)
+            }),
+            r(Kind::AssignedSecret, r"(?i)/(?:reset(?:-password)?|password/reset|verify|magic-link)\?code=(?P<v>[a-z0-9_+/%~=.-]*[a-z0-9_+/%~=-])")
+                .checked(|text, c| {
+                    let code = c.name("v").expect("reset code");
+                    let value = code.as_str();
+                    (weak::opaque_key(value) || (weak::letter_key(value) && !text[code.end()..].starts_with('@')))
+                        && weak::can_be_secret("code", value)
+                }),
+            r(Kind::AssignedSecret, r"(?i)<token>\s*(?P<v>[^<>\s]+)\s*</token>")
+                .checked(|_, c| weak::can_be_field_secret("token", &c["v"])),
+            // Literal XML values and the password argument of client.login(user, password).
+            r(Kind::AssignedSecret, r"(?i)<password>[ \t]*(?P<v>[^<\r\n]*\S)[ \t]*</password>")
+                .checked(|_, c| weak::can_be_field_secret("password", &c["v"])),
+            r(Kind::AssignedSecret, r"(?i)<pin\s*>\s*(?P<v>[0-9]+)\s*</pin\s*>")
+                .checked(|text, c| {
+                    let tag=c.get(0).expect("PIN element");
+                    weak::verification_code(&c["v"]) && !context::hardware_pin(text,tag.range())
+                }),
+            r(
+                Kind::AssignedSecret,
+                r#"\.login\([ \t]*[^,()\r\n]+,[ \t]*["'](?P<v>[^"'\r\n]+)["'][ \t]*[,)]"#,
+            ).checked(|_, c| weak::can_be_field_secret("password", &c["v"])),
+            // A verification code is only a secret in an authentication context.
+            r(
+                Kind::AssignedSecret,
+                &format!(r#"(?i)\b{CODE_LABEL}(?:[ \t]+is[ \t]+|["']?[ \t]*[:=][ \t]*)["']?(?P<v>[0-9]+)\b"#),
+            ).checked(|text, c| {
+                let v = c.name("v").expect("code");
+                let tail = &text[v.end()..];
+                weak::verification_code(v.as_str())
+                    && !tail.starts_with('-')
+                    && !tail.strip_prefix('.').is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+            }),
+            r(
+                Kind::AssignedSecret,
+                &format!(r"(?i)\b(?P<v>[0-9]+)[ \t]+as[ \t]+(?:the[ \t]+|your[ \t]+)?{CODE_LABEL}\b"),
+            ).checked(|_, c| weak::verification_code(&c["v"])),
+            // A number can precede its source. Require both login and authenticator cues.
+            r(Kind::AssignedSecret, concat!(
+                r"(?i)\b(?:log[ -]?in|sign[ -]?in|authentication)[ \t]+(?:requires?|needs?)[ \t]+",
+                r"(?P<v>[0-9]+)[ \t]+from[ \t]+(?:(?:the|my|your|an)[ \t]+)?authenticator\b",
+            )).checked(|_, c| weak::verification_code(&c["v"])),
+            // A phone delivery alone can also be an order or a tracking number.
+            r(Kind::AssignedSecret, concat!(
+                r"(?i)\b(?:sent|texted)[ \t]+(?P<v>[0-9]+)[ \t]+to[ \t]+(?:my|your|the)[ \t]+",
+                r"(?:phone|mobile|cell)[ \t]+to[ \t]+(?:confirm|verify|approve)[ \t]+",
+                r"(?:(?:the|my|your)[ \t]+)?(?:log[ -]?in|sign[ -]?in)\b",
+            )).checked(|_, c| weak::verification_code(&c["v"])),
             // Personal details, after every secret.
             k(Kind::Email, EMAIL).checked(|text, c| {
                 let m = c.get(0).expect("whole match");

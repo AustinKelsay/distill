@@ -11,18 +11,32 @@ use regex::Regex;
 /// `_SECRET: `, or `\"GH_TOKEN\":\n  \"` in JSON that sits inside a string. The name may carry
 /// any prefix, since a bare `\b` would stop at the `_`, and may follow an escaped newline
 /// (`\npassword=`), where `\b` finds no boundary after the `n`. `scan_value` finds where the value ends.
-const ASSIGNMENT_HEAD: &str = r#"(?i)(?:\b|\\+[nrtbf])(?P<name>(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|secret|client[_-]?secret|token|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key))\b(?P<nq>\\*["'])?(?:\s|\\+[nrtf])*[:=](?:\s|\\+[nrtf])*(?P<q>\\*["'])?"#;
+const ASSIGNMENT_HEAD: &str = r#"(?i)(?:\b|\\+[nrtbf])(?P<name>(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|passphrase|x-access-key|secret|(?:client|webhook|signing)[_-]?secret|secret[_-]?(?:access[_-]?)?key|token|personalaccesstoken|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key))\b(?P<nq>\\*["'])?(?:\s|\\+[nrtf])*[:=](?:\s|\\+[nrtf])*(?P<q>\\*["'])?"#;
 
 fn assignment_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(ASSIGNMENT_HEAD).expect("valid assignment regex"))
 }
 
+/// Only unquoted, colon-separated diagnostic messages. Do not discard
+/// assignments like PASSWORD=disabled or mixed opaque values in an error.
+fn is_diagnostic(prefix: &str, name: &str, value: &str) -> bool {
+    if name.eq_ignore_ascii_case("password") {
+        return prefix.trim_end().ends_with(':') && value.eq_ignore_ascii_case("disabled");
+    }
+    let cue = "unexpected ";
+    name.eq_ignore_ascii_case("token")
+        && prefix
+            .get(prefix.len().saturating_sub(cue.len())..)
+            .is_some_and(|p| p.eq_ignore_ascii_case(cue))
+        && value.bytes().all(|c| c.is_ascii_alphabetic())
+}
+
 /// The value of every secret assignment in `text`, as byte ranges, sorted and with overlapping
 /// ones joined. Every assignment is read, also one inside another's value, and their values are
 /// joined: an assignment inside a quoted value (`password='token=x abc'`) can neither hide the
 /// outer value nor be hidden by it.
-pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
+pub(super) fn assignments(text: &str, cookies: &[Range<usize>]) -> Vec<Range<usize>> {
     // In valid JSON, every unescaped `"` delimits a string. In other text it may be a
     // character of the value (`DB_PASSWORD='abc"def'`).
     let t = text.trim_start();
@@ -75,7 +89,14 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
             ranges.push((head_end, text.len()));
             break;
         }
-        if !super::weak::is_identifier_name(name.as_str())
+        // A recognized cookie already has its exact value boundary. Do not
+        // let the bare-word scanner absorb the following cookie or attribute.
+        let delimited_cookie = quote.is_none()
+            && cookies
+                .binary_search_by_key(&head_end, |r| r.start)
+                .is_ok_and(|i| text[cookies[i].end..].starts_with(';'));
+        if !delimited_cookie
+            && !super::weak::is_identifier_name(name.as_str())
             && let Some((s, e)) = scan_value(text, head_end, quote, &ctx, &mut memo)
             && s <= e
             && e <= text.len()
@@ -84,6 +105,12 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
             // The gate reads the value again, also when it came from the memo (a YAML block or
             // an unclosed quote shared by many candidates), so that read counts too.
             && { memo.work += e - s; true }
+            && !(quote.is_none() && text[name_end..].starts_with(':')
+                && is_diagnostic(&text[line_start..head_start], name.as_str(), &text[s..e]))
+            // The --flag=value spelling also reaches the assignment scanner.
+            && !(text[..head_start].ends_with("--")
+                && (quote.is_none() || text[s..e].starts_with('"'))
+                && super::weak::flag_reference_with_period(&text[s..e]))
             // Only an unquoted value after a quoted JSON key can be a JSON number.
             && super::weak::can_be_bare_secret(
                 name.as_str(),
@@ -92,7 +119,20 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
             )
             && !placeholders.iter().any(|p| p.start <= s && e <= p.end)
         {
-            ranges.push((s, e));
+            // An inline Markdown span can close immediately after the quoted
+            // value. Keep both delimiters when the backticks enclose the assignment.
+            if text[..head_start].ends_with('`')
+                && let Some(q) = quote
+                && q.len() == 1
+                && text[s..e].starts_with(q)
+                && text[s..e]
+                    .strip_suffix('`')
+                    .is_some_and(|v| v.ends_with(q) && v.len() > 2)
+            {
+                ranges.push((s + 1, e - 2));
+            } else {
+                ranges.push((s, e));
+            }
         }
         cur = next_c;
     }
