@@ -9,7 +9,27 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::{Detector, Hit, Kind, weak};
+use super::{Context, Detector, Hit, Kind, context::Arguments, weak};
+
+/// Preserve the HTTP authentication scheme, which is useful when reading a
+/// request. Keep the original field classification and fingerprint the value.
+pub(super) fn field_hit(key: &str, value: &str) -> Option<Hit> {
+    if !weak::can_be_field_secret(key, value) {
+        return None;
+    }
+    let mut secret = value;
+    if key.eq_ignore_ascii_case("authorization")
+        && let Some(arg) = weak::auth_argument(value)
+        && !arg.is_empty()
+    {
+        secret = arg;
+    }
+    Some(Hit {
+        kind: Kind::CredentialField,
+        range: value.len() - secret.len()..value.len(),
+        value: secret.to_string(),
+    })
+}
 
 /// What is found in `text` read as JSON, or `None` unless the whole text is a JSON object, array
 /// or string.
@@ -21,55 +41,49 @@ pub(super) fn detect_json(det: &Detector, text: &str, depth: u32) -> Option<Vec<
     // The last credential key decoded, by its token's range: every element of an array under it
     // shares it, so it is decoded once.
     let mut last_key: Option<((usize, usize), String)> = None;
-    for tok in json_tokens(text)? {
+    for tok in json_tokens(text, Field::PLAIN)?.0 {
         let raw = &text[tok.start..tok.end];
         let string = raw.starts_with('"');
         // A value under a credential-named key that cannot be a secret (too short, an id, a
         // placeholder) is read as any other string.
-        let secret = match tok.role {
-            Role::Secret { key: at } => {
+        let key = match tok.field {
+            Field::Secret(at) => {
                 if last_key.as_ref().is_none_or(|(r, _)| *r != at) {
                     last_key = Some((at, decode(&text[at.0..at.1]).0));
                 }
-                let key = &last_key.as_ref().expect("just set").1;
-                if string {
-                    let value = decode(raw).0;
-                    weak::can_be_field_secret(key, &value).then_some(value)
-                } else {
-                    // Gated on the number's one form, as `detect_value` gates it; the hit is
-                    // still the number as written. One serde cannot hold (`1e400`, hundreds of
-                    // digits) is gated as written: no `Value` holds it, so nothing disagrees.
-                    let can_be = match serde_json::from_str::<serde_json::Number>(raw) {
-                        Ok(n) => weak::can_be_secret_number(key, &n),
-                        Err(_) => weak::can_be_bare_secret(key, raw, true),
-                    };
-                    can_be.then(|| raw.to_string())
-                }
+                Some(last_key.as_ref().expect("just set").1.as_str())
             }
-            Role::Str => None,
+            _ => None,
         };
-        match secret {
-            Some(value) if string => hits.push(Hit {
-                kind: Kind::CredentialField,
-                range: tok.start + 1..tok.end - 1,
-                value,
-            }),
-            Some(value) => hits.push(Hit {
-                kind: Kind::CredentialField,
-                range: tok.start..tok.end,
-                value,
-            }),
-            None if !string => {}
-            None => {
-                let (s, map) = decode(raw);
-                for h in det.detect_at(&s, depth + 1) {
-                    let range = map.encoded(&h.range);
+        if !string {
+            if let Some(key) = key {
+                // Compare numbers as detect_value does, retaining their original spelling.
+                // Oversized numbers without a serde representation are gated as written.
+                let can_be = match serde_json::from_str::<serde_json::Number>(raw) {
+                    Ok(n) => weak::can_be_secret_number(key, &n),
+                    Err(_) => weak::can_be_bare_secret(key, raw, true),
+                };
+                if can_be {
                     hits.push(Hit {
-                        kind: h.kind,
-                        range: tok.start + range.start..tok.start + range.end,
-                        value: h.value,
+                        kind: Kind::CredentialField,
+                        range: tok.start..tok.end,
+                        value: raw.to_string(),
                     });
                 }
+            }
+            continue;
+        }
+        let (s, map) = decode(raw);
+        let mut push = |mut hit: Hit| {
+            let range = map.encoded(&hit.range);
+            hit.range = tok.start + range.start..tok.start + range.end;
+            hits.push(hit);
+        };
+        if let Some(hit) = key.and_then(|key| field_hit(key, &s)) {
+            push(hit);
+        } else {
+            for hit in det.detect_at(&s, depth + 1, tok.field.context()) {
+                push(hit);
             }
         }
     }
@@ -83,7 +97,7 @@ pub(super) fn detect_personal_json(det: &Detector, text: &str, depth: u32) -> Op
         return None;
     }
     let mut hits = Vec::new();
-    for tok in json_tokens(text)? {
+    for tok in json_tokens(text, Field::PLAIN)?.0 {
         let raw = &text[tok.start..tok.end];
         if !raw.starts_with('"') {
             continue;
@@ -101,14 +115,54 @@ pub(super) fn detect_personal_json(det: &Detector, text: &str, depth: u32) -> Op
     Some(hits)
 }
 
+/// A session ID is often a harmless correlation ID. Only treat a direct
+/// string value in an authentication POST response as a credential. Parse
+/// the complete object so nested diagnostics and following lines stay separate.
+pub(super) fn auth_sessions(text: &str) -> std::collections::HashMap<Range<usize>, String> {
+    let mut out = std::collections::HashMap::new();
+    if !text.contains('{') || !text.contains('/') {
+        return out;
+    }
+    static RESPONSE: OnceLock<Regex> = OnceLock::new();
+    let response = RESPONSE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\bPOST[ \t]+/(?:v[0-9]+/)?(?:auth|login|sign-?in)/?[ \t]+",
+            r"(?:->|=>|2[0-9]{2})[ \t]+\{"
+        ))
+        .expect("valid authentication response regex")
+    });
+    let mut at = 0;
+    while let Some(header) = response.find_at(text, at) {
+        at = header.end();
+        let start = at - 1;
+        let body = &text[start..];
+        let Some((tokens, len)) = json_tokens(body, Field::AuthResponse) else {
+            continue;
+        };
+        at = start + len;
+        for tok in tokens {
+            if matches!(tok.field, Field::SessionId) {
+                let (value, _) = decode(&body[tok.start..tok.end]);
+                if weak::opaque_token(&value) && weak::can_be_secret("token", &value) {
+                    out.insert(start + tok.start + 1..start + tok.end - 1, value);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether a key names a credential, so that its value is a secret whole.
-pub(super) fn is_credential_key(key: &str) -> bool {
+fn is_credential_key(key: &str) -> bool {
+    if weak::code_key(key) {
+        return true;
+    }
     if weak::is_identifier_name(key) || weak::is_pass_suffixed(key) {
         return false;
     }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|pass|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|private[_-]?key|authorization|credentials?)$")
+        Regex::new(r"(?i)^(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|passphrase|x-access-key|pass|secret|(?:client|webhook|signing)[_-]?secret|secret[_-]?(?:access[_-]?)?key|token|personalaccesstoken|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|private[_-]?key|authorization|credentials?)$")
             .expect("valid key regex")
     })
     .is_match(key)
@@ -190,26 +244,106 @@ fn decode(raw: &str) -> (String, Map) {
 struct Tok {
     start: usize,
     end: usize,
-    role: Role,
+    field: Field<(usize, usize)>,
 }
 
-enum Role {
-    /// A non-empty string, or any number, under a credential-named key: the key token's range.
-    Secret { key: (usize, usize) },
-    /// Any other string, object keys included.
-    Str,
+/// Both JSON paths use the same context. A credential key is borrowed in a
+/// parsed value, or stored as its token range when reading encoded JSON.
+#[derive(Clone, Copy)]
+pub(super) enum Field<K> {
+    Text(Context),
+    Secret(K),
+    // Only strings in an array can be credentials here. A scalar is often a usage count.
+    TokenList(K),
+    Login,
+    AuthResponse,
+    SessionId,
+    Environment,
+    EnvName,
+    EnvValue,
+}
+
+impl<K: Copy> Field<K> {
+    pub(super) const PLAIN: Self = Self::Text(Context::Plain);
+
+    /// Scope ambiguous names to their direct container. In particular, a pin
+    /// outside an authentication object can be a hardware pin or a map marker.
+    pub(super) fn member(self, name: &str, key: K) -> Self {
+        if matches!(self, Self::AuthResponse)
+            && (name.eq_ignore_ascii_case("sessionId") || name.eq_ignore_ascii_case("session_id"))
+        {
+            Self::SessionId
+        } else if matches!(self, Self::Login) && name.eq_ignore_ascii_case("pin") {
+            Self::Secret(key)
+        } else if matches!(self, Self::Environment) && name == "name" {
+            Self::EnvName
+        } else if matches!(self, Self::Environment) && name == "value" {
+            Self::EnvValue
+        } else if ["login", "auth", "authentication"]
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k))
+        {
+            Self::Login
+        } else if name.eq_ignore_ascii_case("env") || name.eq_ignore_ascii_case("environment") {
+            Self::Environment
+        } else if name.eq_ignore_ascii_case("tokens") {
+            Self::TokenList(key)
+        } else if name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie") {
+            Self::Text(Context::Cookie)
+        } else if is_credential_key(name) {
+            Self::Secret(key)
+        } else {
+            Self::PLAIN
+        }
+    }
+
+    /// Resolve a name/value pair only inside an environment object.
+    pub(super) fn env_key(name: &str, key: K) -> Self {
+        if is_credential_key(name) {
+            Self::Secret(key)
+        } else {
+            Self::PLAIN
+        }
+    }
+
+    /// Only called for string elements. Keep explicit flag semantics first.
+    pub(super) fn argument(self, flag: Context) -> Self {
+        match self {
+            Self::TokenList(key) if matches!(flag, Context::Plain) => Self::Secret(key),
+            Self::Text(Context::Plain) if matches!(flag, Context::Plain) => {
+                Self::Text(Context::ArrayItem)
+            }
+            Self::SessionId | Self::TokenList(_) | Self::Text(Context::Plain) => Self::Text(flag),
+            _ => self,
+        }
+    }
+
+    pub(super) fn context(self) -> Context {
+        match self {
+            Self::Text(context) => context,
+            _ => Context::Plain,
+        }
+    }
 }
 
 /// The strings (and numbers under credential-named keys) of a JSON document, with their byte ranges; `None` unless
-/// the whole text is valid JSON. Iterative, so nesting depth costs no stack.
-fn json_tokens(text: &str) -> Option<Vec<Tok>> {
-    // `secret`: the value being read sits under a credential-named key. Arrays pass that on
-    // (`"password": ["…"]`); objects do not, since a tool schema's `"password": {"type": …}`
-    // describes a field rather than holding one.
-    // It holds the range of the credential-named key's token.
+/// the whole text is valid JSON. An authentication log may append metadata after the response.
+/// Return the consumed length so the caller can resume at the next log entry.
+/// Iterative, so nesting depth costs no stack.
+fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<(Vec<Tok>, usize)> {
+    // A field applies to the elements of an array but not the members of an object.
+    // A command flag only applies to the immediately following string at the same level.
     enum Frame {
-        Obj { secret: Option<(usize, usize)> },
-        Arr { secret: Option<(usize, usize)> },
+        Obj {
+            parent: Field<(usize, usize)>,
+            field: Field<(usize, usize)>,
+            env_name: Option<(usize, usize)>,
+            env_value: Option<usize>,
+        },
+        Arr {
+            field: Field<(usize, usize)>,
+            args: Arguments,
+        },
     }
     #[derive(PartialEq)]
     enum Want {
@@ -224,11 +358,17 @@ fn json_tokens(text: &str) -> Option<Vec<Tok>> {
     let (mut toks, mut stack) = (Vec::new(), Vec::new());
     let (mut want, mut i) = (Want::Value, 0);
     loop {
+        if matches!(root, Field::AuthResponse) && stack.is_empty() && want == Want::CommaOrEnd {
+            return Some((toks, i));
+        }
         while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            if matches!(root, Field::AuthResponse) && matches!(b[i], b'\n' | b'\r') {
+                return None;
+            }
             i += 1;
         }
         let Some(&c) = b.get(i) else {
-            return (stack.is_empty() && want == Want::CommaOrEnd).then_some(toks);
+            return (stack.is_empty() && want == Want::CommaOrEnd).then_some((toks, i));
         };
         match want {
             Want::Value | Want::ValueOrEnd => {
@@ -238,32 +378,68 @@ fn json_tokens(text: &str) -> Option<Vec<Tok>> {
                     want = Want::CommaOrEnd;
                     continue;
                 }
-                let secret = match stack.last() {
-                    Some(Frame::Obj { secret } | Frame::Arr { secret }) => *secret,
-                    None => None,
+                let field = match stack.last_mut() {
+                    Some(Frame::Obj { field, .. }) => *field,
+                    Some(Frame::Arr { field, args }) => {
+                        if c != b'"' {
+                            args.advance("");
+                        }
+                        *field
+                    }
+                    None => root,
                 };
                 match c {
                     b'"' => {
                         let end = string_end(b, i)?;
-                        let role = match secret {
-                            Some(key) if end - i > 2 => Role::Secret { key },
-                            _ => Role::Str,
+                        let field = if let Some(Frame::Arr { args, .. }) = stack.last_mut() {
+                            let arg = &text[i + 1..end - 1];
+                            let flag = if arg.contains('\\')
+                                && (matches!(args, Arguments::Start)
+                                    || arg.starts_with(['-', '\\']))
+                            {
+                                args.advance(&decode(&text[i..end]).0)
+                            } else {
+                                args.advance(arg)
+                            };
+                            field.argument(flag)
+                        } else {
+                            field
                         };
+                        if let Some(Frame::Obj {
+                            env_name,
+                            env_value,
+                            ..
+                        }) = stack.last_mut()
+                        {
+                            match field {
+                                Field::EnvName => *env_name = Some((i, end)),
+                                Field::EnvValue => *env_value = Some(toks.len()),
+                                _ => {}
+                            }
+                        }
                         toks.push(Tok {
                             start: i,
                             end,
-                            role,
+                            field,
                         });
                         i = end;
                     }
                     b'{' => {
-                        stack.push(Frame::Obj { secret: None });
+                        stack.push(Frame::Obj {
+                            parent: field,
+                            field: Field::PLAIN,
+                            env_name: None,
+                            env_value: None,
+                        });
                         i += 1;
                         want = Want::KeyOrEnd;
                         continue;
                     }
                     b'[' => {
-                        stack.push(Frame::Arr { secret });
+                        stack.push(Frame::Arr {
+                            field,
+                            args: Arguments::default(),
+                        });
                         i += 1;
                         want = Want::ValueOrEnd;
                         continue;
@@ -276,11 +452,11 @@ fn json_tokens(text: &str) -> Option<Vec<Tok>> {
                     }
                     b'-' | b'0'..=b'9' => {
                         let end = number_end(b, i)?;
-                        if let Some(key) = secret {
+                        if matches!(field, Field::Secret(_)) {
                             toks.push(Tok {
                                 start: i,
                                 end,
-                                role: Role::Secret { key },
+                                field,
                             });
                         }
                         i = end;
@@ -300,14 +476,14 @@ fn json_tokens(text: &str) -> Option<Vec<Tok>> {
                     return None;
                 }
                 let end = string_end(b, i)?;
-                let Some(Frame::Obj { secret }) = stack.last_mut() else {
+                let Some(Frame::Obj { parent, field, .. }) = stack.last_mut() else {
                     return None;
                 };
-                *secret = is_credential_key(&decode(&text[i..end]).0).then_some((i, end));
+                *field = parent.member(&decode(&text[i..end]).0, (i, end));
                 toks.push(Tok {
                     start: i,
                     end,
-                    role: Role::Str,
+                    field: Field::PLAIN,
                 });
                 i = end;
                 want = Want::Colon;
@@ -324,7 +500,16 @@ fn json_tokens(text: &str) -> Option<Vec<Tok>> {
                     (Some(Frame::Obj { .. }), b',') => want = Want::Key,
                     (Some(Frame::Arr { .. }), b',') => want = Want::Value,
                     (Some(Frame::Obj { .. }), b'}') | (Some(Frame::Arr { .. }), b']') => {
-                        stack.pop();
+                        // JSON members can arrive in either order. Resolve once at
+                        // object close, without searching adjacent or nested objects.
+                        if let Some(Frame::Obj {
+                            env_name: Some((a, b)),
+                            env_value: Some(v),
+                            ..
+                        }) = stack.pop()
+                        {
+                            toks[v].field = Field::env_key(&decode(&text[a..b]).0, (a, b));
+                        }
                     }
                     _ => return None,
                 }

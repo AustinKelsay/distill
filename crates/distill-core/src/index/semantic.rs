@@ -42,8 +42,8 @@ use crate::tick::Deadline;
 use crate::util::{count, write_atomic};
 
 /// The version of the file's format and of what is embedded. A file of another version is
-/// rebuilt.
-pub const SEMANTIC_INDEX_VERSION: u32 = 1;
+/// rebuilt. 2: discard vectors made before contextual credential masking.
+pub const SEMANTIC_INDEX_VERSION: u32 = 2;
 
 const MAGIC: &[u8] = b"distill-vectors\n";
 

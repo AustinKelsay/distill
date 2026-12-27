@@ -1640,8 +1640,9 @@ mod tests {
 {"type":"assistant","timestamp":"2026-11-10T10:00:05Z","message":{"role":"assistant","model":"m","content":[{"type":"tool_use","id":"t1","name":"Bash","input":INPUT}]}}
 {"type":"user","timestamp":"2026-11-10T10:00:09Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"moved"}]}}
 "#
-        .replace("SAID", &said)
-        .replace("INPUT", &input.to_string());
+        // Insert the message last so its literal $INPUT_TOKEN stays intact.
+        .replace("INPUT", &input.to_string())
+        .replacen("SAID", &said, 1);
         let mut a = Archive::open(&home).unwrap();
         a.put(
             Harness::ClaudeCode,
@@ -1846,6 +1847,220 @@ mod tests {
         assert_eq!(placeholders(&t).len(), 4, "{t}");
         // What the owner wrote around the secrets stays.
         assert!(t.contains("moved") && t.contains("please"), "{t}");
+    }
+
+    #[test]
+    fn contextual_credentials_share_a_placeholder_without_hiding_the_rest_of_the_request() {
+        let value = ["p9V_", "87tW", "1nKx"].concat();
+        let input = serde_json::json!({
+            "args": ["curl", "-u", format!("reader:{value}")],
+            "headers": {"Cookie": format!("lang=en; session={value}; theme=dark")},
+            "url": format!("https://files.invalid/report?sig={value}&part=2")
+        });
+        let (_d, home) = home_with(
+            &format!("postgresql://report:{value}@db.invalid/app"),
+            &input,
+        );
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        assert!(!t.contains(&value));
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 4);
+        let ph = &labels[0];
+        assert!(labels.iter().all(|label| label == ph));
+        assert!(t.contains(&format!("postgresql://report:{ph}@db.invalid/app")));
+        assert!(t.contains(&format!("reader:{ph}")));
+        assert!(t.contains(&format!("lang=en; session={ph}; theme=dark")));
+        assert!(t.contains(&format!("report?sig={ph}&part=2")));
+    }
+
+    #[test]
+    fn model_reads_keep_the_sentence_and_unrelated_numbers_around_credentials() {
+        let password = ["Tea", "#9"].concat();
+        let otp = 580_000 + 376;
+        let (_d, home) = home_with(
+            &format!("The password is {password}. Retry after lunch."),
+            &serde_json::json!({"otp": otp, "status": 403, "code": 279124}),
+        );
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        assert!(!t.contains(&password) && !t.contains(&otp.to_string()));
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 2);
+        assert!(t.contains(&format!(
+            "The password is {}. Retry after lunch.",
+            labels[0]
+        )));
+        assert!(t.contains(&format!(r#""otp":"{}""#, labels[1])));
+        assert!(t.contains(r#""status":403"#) && t.contains(r#""code":279124"#));
+    }
+
+    #[test]
+    fn model_reads_keep_flag_references_and_hide_letters_only_in_key_fields() {
+        let key = ["PaQeYdLQ", "kGmbRfwJ", "mSKRle"].concat();
+        let input = serde_json::json!({
+            "personalAccessToken":key,
+            "tokens":["words",key,"HTTPClientAPIKeyManager"]
+        });
+        let message = format!("Try --access-token $INPUT_TOKEN.\nX-Access-Key: {key}");
+        let (_d, home) = home_with(&message, &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        assert!(!t.contains(&key));
+        assert!(t.contains("--access-token $INPUT_TOKEN.") && t.contains("X-Access-Key: "));
+        assert!(t.contains("words") && t.contains("HTTPClientAPIKeyManager"));
+        assert_eq!(placeholders(&t).len(), 3);
+    }
+
+    #[test]
+    fn model_reads_keep_url_hosts_and_key_delimiters() {
+        let password = ["Juniper", "#53", "Larch"].concat();
+        let key = ["tZxAdEVu", "BrnKmqsP", "XfiTGJf"].concat();
+        let reset = ["tbMbHcUw", "qYXmJoxD", "BgpGgNp"].concat();
+        let message = format!(
+            "Here is the API key: '{key}'. Visit https://site.invalid/reset?code={reset}&lang=en"
+        );
+        let input = serde_json::json!({
+            "connection":format!("https://viewer:{password}@app.invalid:8080/docs#start"),
+            "help":"https://app.invalid:8080#support@docs.invalid"
+        });
+        let (_d, home) = home_with(&message, &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 3);
+        assert!(!t.contains(&password) && !t.contains(&key) && !t.contains(&reset));
+        assert!(t.contains(&format!(
+            "Here is the API key: '{}'. Visit https://site.invalid/reset?code={}&lang=en",
+            labels[0], labels[1]
+        )));
+        assert!(t.contains(&format!(
+            "https://viewer:{}@app.invalid:8080/docs#start",
+            labels[2]
+        )));
+        assert!(t.contains("https://app.invalid:8080#support@docs.invalid"));
+    }
+
+    #[test]
+    fn model_reads_hide_paired_keys_and_login_secrets_but_keep_diagnostics() {
+        let first = ["gh", "p_", &"y8Za".repeat(9)].concat();
+        let second = ["HGt5Yjva", "e2Bf9gh2", "xS4c3u8B"].concat();
+        let session = ["b9126ac8", "ffcd4622", "50cde179"].concat();
+        let trace = ["6f35f80c", "2ceee914", "c525e635"].concat();
+        let code = ["045", "237"].concat();
+        let password = ["Timber", "land", "28"].concat();
+        let phrase = ["glacier finch", " clover elm"].concat();
+        let message = format!(
+            "The password is {password}. Unlock the backup with the passphrase {phrase}. \
+             They sent {code} to my phone to confirm the login. Key one is {first}, and the second is {second}."
+        );
+        let input = serde_json::json!({
+            "output":format!("POST /auth -> {{\"sessionId\":\"{session}\",\"ttl\":900}}"),
+            "telemetry":{"sessionId":trace}
+        });
+        let (_d, home) = home_with(&message, &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        for value in [&first, &second, &session, &code, &password, &phrase] {
+            assert!(!t.contains(value));
+        }
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 6);
+        assert!(t.contains(&format!(
+            "Key one is {}, and the second is {}.",
+            labels[3], labels[4]
+        )));
+        assert!(t.contains("POST /auth") && t.contains("ttl") && t.contains(&trace));
+    }
+
+    #[test]
+    fn model_reads_hide_all_five_values_and_keep_the_surrounding_instructions() {
+        let password = ["North", "46!Tree"].concat();
+        let phrase = ["lemon orbit", " plum reef"].concat();
+        let code = ["042", "938"].concat();
+        let token = ["Z8qC3rt5", "7yN4Pm11", "B95tr2"].concat();
+        let service = ["kt9H2S40", "4G2zm6qR", "9dF76Q"].concat();
+        let input = serde_json::json!({"payload":{
+            "personalAccessToken": token,
+            "note": format!("Credential for service account:\n{service}\nReady")
+        }});
+        let message = format!(
+            "Set the archive password to {password}. The vault phrase I chose was {phrase}. Login requires {code} from the authenticator."
+        );
+        let (_d, home) = home_with(&message, &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        for value in [&password, &phrase, &code, &token, &service] {
+            assert!(!t.contains(value));
+        }
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 5);
+        assert!(t.contains(&format!(
+            "Set the archive password to {}. The vault phrase I chose was {}. Login requires {} from the authenticator.",
+            labels[0], labels[1], labels[2]
+        )));
+        assert!(
+            t.contains("personalAccessToken")
+                && t.contains("Credential for service account:")
+                && t.contains("Ready")
+        );
+    }
+
+    #[test]
+    fn model_reads_keep_auth_schemes_and_environment_names() {
+        let token = ["zeR68F7a", "30U874Ht", "dB6349Qm"].concat();
+        let pin = ["083", "297"].concat();
+        let input = serde_json::json!({
+            "headers":{"Authorization": format!("Bearer {token}")},
+            "env":[{"name":"CI_TOKEN","value":token},{"name":"CI_JOB","value":"docs-3019"}],
+            "login":{"pin":pin}
+        });
+        let (_d, home) = home_with("Check the build.", &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        assert!(!t.contains(&token) && !t.contains(&pin));
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0], labels[1]);
+        assert!(t.contains(&format!("Bearer {}", labels[0])));
+        assert!(t.contains("CI_TOKEN") && t.contains("docs-3019"));
+    }
+
+    #[test]
+    fn model_reads_only_replace_opaque_token_items_and_the_xml_pin_digits() {
+        let first = ["e319d3cb", "076b1c90", "a3b19ecf"].concat();
+        let last = ["a9c383f1", "3ec5a0bd", "d027ff84"].concat();
+        let pin = ["045", "379"].concat();
+        let input = serde_json::json!({"tokens": [first, "hello", 314, last]});
+        let (_d, home) = home_with(&format!("<pin>{pin}</pin><port>8080</port>"), &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        assert!(!t.contains(&pin) && !t.contains(&first) && !t.contains(&last));
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 3);
+        assert_ne!(labels[1], labels[2]);
+        assert!(t.contains(&format!("<pin>{}</pin><port>8080</port>", labels[0])));
+        assert!(t.contains(&format!(
+            r#""tokens":["{}","hello",314,"{}"]"#,
+            labels[1], labels[2]
+        )));
+    }
+
+    #[test]
+    fn model_reads_hide_repeated_passwords_and_preserve_recovery_code_separators() {
+        let pw = ["Blue!", "9Grove"].concat();
+        let first = ["1452-", "9381"].concat();
+        let second = ["3201-", "4873"].concat();
+        let input = serde_json::json!({"note": format!("Recovery codes: {first} and {second}.")});
+        let (_d, home) = home_with(&format!("Use {pw} to sign in. Repeat: {pw}."), &input);
+        let reader = Caller::model(Some("ollama"), Some("small:8b"));
+        let t = text(read(&home, &local(), &reader, "claude-code/s1", Range::default()).unwrap());
+        assert!(!t.contains(&pw) && !t.contains(&first) && !t.contains(&second));
+        let labels = placeholders(&t);
+        assert_eq!(labels.len(), 4);
+        assert_eq!(labels[0], labels[1]);
+        assert!(t.contains(&format!("Use {0} to sign in. Repeat: {0}.", labels[0])));
+        assert!(t.contains(&format!("Recovery codes: {} and {}.", labels[2], labels[3])));
     }
 
     #[test]

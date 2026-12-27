@@ -11,18 +11,39 @@ use regex::Regex;
 /// `_SECRET: `, or `\"GH_TOKEN\":\n  \"` in JSON that sits inside a string. The name may carry
 /// any prefix, since a bare `\b` would stop at the `_`, and may follow an escaped newline
 /// (`\npassword=`), where `\b` finds no boundary after the `n`. `scan_value` finds where the value ends.
-const ASSIGNMENT_HEAD: &str = r#"(?i)(?:\b|\\+[nrtbf])(?P<name>(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|secret|client[_-]?secret|token|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key))\b(?P<nq>\\*["'])?(?:\s|\\+[nrtf])*[:=](?:\s|\\+[nrtf])*(?P<q>\\*["'])?"#;
+pub(super) const ASSIGNMENT_PREFIX: &str = r#"(?i)(?:\b|\\+[nrtbf])(?P<name>(?:[A-Za-z0-9]*[_-]+)*(?:password|passwd|passphrase|x-access-key|secret|(?:client|webhook|signing)[_-]?secret|secret[_-]?(?:access[_-]?)?key|token|personalaccesstoken|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key))\b(?P<nq>\\*["'])?(?:\s|\\+[nrtf])*[:=](?:\s|\\+[nrtf])*"#;
 
 fn assignment_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(ASSIGNMENT_HEAD).expect("valid assignment regex"))
+    RE.get_or_init(|| {
+        Regex::new(&format!(r#"{ASSIGNMENT_PREFIX}(?P<q>\\*["'])?"#))
+            .expect("valid assignment regex")
+    })
+}
+
+/// Only unquoted, colon-separated diagnostic messages. Do not discard
+/// assignments like PASSWORD=disabled or mixed opaque values in an error.
+fn is_diagnostic(prefix: &str, name: &str, value: &str) -> bool {
+    if name.eq_ignore_ascii_case("password") {
+        return prefix.trim_end().ends_with(':') && value.eq_ignore_ascii_case("disabled");
+    }
+    let cue = "unexpected ";
+    name.eq_ignore_ascii_case("token")
+        && prefix
+            .get(prefix.len().saturating_sub(cue.len())..)
+            .is_some_and(|p| p.eq_ignore_ascii_case(cue))
+        && value.bytes().all(|c| c.is_ascii_alphabetic())
 }
 
 /// The value of every secret assignment in `text`, as byte ranges, sorted and with overlapping
 /// ones joined. Every assignment is read, also one inside another's value, and their values are
 /// joined: an assignment inside a quoted value (`password='token=x abc'`) can neither hide the
 /// outer value nor be hidden by it.
-pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
+pub(super) fn assignments(
+    text: &str,
+    delimited_cookie: impl Fn(usize) -> bool,
+    file_operand: bool,
+) -> Vec<Range<usize>> {
     // In valid JSON, every unescaped `"` delimits a string. In other text it may be a
     // character of the value (`DB_PASSWORD='abc"def'`).
     let t = text.trim_start();
@@ -33,6 +54,7 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     // The start of the current line, found incrementally so a long line is read once.
     let (mut line_start, mut seen) = (0, 0);
+    let mut outer_quote = None;
     // The current line's leading run of indent, measured once per line.
     let mut indent_of: Option<(usize, usize)> = None;
     // Scanning normally reads each byte a few times. Only adversarial text (thousands of
@@ -50,6 +72,37 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
         let next_c = assignment_head().captures_at(text, name_end);
         if let Some(nl) = text[seen..head_start].rfind('\n') {
             line_start = seen + nl + 1;
+            outer_quote = None;
+        }
+        // Skip complete shell assignments and option values in the prefix. In
+        // NOTE=abc" x "def, neither quote encloses the next assignment.
+        static PREFIX: OnceLock<Regex> = OnceLock::new();
+        let prefix = PREFIX.get_or_init(|| {
+            let word = super::context::shell_word(false);
+            Regex::new(&format!(r#"(?:[\w-]+=|--?[\w-]+[ \t]+){word}|["']"#))
+                .expect("valid prefix regex")
+        });
+        let start = seen.max(line_start);
+        for mark in prefix
+            .find_iter(&text[start..head_start])
+            .filter(|m| m.len() == 1)
+        {
+            let at = start + mark.start();
+            let q = text.as_bytes()[at];
+            let before = &text[line_start..at];
+            if outer_quote == Some(q) {
+                // Backslashes are literal inside single-quoted shell words.
+                if q == b'\'' || before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
+                    outer_quote = None;
+                }
+            } else if outer_quote.is_none()
+                && !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '`' | '\\'))
+                && text[at + 1..].starts_with(|c: char| {
+                    c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.' | '~')
+                })
+            {
+                outer_quote = Some(q);
+            }
         }
         seen = head_start;
         // A YAML sequence entry's `- ` counts as indent: its fields line up after it.
@@ -69,13 +122,21 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
         let ctx = Context {
             json_text,
             json_key: nq.is_some_and(|q| q.ends_with('"')),
+            outer_quote,
             key_indent: indent.min(head_start - line_start),
         };
         if memo.work > budget {
             ranges.push((head_end, text.len()));
             break;
         }
-        if !super::weak::is_identifier_name(name.as_str())
+        // A recognized cookie already has its exact value boundary. Do not
+        // let the bare-word scanner absorb the following cookie or attribute.
+        let prefix = &text[..head_start];
+        let path_flag =
+            file_operand && (prefix == "--" || prefix.ends_with("/--") || prefix.ends_with(r"\--"));
+        if !path_flag
+            && (quote.is_some() || !delimited_cookie(head_end))
+            && !super::weak::is_identifier_name(name.as_str())
             && let Some((s, e)) = scan_value(text, head_end, quote, &ctx, &mut memo)
             && s <= e
             && e <= text.len()
@@ -84,6 +145,12 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
             // The gate reads the value again, also when it came from the memo (a YAML block or
             // an unclosed quote shared by many candidates), so that read counts too.
             && { memo.work += e - s; true }
+            && !(quote.is_none() && text[name_end..].starts_with(':')
+                && is_diagnostic(&text[line_start..head_start], name.as_str(), &text[s..e]))
+            // The --flag=value spelling also reaches the assignment scanner.
+            && !(text[..head_start].ends_with("--")
+                && (quote.is_none() || text[s..e].starts_with('"'))
+                && super::weak::flag_reference_with_period(&text[s..e]))
             // Only an unquoted value after a quoted JSON key can be a JSON number.
             && super::weak::can_be_bare_secret(
                 name.as_str(),
@@ -92,7 +159,20 @@ pub(super) fn assignments(text: &str) -> Vec<Range<usize>> {
             )
             && !placeholders.iter().any(|p| p.start <= s && e <= p.end)
         {
-            ranges.push((s, e));
+            // An inline Markdown span can close immediately after the quoted
+            // value. Keep both delimiters when the backticks enclose the assignment.
+            if text[..head_start].ends_with('`')
+                && let Some(q) = quote
+                && q.len() == 1
+                && text[s..e].starts_with(q)
+                && text[s..e]
+                    .strip_suffix('`')
+                    .is_some_and(|v| v.ends_with(q) && v.len() > 2)
+            {
+                ranges.push((s + 1, e - 2));
+            } else {
+                ranges.push((s, e));
+            }
         }
         cur = next_c;
     }
@@ -190,6 +270,8 @@ struct Context {
     json_text: bool,
     /// The name was a quoted JSON key, so a bare value is a JSON number, literal or container.
     json_key: bool,
+    /// The quote around a whole assignment in prose, as in `say "password=…"`.
+    outer_quote: Option<u8>,
     /// Indent of the line the name is on; a YAML block's lines are indented more.
     key_indent: usize,
 }
@@ -244,7 +326,9 @@ fn scan_value(
                                 // The whole word goes, opening quote included, so no quote is
                                 // left unmatched.
                                 let end = memo.word_end(b, close + 1, ctx);
-                                return Some((at - q.len(), char_end(text, end)));
+                                if end > close + 1 {
+                                    return Some((at - q.len(), char_end(text, end)));
+                                }
                             }
                             return Some((at, close));
                         }
@@ -386,7 +470,11 @@ fn bare_end(b: &[u8], ctx: &Context) -> usize {
             b' ' | b'\t' | b'\n' | b'\r' => break,
             // A quoted piece of the same shell word (`abc"def"`): through its closing quote, if
             // that is on this line.
-            q @ (b'"' | b'\'') if continues_word(b.get(i + 1).copied(), ctx) => {
+            q @ (b'"' | b'\'') if !ctx.json_text && !ctx.json_key => {
+                let continues = continues_word(b.get(i + 1).copied(), ctx);
+                if !continues && ctx.outer_quote == Some(q) {
+                    break;
+                }
                 // In double quotes a backslash escapes the next character (`"a\"b"`); in
                 // single quotes it does not. An escaped `\n` ends the line, as in text that is
                 // itself escaped, so the piece never runs on across lines.
@@ -401,7 +489,9 @@ fn bare_end(b: &[u8], ctx: &Context) -> usize {
                     }
                 };
                 match close {
+                    // A complete quoted fragment can start with whitespace.
                     Some(j) => i = j + 1,
+                    None if !continues => break,
                     // Never closed on this line (the text was cut): the piece is still part of
                     // the value, up to where the line ends.
                     None => {

@@ -12,11 +12,11 @@ use regex::Regex;
 
 use super::Kind;
 
-/// Shorter values are rarely secrets (`csrf_token=short`, `max_token=4096`, a `pass` counter).
+/// Most shorter values are not secrets (`csrf_token=short`, `max_token=4096`, a `pass` counter).
 pub(super) const MIN_SECRET_CHARS: usize = 8;
 
 /// Under a token name, an id-shaped value shorter than this is an id, not a token.
-const MIN_ID_SHAPED_TOKEN_CHARS: usize = 16;
+pub(super) const MIN_ID_SHAPED_TOKEN_CHARS: usize = 16;
 
 /// Placeholders are short; longer values are not checked for placeholder words, which keeps the
 /// check cheap however many candidates share one long value.
@@ -84,10 +84,62 @@ pub(super) fn can_be_bare_secret(name: &str, value: &str, json_key: bool) -> boo
     gate(name, value, number)
 }
 
+/// The HTTP scheme is public. Validate and fingerprint the same argument.
+pub(super) fn auth_argument(value: &str) -> Option<&str> {
+    let (scheme, arg) = value.split_once(char::is_whitespace)?;
+    (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        .then_some(arg.trim_start())
+}
+
 /// [`can_be_secret`] for a value under a JSON credential key, which also refuses prose and a
 /// shell command (C1 and C4, issue #120).
 pub(super) fn can_be_field_secret(name: &str, value: &str) -> bool {
-    can_be_secret(name, value) && !is_prose(value) && !is_bang_command(value)
+    // Tokenizers also store words, punctuation and IDs in "tokens" arrays.
+    // Require a long, opaque string here, then apply the usual stand-in checks.
+    if name.eq_ignore_ascii_case("tokens")
+        && !(value.len() >= MIN_ID_SHAPED_TOKEN_CHARS
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_+/.=".contains(&b))
+            && (opaque_key(value) || letter_key(value)))
+    {
+        return false;
+    }
+    // The authorization scheme is not part of a reference such as
+    // "Bearer ${API_TOKEN}". Inspect the argument before judging the field.
+    if name.eq_ignore_ascii_case("authorization") {
+        if value.eq_ignore_ascii_case("optional") || value.eq_ignore_ascii_case("required") {
+            return false;
+        }
+        if let Some(arg) = auth_argument(value)
+            && (simple_reference(arg.trim()) || is_placeholder_wrapper(arg.trim()))
+        {
+            return false;
+        }
+    }
+    if name.eq_ignore_ascii_case("credential")
+        && value.strip_suffix("-profile").is_some_and(|prefix| {
+            prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("passphrase") && word_phrase(value) && phrase_description(value) {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("secret")
+        && matches!(
+            value.to_ascii_lowercase().as_str(),
+            "not configured" | "not available" | "access denied" | "permission denied"
+        )
+    {
+        return false;
+    }
+    can_be_secret(name, value)
+        && !is_bang_command(value)
+        && (!is_prose(value) || (name.eq_ignore_ascii_case("passphrase") && word_phrase(value)))
 }
 
 /// C4: an editor's `!command args`, which reads the value from elsewhere: `!`, a lowercase
@@ -99,9 +151,140 @@ fn is_bang_command(value: &str) -> bool {
     })
 }
 
+/// Ordinary descriptions like "case-sensitive", "SHA-256" and "12-character"
+/// lack this combination. Do not count hyphens, underscores or sentence periods.
+pub(super) fn mixed_password(value: &str) -> bool {
+    value.chars().any(char::is_alphabetic)
+        && value.bytes().any(|c| c.is_ascii_digit())
+        && value.contains(['!', '@', '#', '$', '%', '^', '&', '*', '+', '?', '~'])
+}
+
+/// A key should have a mixed run, not just a number somewhere in a
+/// description such as "base64-encoded" or "128-bits".
+pub(super) fn opaque_key(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            part.len() >= MIN_SECRET_CHARS
+                && part.bytes().any(|b| b.is_ascii_digit())
+                && part.bytes().any(|b| b.is_ascii_alphabetic())
+        })
+}
+
+/// Only under a key or token label or in an authentication link. A random
+/// string can alternate case often or have fewer, longer runs of capitals.
+/// Require a mix of both cases and avoid ordinary camelCase and API names.
+pub(super) fn letter_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 || !bytes.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let upper = bytes.iter().filter(|b| b.is_ascii_uppercase()).count();
+    if upper.min(bytes.len() - upper) < bytes.len().div_ceil(7).max(4) {
+        return false;
+    }
+    let mut case_runs = 0;
+    let mut pairs = 0;
+    let mut triples = 0;
+    for run in bytes.chunk_by(|a, b| a.is_ascii_uppercase() == b.is_ascii_uppercase()) {
+        case_runs += 1;
+        if run[0].is_ascii_uppercase() {
+            pairs += usize::from(run.len() >= 2);
+            triples += usize::from(run.len() >= 3);
+        }
+    }
+    pairs > 0 && (case_runs >= 7 || pairs >= 3 || triples >= 2) && !program_name(value)
+}
+
+/// Treat an acronym as a word only inside a conventional program name.
+/// A substring such as "API" can also occur by chance in a generated key.
+fn program_name(value: &str) -> bool {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    re(
+        &NAME,
+        concat!(
+            r"^(?:[a-z]+)?(?:[A-Z][a-z]+)*(?:(?:API|HTTP|JSON|XML|URL|SQL|SDK|UUID|ID|OAuth)",
+            r"(?:[A-Z][a-z]+)+)+$"
+        ),
+    )
+    .is_match(value)
+}
+
+pub(super) fn long_key(value: &str) -> bool {
+    value.len() >= 32 && !program_name(value)
+}
+
+/// Personal access tokens and service account credentials have a strong
+/// label, but the value can still be a short status or a reference.
+pub(super) fn opaque_token(value: &str) -> bool {
+    value.len() >= MIN_ID_SHAPED_TOKEN_CHARS
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+/.=".contains(&b))
+        && (opaque_key(value) || long_key(value))
+}
+
+/// A quoted passphrase can be a list of words. Require four or more words
+/// to avoid short status messages such as "not configured".
+pub(super) fn word_phrase(value: &str) -> bool {
+    value.split_whitespace().nth(3).is_some()
+        && value
+            .split_whitespace()
+            .all(|w| w.chars().all(char::is_alphabetic))
+}
+
+/// A statement about storage or availability can also be four plain words.
+pub(super) fn phrase_description(value: &str) -> bool {
+    static STATUS: OnceLock<Regex> = OnceLock::new();
+    re(&STATUS, r"(?i)^(?:(?:stored|kept|saved|located) (?:in|on|at|by|with) |not (?:stored|available|set|configured|required) |required (?:by|for) )")
+        .is_match(value)
+}
+
+pub(super) fn code_key(name: &str) -> bool {
+    ["otp", "one_time_code", "verification_code"]
+        .iter()
+        .any(|key| name.eq_ignore_ascii_case(key))
+}
+
+/// Only after an explicit one-time code label. Keep leading zeros and reject
+/// counts like "OTP: 6 digits" and runs of placeholder digits.
+pub(super) fn verification_code(value: &str) -> bool {
+    value.len() >= 4
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && !value.bytes().all(|b| b == value.as_bytes()[0])
+}
+
 fn gate(name: &str, value: &str, number: bool) -> bool {
-    // Counted only as far as needed: a value can be the rest of a long text.
-    if value.chars().nth(MIN_SECRET_CHARS - 1).is_none() {
+    if code_key(name) || name.eq_ignore_ascii_case("pin") {
+        return verification_code(value);
+    }
+    // A personal access token field can also be a schema label or status.
+    // Keep this restriction specific to the new camel-case spelling.
+    if name
+        .rsplit(['_', '-'])
+        .next()
+        .is_some_and(|key| key.eq_ignore_ascii_case("personalAccessToken"))
+        && !opaque_token(value)
+        && !letter_key(value)
+    {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("x-access-key") && !opaque_key(value) && !letter_key(value) {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("passphrase")
+        && value.contains(char::is_whitespace)
+        && !word_phrase(value)
+        && !mixed_password(value)
+    {
+        return false;
+    }
+    // A short literal with a letter, digit and symbol is plausible under a
+    // password name. Keep the usual floor for token IDs and other fields.
+    if value.chars().nth(MIN_SECRET_CHARS - 1).is_none()
+        && !((name.eq_ignore_ascii_case("password") || name.eq_ignore_ascii_case("passwd"))
+            && mixed_password(value))
+    {
         return false;
     }
     if is_token_name(name) && is_short_id(value) {
@@ -145,7 +328,14 @@ fn is_stand_in(value: &str) -> bool {
     let example = value
         .match_indices("example")
         .any(|(i, w)| value.as_bytes().get(i + w.len()) != Some(&b'.'));
-    example || STAND_IN_WORDS.iter().any(|w| value.contains(w))
+    example
+        || matches!(
+            value.as_str(),
+            "not_configured" | "not_set" | "required_value" | "replace_me"
+        )
+        || (value.starts_with("replace_with_")
+            && value.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'))
+        || STAND_IN_WORDS.iter().any(|w| value.contains(w))
 }
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
@@ -219,6 +409,26 @@ fn code_span(value: &str) -> Option<&str> {
     rest.find(['`', '\n'])
         .filter(|&i| rest[i..].starts_with('`'))
         .map(|i| &rest[..i])
+}
+
+// Shell default expressions can contain literal credentials.
+fn simple_reference(value: &str) -> bool {
+    !value.contains([':', '-', '=', '+', '?']) && is_env_reference(value)
+}
+
+/// A command example can end in a sentence period. Test just the reference,
+/// never strip a dot from a literal password or a structured argument.
+pub(super) fn flag_reference_with_period(word: &str) -> bool {
+    word.strip_suffix('.').is_some_and(|reference| {
+        let reference = reference.strip_suffix('`').unwrap_or(reference);
+        // Double quotes allow expansion. Only unwrap them after removing
+        // the sentence period, so a period inside the quotes stays literal.
+        let reference = reference
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(reference);
+        simple_reference(reference)
+    })
 }
 
 /// R1: `$NAME`, `${NAME}` or `${NAME:-default}`, the whole value. An unbraced name is all
