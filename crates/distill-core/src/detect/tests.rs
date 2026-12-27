@@ -2866,6 +2866,31 @@ fn adjacent_inline_commands_are_not_flag_values() {
 #[test]
 fn earlier_literal_backticks_do_not_hide_inline_passwords() {
     let value = s(&["Cedar", "9!", "Lawn?7"]);
+    let prefix = "Run printf '%s' prefix'show a ` marker 'suffix first.";
+    let punctuated = format!("!{value}!");
+    let literal = format!("{value}`Quay1");
+    for (line, expected) in [
+        (
+            format!("{prefix} Run `./deploy --user deployer --password` ``{value}``."),
+            &value,
+        ),
+        (
+            format!(
+                "{prefix} Run ``deploy --password`` `{punctuated}`, then check --user in `deploy --help`."
+            ),
+            &punctuated,
+        ),
+        (
+            format!("Show ``` --label`. Run ``deploy --password`` ``{literal}``."),
+            &literal,
+        ),
+    ] {
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[expected]),
+            "{line}"
+        );
+    }
     let line = format!(
         "Run NOTE='show a ` marker --dry-run' deploy, then pass ``deploy --password`` `{value}`."
     );

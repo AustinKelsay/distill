@@ -161,57 +161,92 @@ fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// Pair runs in opening order. A complete code span owns all of its
-/// backticks, including literal runs of different widths.
+/// A command can contain several flags. Only the final word can request
+/// an argument from the next code span.
+fn inline_command(code: &str) -> Option<Context> {
+    if unquote(code, 0..code.len()).start != 0 {
+        return None;
+    }
+    let last = code.split_whitespace().next_back()?;
+    let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
+    code.split_whitespace()
+        .any(|word| {
+            let name = word.split_once('=').map_or(word, |(name, _)| name);
+            !matches!(Context::after(name), Context::Plain)
+        })
+        .then_some(flag)
+}
+
+#[derive(Clone, Copy)]
+struct InlineSpan {
+    end: usize,
+    flag: Option<Context>,
+    // Last delimiter of the adjacent value, or the command's own end.
+    through: usize,
+}
+
+/// Match equal-width runs. A stray backtick cannot close in the middle
+/// of a later command or its adjacent argument. A complete enclosing
+/// span still owns all of its literal backticks.
 fn inline_spans(
     text: &str,
     runs: &mut Vec<Range<usize>>,
     boundaries: &mut Vec<Range<usize>>,
     values: &mut Vec<Range<usize>>,
 ) {
-    // Link each opener to the next run of its width in one pass.
     let mut next = HashMap::new();
-    let mut closes = vec![None; runs.len()];
+    let mut spans: Vec<Option<InlineSpan>> = vec![None; runs.len()];
+    let mut command = None;
     for (i, run) in runs.iter().enumerate().rev() {
-        closes[i] = next.insert(run.len(), i);
+        let Some(end) = next.insert(run.len(), i) else {
+            continue;
+        };
+        if command.is_some_and(|(start, finish)| start <= end && end < finish) {
+            continue;
+        }
+        let code = &text[run.end..runs[end].start];
+        let flag = inline_command(code);
+        let mut through = end;
+        if !matches!(flag, None | Some(Context::Plain))
+            && let Some(Some(value)) = spans.get(end + 1)
+            && value.flag.is_none()
+        {
+            let gap = &text[runs[end].end..runs[end + 1].start];
+            if !gap.is_empty() && gap.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                through = value.end;
+            }
+        }
+        spans[i] = Some(InlineSpan { end, flag, through });
+        // A closing delimiter followed by prose mentioning a flag is
+        // not itself the start of another command. At punctuation,
+        // require the command to fit snugly between its delimiters.
+        let before = &text[..run.start];
+        if flag.is_some()
+            && (before.is_empty()
+                || before.ends_with(char::is_whitespace)
+                || (!before.ends_with(char::is_alphanumeric)
+                    && !code.starts_with(char::is_whitespace)
+                    && !code.ends_with(char::is_whitespace)))
+        {
+            command = Some((i, through));
+        }
     }
-    let mut pending = None;
     let mut at = 0;
     while at < runs.len() {
         let open = &runs[at];
-        let close = closes[at];
+        let span = spans[at];
         at += 1;
-        let Some(end) = close else { continue };
-        let d = &runs[end];
-        let start = open.end;
-        let code = &text[start..d.start];
-        // A stray backtick before an inline word can make its opener
-        // look like a closer. Keep the complete span at the word boundary.
-        if closes[end].is_some()
-            && code.ends_with(char::is_whitespace)
-            && text[d.end..]
-                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '\'' | '"' | '$'))
-        {
+        let Some(InlineSpan { end, flag, through }) = span else {
             continue;
-        }
-        at = end + 1;
-        let arg = unquote(text, start..d.start);
-        if arg.start == start
-            && code.split_whitespace().any(|word| {
-                let flag = word.split_once('=').map_or(word, |(name, _)| name);
-                !matches!(Context::after(flag), Context::Plain)
-            })
-        {
-            boundaries.extend([open.clone(), d.clone()]);
-            let last = code.split_whitespace().next_back().unwrap_or_default();
-            let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
-            pending = (!matches!(flag, Context::Plain)).then_some((flag, d.end));
-        } else if let Some((pending, from)) = pending.take() {
-            let gap = &text[from..open.start];
-            if !gap.is_empty()
-                && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
-                && inline_argument(code, pending)
-                && let Some(r) = pending.argument(&text[arg.clone()])
+        };
+        at = through + 1;
+        let Some(flag) = flag else { continue };
+        boundaries.extend([open.clone(), runs[end].clone()]);
+        if through > end {
+            let range = runs[end + 1].end..runs[through].start;
+            let arg = unquote(text, range.clone());
+            if inline_argument(&text[range], flag)
+                && let Some(r) = flag.argument(&text[arg.clone()])
             {
                 values.push(unquote(text, arg.start + r.start..arg.start + r.end));
             }
