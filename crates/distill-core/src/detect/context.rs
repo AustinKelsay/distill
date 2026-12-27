@@ -359,7 +359,7 @@ fn password_instructions(text: &str, out: &mut Vec<Range<usize>>) {
             r"|(?:contrase[ñn]a(?:[ \t]+(?:del|de(?:[ \t]+la)?)[ \t]+[\w-]+)?",
             r"|clave[ \t]+(?:de[ \t]+acceso|para[ \t]+(?:abrir|desbloquear)(?:[ \t]+(?:el|la))?[ \t]+[\w-]+))",
             r"(?:[ \t]+es[ \t]+|[ \t]*[:=][ \t]*)",
-            r")(?P<word>\S+)",
+            r#")(?P<word>(?:"(?:[^"\\\r\n]|\\[^\r\n])+"|'[^'\r\n]+'|`[^`\r\n]+`|\S)\S*)"#,
         )).expect("valid password instruction regex")
     });
     let purpose = PURPOSE.get_or_init(|| {
@@ -423,12 +423,14 @@ fn login_password(value: &str, web: bool) -> bool {
 /// between two mixed-case words still looks like a generated passphrase.
 fn login_setting(value: &str) -> bool {
     value.contains('@')
-        || (value.contains('+')
-            && !value.split('+').all(|word| {
-                word.starts_with(char::is_alphabetic)
-                    && word.chars().any(char::is_lowercase)
-                    && word.chars().any(char::is_uppercase)
-            }))
+        || value.split_whitespace().any(|part| {
+            part.contains('+')
+                && !part.split('+').all(|word| {
+                    word.starts_with(char::is_alphabetic)
+                        && word.chars().any(char::is_lowercase)
+                        && word.chars().any(char::is_uppercase)
+                })
+        })
 }
 
 /// A length requirement ("12+characters") can also look mixed.

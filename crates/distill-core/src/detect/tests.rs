@@ -1969,10 +1969,14 @@ fn discussions_and_documentation_are_not_password_disclosures() {
 fn password_instructions_require_both_context_and_a_plausible_value() {
     let pw = s(&["Juniper!", "8Sun"]);
     let short = s(&["Q3", "#r"]);
+    let phrase = s(&["Cedar", "9! ", "Quay", "7?"]);
     for (line, expected) in [
         (format!("Use {pw} to sign in."), &pw),
         (format!("Use {pw} to get into your account."), &pw),
         (format!("Type '{pw}' as your password."), &pw),
+        (format!("Type `{phrase}` as your password."), &phrase),
+        (format!(r#"Enter "{phrase}" as the password."#), &phrase),
+        (format!("Set your password to '{phrase}'."), &phrase),
         (
             format!("Enter {short} when prompted for the password."),
             &short,
@@ -2038,6 +2042,8 @@ fn password_instructions_leave_settings_and_examples_readable() {
         "Use @reader45 to log in.",
         "Use build@host42 to sign in.",
         "Use Ctrl+F2 to log in.",
+        "Use `Ctrl+F2 shortcut` to log in.",
+        "Type 'at least 12 characters' as your password.",
         "Use OAuth2+PKCE to authenticate.",
         "For the office Wi-Fi, use WPA2+AES.",
         "For guest WLAN use 5GHz+6GHz.",
