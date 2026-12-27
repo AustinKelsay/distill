@@ -56,64 +56,89 @@ for (const lesson of lessons) {
   }
 }
 
-// Decode the real audio score to mono 8 kHz f32le PCM for genuine audio-reactive waveform bars.
-const scorePath = path.join(videoDir, "score.m4a");
-assert.ok(
-  fs.existsSync(scorePath),
-  "Missing audio track at " + scorePath,
-);
-const PCM_RATE = 8000;
-const pcmBuf = execFileSync(
-  "ffmpeg",
-  [
-    "-v",
-    "error",
-    "-i",
-    scorePath,
-    "-ac",
-    "1",
-    "-ar",
-    String(PCM_RATE),
-    "-f",
-    "f32le",
-    "-",
-  ],
-  { maxBuffer: 32 * 1024 * 1024 },
-);
-const pcm = new Float32Array(
-  pcmBuf.buffer,
-  pcmBuf.byteOffset,
-  Math.floor(pcmBuf.byteLength / 4),
-);
-assert.ok(
-  pcm.length >= PCM_RATE * 107,
-  `Decoded PCM too short (${pcm.length} samples)`,
-);
-
-// Precompute 10ms RMS envelope and global 95th-percentile ceiling for responsive normalization.
-const STEP_MS = 10;
-const STEP_SAMPLES = Math.floor((PCM_RATE * STEP_MS) / 1000);
-const envLen = Math.floor(pcm.length / STEP_SAMPLES);
-const rmsEnv = new Float32Array(envLen);
-for (let i = 0; i < envLen; i++) {
-  let sumSq = 0;
-  const start = i * STEP_SAMPLES;
-  for (let k = 0; k < STEP_SAMPLES; k++) {
-    const v = pcm[start + k];
-    sumSq += v * v;
-  }
-  rmsEnv[i] = Math.sqrt(sumSq / STEP_SAMPLES);
+// Decode the audio score to mono 8 kHz f32le PCM for genuine audio-reactive waveform bars.
+// Static `proof` renders may run on a clean checkout without `score.m4a` using a deterministic
+// preview envelope; `draft` and `master` video renders require an audio score via `SCORE_PATH`
+// or `guides/video/score.m4a` (see `guides/video/production.md`).
+const scorePath = process.env.SCORE_PATH || path.join(videoDir, "score.m4a");
+const hasScore = fs.existsSync(scorePath);
+if (mode !== "proof") {
+  assert.ok(
+    hasScore,
+    `Missing audio track at ${scorePath}. Set SCORE_PATH or generate a 108s score per guides/video/production.md.`,
+  );
 }
-const sortedRms = Float32Array.from(rmsEnv).sort();
-const rmsPeak = Math.max(0.01, sortedRms[Math.floor(sortedRms.length * 0.95)]);
 
-// Verify every 18-second chapter has real audio energy (guards against silent sections).
-for (let ch = 0; ch < 6; ch++) {
-  const from = Math.floor((ch * 18 * 1000) / STEP_MS);
-  const to = Math.min(envLen, Math.floor(((ch + 1) * 18 * 1000) / STEP_MS));
-  let maxCh = 0;
-  for (let i = from; i < to; i++) if (rmsEnv[i] > maxCh) maxCh = rmsEnv[i];
-  assert.ok(maxCh > 0.005, `Chapter ${ch + 1} audio energy is near zero`);
+const STEP_MS = 10;
+let envLen;
+let rmsEnv;
+let rmsPeak;
+
+if (hasScore) {
+  const PCM_RATE = 8000;
+  const pcmBuf = execFileSync(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-i",
+      scorePath,
+      "-ac",
+      "1",
+      "-ar",
+      String(PCM_RATE),
+      "-f",
+      "f32le",
+      "-",
+    ],
+    { maxBuffer: 32 * 1024 * 1024 },
+  );
+  const pcm = new Float32Array(
+    pcmBuf.buffer,
+    pcmBuf.byteOffset,
+    Math.floor(pcmBuf.byteLength / 4),
+  );
+  assert.ok(
+    pcm.length >= PCM_RATE * 107,
+    `Decoded PCM too short (${pcm.length} samples)`,
+  );
+
+  // Precompute 10ms RMS envelope and global 95th-percentile ceiling for responsive normalization.
+  const STEP_SAMPLES = Math.floor((PCM_RATE * STEP_MS) / 1000);
+  envLen = Math.floor(pcm.length / STEP_SAMPLES);
+  rmsEnv = new Float32Array(envLen);
+  for (let i = 0; i < envLen; i++) {
+    let sumSq = 0;
+    const start = i * STEP_SAMPLES;
+    for (let k = 0; k < STEP_SAMPLES; k++) {
+      const v = pcm[start + k];
+      sumSq += v * v;
+    }
+    rmsEnv[i] = Math.sqrt(sumSq / STEP_SAMPLES);
+  }
+  const sortedRms = Float32Array.from(rmsEnv).sort();
+  rmsPeak = Math.max(0.01, sortedRms[Math.floor(sortedRms.length * 0.95)]);
+
+  // Verify every 18-second chapter has real audio energy (guards against silent sections).
+  for (let ch = 0; ch < 6; ch++) {
+    const from = Math.floor((ch * 18 * 1000) / STEP_MS);
+    const to = Math.min(envLen, Math.floor(((ch + 1) * 18 * 1000) / STEP_MS));
+    let maxCh = 0;
+    for (let i = from; i < to; i++) if (rmsEnv[i] > maxCh) maxCh = rmsEnv[i];
+    assert.ok(maxCh > 0.005, `Chapter ${ch + 1} audio energy is near zero`);
+  }
+} else {
+  // Deterministic preview envelope for static `proof` contact sheets when score.m4a is absent.
+  envLen = Math.floor((108 * 1000) / STEP_MS);
+  rmsEnv = new Float32Array(envLen);
+  for (let i = 0; i < envLen; i++) {
+    const t = (i * STEP_MS) / 1000;
+    rmsEnv[i] =
+      0.35 +
+      0.28 * Math.abs(Math.sin(t * 2.1)) +
+      0.18 * Math.abs(Math.cos(t * 5.3));
+  }
+  rmsPeak = 0.8;
 }
 
 function sampleAudioBar(timeSec, barIndex, barCount) {

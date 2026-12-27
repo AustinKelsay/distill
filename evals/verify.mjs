@@ -151,6 +151,11 @@ function checkRun(key, expectedSpec) {
     assert.ok(Number.isFinite(r.ms) && r.ms >= 0);
     const regraded = suite.cases[i].grade({ observed: r.observed });
     assert.equal(r.pass, regraded.pass, `Stored verdict mismatch on ${r.id}`);
+    assert.deepEqual(
+      r.metrics ?? [],
+      regraded.metrics ?? [],
+      `Stored metrics mismatch on ${r.id}`,
+    );
     assert.deepEqual(r.header, header);
     assert.deepEqual(
       r,
@@ -264,7 +269,12 @@ async function run(spec) {
       assert.deepEqual(row.header, header);
       assert.equal(row.id, c.id);
       const regraded = c.grade({ observed: row.observed });
-      assert.equal(row.pass, regraded.pass);
+      assert.equal(row.pass, regraded.pass, `Stored verdict mismatch on ${row.id}`);
+      assert.deepEqual(
+        row.metrics ?? [],
+        regraded.metrics ?? [],
+        `Stored metrics mismatch on ${row.id}`,
+      );
     }
     if (!row?.pass) {
       const home = fs.mkdtempSync(path.join(os.tmpdir(), "distill-eval-"));

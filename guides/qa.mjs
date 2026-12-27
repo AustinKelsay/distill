@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -37,6 +38,7 @@ function scanForPii() {
     "guides/src/site.mjs",
     "guides/fixtures/proof.json",
     "guides/video/shots.md",
+    "guides/video/production.md",
     ...lessons.map((l) => `guides/${l.key}.html`),
   ];
   for (const file of scanTargets) {
@@ -50,14 +52,29 @@ function scanForPii() {
       `Unredacted secret pattern found in ${file}`,
     );
   }
-  // Ensure every step across all 6 chapters uses a distinct image asset (no repeated identical screenshots).
+  // Ensure every step across all 6 chapters uses a distinct image asset by both filename and content hash.
   const stepImages = lessons.flatMap((l) => l.steps.map((s) => s.image));
   assert.equal(
     new Set(stepImages).size,
     stepImages.length,
-    "Repeated identical step image detected across guide chapters",
+    "Repeated identical step image filename detected across guide chapters",
   );
-  console.log(`PASS PII scrub & unique image check (${stepImages.length} distinct crops)`);
+  const seenHashes = new Map();
+  for (const image of stepImages) {
+    const imgPath = path.join("guides/assets", image);
+    assert.ok(fs.existsSync(imgPath), `Missing step image asset: ${imgPath}`);
+    const digest = createHash("sha256")
+      .update(fs.readFileSync(imgPath))
+      .digest("hex");
+    assert.ok(
+      !seenHashes.has(digest),
+      `Duplicate step image content detected: ${image} matches ${seenHashes.get(digest)} (${digest})`,
+    );
+    seenHashes.set(digest, image);
+  }
+  console.log(
+    `PASS PII scrub & unique image check (${stepImages.length} distinct crops by filename and SHA-256)`,
+  );
 }
 
 // 2. Verify rendered 1080p film decode + chapters + zero mid-track silence.

@@ -333,6 +333,22 @@ write(
 );
 
 // Generate Archive rehearsal page (start.html) + START.md from real CLI proof in fixtures/proof.json
+// Wrap every copyable rehearsal command in a self-contained disposable subshell with isolated
+// HOME + DISTILL_HOME so pasting any command can never touch the user's live archive.
+function isolatedRehearsalCommand(ex) {
+  const seedFlag = ex.id === "sweep" ? "" : " --swept";
+  return [
+    "(",
+    "  set -euo pipefail",
+    '  REHEARSAL="$(mktemp -d "${TMPDIR:-/tmp}/distill-rehearsal.XXXXXX")"',
+    "  trap 'rm -rf \"$REHEARSAL\"' EXIT",
+    `  node guides/fixtures/reset.mjs --sandbox "$REHEARSAL"${seedFlag}`,
+    '  export HOME="$REHEARSAL" DISTILL_HOME="$REHEARSAL/archive" PATH="$PWD/target/debug:$PATH"',
+    `  ${ex.command}`,
+    ")",
+  ].join("\n");
+}
+
 const exercises = proof.rehearsal.exercises;
 const exerciseHtml = exercises
   .map(
@@ -342,7 +358,7 @@ const exerciseHtml = exercises
       "<h3>" +
       esc(ex.title) +
       '</h3><div class="command"><pre><code>' +
-      esc(ex.command) +
+      esc(isolatedRehearsalCommand(ex)) +
       '</code></pre><button type="button">Copy command</button></div></div>' +
       '<div class="terminal">' +
       label(ex.tag) +
@@ -373,7 +389,7 @@ write(
       label("Disposable CLI rehearsal   /   Zero live archive risk") +
       "<h1>" +
       esc(practice) +
-      "</h1><p>Rehearse multi-harness sweep, secret redaction, and untrusted caller refusal against a disposable temporary home using the compiled DISTILL binary.</p>" +
+      "</h1><p>Rehearse multi-harness sweep, secret redaction, and untrusted caller refusal inside a disposable temporary HOME and DISTILL_HOME using the compiled DISTILL binary.</p>" +
       '<div class="actions">' +
       anchor("#exercises", "Inspect recorded run  ↓", "solid") +
       anchor("index.html", "← Back to Field guide") +
@@ -402,7 +418,7 @@ const startMd = [
   "",
   "[Back to visual guide](index.html) · [Text edition](README.md) · [Eval report](../evals/report.md)",
   "",
-  "These excerpts were captured directly by `node guides/fixtures/reset.mjs` running the compiled `distill` binary inside a disposable temporary `HOME` and `DISTILL_HOME`.",
+  "These excerpts were captured directly by `node guides/fixtures/reset.mjs` running the compiled `distill` binary inside a disposable temporary `HOME` and `DISTILL_HOME`. Each command block below runs in its own disposable subshell and cleans up automatically.",
   "",
   `${tick}sh`,
   "cargo build --locked -p distill-cli",
@@ -413,7 +429,7 @@ const startMd = [
     `## ${idx + 1}. ${ex.title}`,
     "",
     `${tick}sh`,
-    ex.command,
+    isolatedRehearsalCommand(ex),
     tick,
     "",
     `${tick}text`,

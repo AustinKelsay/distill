@@ -2,7 +2,7 @@
 
 [Back to visual guide](index.html) · [Text edition](README.md) · [Eval report](../evals/report.md)
 
-These excerpts were captured directly by `node guides/fixtures/reset.mjs` running the compiled `distill` binary inside a disposable temporary `HOME` and `DISTILL_HOME`.
+These excerpts were captured directly by `node guides/fixtures/reset.mjs` running the compiled `distill` binary inside a disposable temporary `HOME` and `DISTILL_HOME`. Each command block below runs in its own disposable subshell and cleans up automatically.
 
 ```sh
 cargo build --locked -p distill-cli
@@ -12,7 +12,14 @@ node guides/fixtures/reset.mjs
 ## 1. Sweep two harnesses while excluding /demo/skip
 
 ```sh
-distill --json sweep && distill --json tick
+(
+  set -euo pipefail
+  REHEARSAL="$(mktemp -d "${TMPDIR:-/tmp}/distill-rehearsal.XXXXXX")"
+  trap 'rm -rf "$REHEARSAL"' EXIT
+  node guides/fixtures/reset.mjs --sandbox "$REHEARSAL"
+  export HOME="$REHEARSAL" DISTILL_HOME="$REHEARSAL/archive" PATH="$PWD/target/debug:$PATH"
+  distill --json sweep && distill --json tick
+)
 ```
 
 ```text
@@ -24,19 +31,33 @@ keys: claude-code/tide, codex/map
 ## 2. Detect exposed credentials and replace values on read
 
 ```sh
-distill --json read claude-code/tide --provider local
+(
+  set -euo pipefail
+  REHEARSAL="$(mktemp -d "${TMPDIR:-/tmp}/distill-rehearsal.XXXXXX")"
+  trap 'rm -rf "$REHEARSAL"' EXIT
+  node guides/fixtures/reset.mjs --sandbox "$REHEARSAL" --swept
+  export HOME="$REHEARSAL" DISTILL_HOME="$REHEARSAL/archive" PATH="$PWD/target/debug:$PATH"
+  distill --json read claude-code/tide --provider local
+)
 ```
 
 ```text
-findings: 1 (anthropic_key #158131e6)
+findings: 1 (anthropic_key #e4c3933e)
 search "lantern" -> claude-code/tide (excluded /demo/skip omitted)
-placeholder: [secret: anthropic_key #158131e6] (raw value absent)
+placeholder: [secret: anthropic_key #e4c3933e] (raw value absent)
 ```
 
 ## 3. Refuse an unknown provider and record both decisions
 
 ```sh
-distill --json read claude-code/tide --provider example-invalid
+(
+  set -euo pipefail
+  REHEARSAL="$(mktemp -d "${TMPDIR:-/tmp}/distill-rehearsal.XXXXXX")"
+  trap 'rm -rf "$REHEARSAL"' EXIT
+  node guides/fixtures/reset.mjs --sandbox "$REHEARSAL" --swept
+  export HOME="$REHEARSAL" DISTILL_HOME="$REHEARSAL/archive" PATH="$PWD/target/debug:$PATH"
+  distill --json read claude-code/tide --provider example-invalid
+)
 ```
 
 ```text

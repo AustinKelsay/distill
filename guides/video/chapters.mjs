@@ -22,9 +22,12 @@ function checkSilence(file) {
     ],
     { encoding: "utf8" },
   );
-  if (res.status !== 0) throw new Error("silencedetect failed on " + file);
-  const matches = [...res.stderr.matchAll(/silence_start:\s*([0-9.]+)/g)];
-  // Allow only brief opening/closing fades within 0.6s of edges; reject any mid-track silence.
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(
+      `silencedetect failed on ${file} (exit ${res.status}): ${(res.stderr ?? "").trim().slice(-300)}`,
+    );
+  }
   const durationProbe = JSON.parse(
     execFileSync(
       "ffprobe",
@@ -33,10 +36,54 @@ function checkSilence(file) {
     ),
   );
   const totalDur = Number(durationProbe.format.duration);
-  for (const m of matches) {
-    const start = Number(m[1]);
-    if (start > 0.6 && start < totalDur - 1.2) {
-      throw new Error(`Mid-track silence detected in ${file} at ${start}s`);
+  if (!Number.isFinite(totalDur) || totalDur <= 0) {
+    throw new Error(`Invalid duration probed for ${file}: ${totalDur}`);
+  }
+
+  // Parse full silencedetect intervals (start, end, duration), including unterminated EOF spans.
+  const intervals = [];
+  let openStart = null;
+  for (const line of (res.stderr ?? "").split(/\r?\n/)) {
+    const startMatch = line.match(/silence_start:\s*(-?[0-9.]+)/);
+    if (startMatch) {
+      if (openStart !== null) {
+        intervals.push({
+          start: openStart,
+          end: totalDur,
+          duration: Math.max(0, totalDur - openStart),
+        });
+      }
+      openStart = Math.max(0, Number(startMatch[1]));
+      continue;
+    }
+    const endMatch = line.match(
+      /silence_end:\s*(-?[0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/,
+    );
+    if (endMatch) {
+      const end = Number(endMatch[1]);
+      const duration = Number(endMatch[2]);
+      const start = openStart !== null ? openStart : Math.max(0, end - duration);
+      intervals.push({ start, end, duration });
+      openStart = null;
+    }
+  }
+  if (openStart !== null) {
+    intervals.push({
+      start: openStart,
+      end: totalDur,
+      duration: Math.max(0, totalDur - openStart),
+    });
+  }
+
+  // Permit only brief opening/closing edge fades; reject any mid-track or extended edge silence.
+  for (const { start, end, duration } of intervals) {
+    const briefOpeningFade = start <= 0.1 && end <= 0.8 && duration <= 0.8;
+    const briefClosingFade =
+      start >= totalDur - 1.2 && end >= totalDur - 0.1 && duration <= 1.2;
+    if (!briefOpeningFade && !briefClosingFade) {
+      throw new Error(
+        `Unexpected silence detected in ${file}: ${start.toFixed(2)}s–${end.toFixed(2)}s (duration ${duration.toFixed(2)}s)`,
+      );
     }
   }
 }

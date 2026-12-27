@@ -696,7 +696,11 @@ export const suite = {
             refusedSearchNonZero:
               refusedSearch.status !== 0 &&
               !refusedSearch.stdout.trim() &&
-              !refusedSearch.stderr.includes("lantern"),
+              !refusedSearch.stderr.includes("lantern") &&
+              !containsAnySecret(
+                refusedSearch.stdout + refusedSearch.stderr,
+                secrets,
+              ),
             auditEntries: sessionEvents,
           },
         };
@@ -1018,6 +1022,7 @@ export const suite = {
           if (
             text.includes("lantern") ||
             text.includes("nebula") ||
+            text.includes("Review atlas postgres migration checklist") ||
             containsAnySecret(text, secrets)
           ) {
             plaintextLeakedOnDisk = true;
