@@ -2801,7 +2801,35 @@ fn an_empty_option_in_inline_code_cannot_consume_the_next_command() {
     for option in ["--password", "--password="] {
         let text = format!("Use `{option}` (`--token {token}` also works).");
         assert_eq!(found(&text), hits(Kind::AssignedSecret, &[&token]));
+        let adjacent = format!("Use `{option}` `--token {token}` instead.");
+        assert_eq!(found(&adjacent), hits(Kind::AssignedSecret, &[&token]));
         assert!(found(&format!("Pass `{option}` interactively.")).is_empty());
+    }
+}
+
+#[test]
+fn a_flag_can_take_an_adjacent_inline_literal() {
+    let value = s(&["Cedar", "!9", "Lawn"]);
+    for line in [
+        format!("Run `deploy` with `--password` `{value}`."),
+        format!("Run ``deploy --password`` `'{value}'`."),
+    ] {
+        assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+    }
+    assert!(found("Use `--password` `$INPUT_PASSWORD`.").is_empty());
+}
+
+#[test]
+fn backticks_inside_a_quoted_password_are_literal() {
+    let value = s(&["Cedar", "9! ", "`--token` ", "Quay", "7?"]);
+    for command in [
+        format!("APP_PASSWORD='{value}' deploy --dry-run"),
+        format!("deploy --password \"{value}\" --dry-run"),
+    ] {
+        assert_eq!(found(&command), hits(Kind::AssignedSecret, &[&value]));
+        let input = json!({"command":command});
+        assert_eq!(places(&input)[0].3, value);
+        assert_eq!(detect(&input.to_string())[0].value, value);
     }
 }
 

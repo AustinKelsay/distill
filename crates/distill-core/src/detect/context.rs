@@ -86,33 +86,60 @@ impl Context {
     }
 }
 
-/// An option at the end of inline code cannot take its value from the
-/// surrounding prose or another command. Keep the original byte offsets.
-fn command_sections(text: &str) -> impl Iterator<Item = Range<usize>> {
+/// Split only at inline commands. A trailing flag can take an adjacent
+/// inline literal, but cannot consume prose or the next command.
+fn command_sections(
+    text: &str,
+    values: &mut Vec<Range<usize>>,
+) -> impl Iterator<Item = Range<usize>> + use<> {
     let mut sections = Vec::new();
     let mut from = 0;
     if text.contains('`') && (text.contains("--") || text.contains("-u")) {
+        // Consume quoted shell values as a unit. Backticks inside them are data.
         static DELIMITERS: OnceLock<Regex> = OnceLock::new();
-        let delimiters =
-            DELIMITERS.get_or_init(|| Regex::new(r"`+|[\r\n]").expect("valid delimiter regex"));
+        let delimiters = DELIMITERS.get_or_init(|| {
+            Regex::new(r#"(?s)(?:[=:]|--[\w-]+|-u)[ \t]*(?:"(?:[^"\\]|\\.)*"|'[^']*')|`+|[\r\n]"#)
+                .expect("valid command delimiter regex")
+        });
         let mut opening = None;
+        let mut pending = Context::Plain;
         for d in delimiters.find_iter(text) {
-            if !d.as_str().starts_with('`') {
+            if d.as_str().contains(['\r', '\n']) {
                 opening = None;
-            } else if let Some((start, ticks)) = opening {
-                if ticks == d.len() {
-                    let code = &text[start..d.start()];
-                    if code.split_whitespace().any(|word| {
-                        let flag = word.split_once('=').map_or(word, |(name, _)| name);
-                        !matches!(Context::after(flag), Context::Plain)
-                    }) {
-                        sections.extend([from..start - ticks, start..d.start()]);
-                        from = d.end();
-                    }
-                    opening = None;
-                }
-            } else {
+                continue;
+            }
+            if !d.as_str().starts_with('`') {
+                continue;
+            }
+            let Some((start, ticks)) = opening else {
                 opening = Some((d.end(), d.len()));
+                continue;
+            };
+            if ticks != d.len() {
+                continue;
+            }
+            opening = None;
+            let code = &text[start..d.start()];
+            let arg = unquote(text, start..d.start());
+            if arg.start == start
+                && code.split_whitespace().any(|word| {
+                    let flag = word.split_once('=').map_or(word, |(name, _)| name);
+                    !matches!(Context::after(flag), Context::Plain)
+                })
+            {
+                sections.extend([from..start - ticks, start..d.start()]);
+                from = d.end();
+                let last = code.split_whitespace().next_back().unwrap_or_default();
+                pending = Context::after(last.strip_suffix('=').unwrap_or(last));
+            } else if !matches!(pending, Context::Plain) {
+                let gap = &text[from..start - ticks];
+                if !gap.is_empty()
+                    && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                    && let Some(r) = pending.argument(&text[arg.clone()])
+                {
+                    values.push(unquote(text, arg.start + r.start..arg.start + r.end));
+                }
+                pending = Context::Plain;
             }
         }
     }
@@ -141,7 +168,7 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     out.sort_unstable_by_key(|r| r.start);
     let path = matches!(context, Context::FileOperand);
     let mut assignments = Vec::new();
-    for section in command_sections(text) {
+    for section in command_sections(text, &mut assignments) {
         let part = &text[section.clone()];
         let mut found = super::assign::assignments(
             part,
