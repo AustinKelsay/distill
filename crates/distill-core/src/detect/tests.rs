@@ -1813,6 +1813,8 @@ fn context_survives_json_decoding_and_is_local_to_one_field_or_argument() {
         "--",
         "--password",
         "release-notes.md",
+        "./--password=release-notes.md",
+        "incoming/--password=release-notes.md",
         "--password=release-notes.md"
     ]);
     assert!(places(&paths).is_empty());
@@ -2791,6 +2793,16 @@ fn a_sentence_period_after_a_flag_reference_is_not_part_of_a_token() {
         found(&format!("tool --token '{literal}'")),
         hits(Kind::AssignedSecret, &[&literal])
     );
+}
+
+#[test]
+fn an_empty_option_in_inline_code_cannot_consume_the_next_command() {
+    let token = s(&["7q93Cve", "BR90zH3", "nG7S3rY"]);
+    for option in ["--password", "--password="] {
+        let text = format!("Use `{option}` (`--token {token}` also works).");
+        assert_eq!(found(&text), hits(Kind::AssignedSecret, &[&token]));
+        assert!(found(&format!("Pass `{option}` interactively.")).is_empty());
+    }
 }
 
 #[test]

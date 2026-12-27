@@ -1,7 +1,6 @@
 //! Credentials in command arguments, HTTP headers and explicit statements.
 //! The same context applies to a decoded JSON string and a parsed tool argument.
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -87,36 +86,40 @@ impl Context {
     }
 }
 
-/// Both the assignment and flag scans can match `--flag=value`. Give them
-/// the same word boundary at the end of inline code, keeping byte offsets.
-fn command_text(text: &str) -> Cow<'_, str> {
-    let mut result = Cow::Borrowed(text);
-    if !text.contains('`') || !(text.contains("--") || text.contains("-u")) {
-        return result;
-    }
-    static DELIMITERS: OnceLock<Regex> = OnceLock::new();
-    let delimiters =
-        DELIMITERS.get_or_init(|| Regex::new(r"`+|[\r\n]").expect("valid delimiter regex"));
-    let mut opening = None;
-    for d in delimiters.find_iter(text) {
-        if !d.as_str().starts_with('`') {
-            opening = None;
-        } else if let Some((start, ticks)) = opening {
-            if ticks == d.len() {
-                let code = &text[start..d.start()];
-                if code.split_whitespace().any(|word| {
-                    let flag = word.split_once('=').map_or(word, |(name, _)| name);
-                    !matches!(Context::after(flag), Context::Plain)
-                }) {
-                    result.to_mut().replace_range(d.start()..d.start() + 1, " ");
-                }
+/// An option at the end of inline code cannot take its value from the
+/// surrounding prose or another command. Keep the original byte offsets.
+fn command_sections(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut sections = Vec::new();
+    let mut from = 0;
+    if text.contains('`') && (text.contains("--") || text.contains("-u")) {
+        static DELIMITERS: OnceLock<Regex> = OnceLock::new();
+        let delimiters =
+            DELIMITERS.get_or_init(|| Regex::new(r"`+|[\r\n]").expect("valid delimiter regex"));
+        let mut opening = None;
+        for d in delimiters.find_iter(text) {
+            if !d.as_str().starts_with('`') {
                 opening = None;
+            } else if let Some((start, ticks)) = opening {
+                if ticks == d.len() {
+                    let code = &text[start..d.start()];
+                    if code.split_whitespace().any(|word| {
+                        let flag = word.split_once('=').map_or(word, |(name, _)| name);
+                        !matches!(Context::after(flag), Context::Plain)
+                    }) {
+                        sections.extend([from..start - ticks, start..d.start()]);
+                        from = d.end();
+                    }
+                    opening = None;
+                }
+            } else {
+                opening = Some((d.end(), d.len()));
             }
-        } else {
-            opening = Some((d.end(), d.len()));
         }
     }
-    result
+    sections
+        .into_iter()
+        .chain(std::iter::once(from..text.len()))
+        .filter(|r| !r.is_empty())
 }
 
 pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
@@ -137,8 +140,26 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     // to the header, whereas a shell or config value can contain one.
     out.sort_unstable_by_key(|r| r.start);
     let path = matches!(context, Context::FileOperand);
-    let command = command_text(text);
-    let assignments = super::assign::assignments(&command, &out, path);
+    let mut assignments = Vec::new();
+    for section in command_sections(text) {
+        let part = &text[section.clone()];
+        let mut found = super::assign::assignments(
+            part,
+            |at| {
+                out.binary_search_by_key(&(section.start + at), |r| r.start)
+                    .is_ok_and(|i| text[out[i].end..].starts_with(';'))
+            },
+            path,
+        );
+        if !path && (part.contains("-u") || part.contains("--")) {
+            flags(part, context, &mut found);
+        }
+        assignments.extend(
+            found
+                .into_iter()
+                .map(|r| section.start + r.start..section.start + r.end),
+        );
+    }
     out.retain(|r| weak::can_be_secret("cookie", &text[r.clone()]));
     out.extend(assignments);
     // Skip the more detailed prose rules for ordinary log lines and tool output.
@@ -160,32 +181,32 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     if let Some(range) = context.argument(text) {
         out.push(range);
     }
-    if !path && (text.contains("-u") || text.contains("--")) {
-        static FLAG: OnceLock<Regex> = OnceLock::new();
-        // Read one shell word, including spaces inside quotes. The quotes
-        // can enclose either the whole pair or just its password.
-        let flag = FLAG.get_or_init(|| {
+    out
+}
+
+fn flags(text: &str, context: Context, out: &mut Vec<Range<usize>>) {
+    static FLAG: OnceLock<Regex> = OnceLock::new();
+    // Read one shell word, including spaces inside quotes. The quotes
+    // can enclose either the whole pair or just its password.
+    let flag = FLAG.get_or_init(|| {
             Regex::new(r#"(?:^|[\s`])(--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)(?:[ \t]+|=)((?:[^\s"'|;\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*')+)"#)
                 .expect("valid credential flag regex")
         });
-        let text = command.as_ref();
-        for c in flag.captures_iter(text) {
-            let word = c.get(2).expect("argument");
-            let attached = matches!(context, Context::ArrayItem)
-                && text.starts_with(&c[1])
-                && text.as_bytes().get(c[1].len()) == Some(&b'=')
-                && word.end() == text.len();
-            let range = word.range();
-            if !attached && weak::flag_reference_with_period(&text[range.clone()]) {
-                continue;
-            }
-            let arg = unquote(text, range);
-            if let Some(r) = Context::after(&c[1]).argument(&text[arg.clone()]) {
-                out.push(unquote(text, arg.start + r.start..arg.start + r.end));
-            }
+    for c in flag.captures_iter(text) {
+        let word = c.get(2).expect("argument");
+        let attached = matches!(context, Context::ArrayItem)
+            && text.starts_with(&c[1])
+            && text.as_bytes().get(c[1].len()) == Some(&b'=')
+            && word.end() == text.len();
+        let range = word.range();
+        if !attached && weak::flag_reference_with_period(&text[range.clone()]) {
+            continue;
+        }
+        let arg = unquote(text, range);
+        if let Some(r) = Context::after(&c[1]).argument(&text[arg.clone()]) {
+            out.push(unquote(text, arg.start + r.start..arg.start + r.end));
         }
     }
-    out
 }
 
 fn unquote(text: &str, range: Range<usize>) -> Range<usize> {

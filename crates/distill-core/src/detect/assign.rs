@@ -38,7 +38,7 @@ fn is_diagnostic(prefix: &str, name: &str, value: &str) -> bool {
 /// outer value nor be hidden by it.
 pub(super) fn assignments(
     text: &str,
-    cookies: &[Range<usize>],
+    delimited_cookie: impl Fn(usize) -> bool,
     file_operand: bool,
 ) -> Vec<Range<usize>> {
     // In valid JSON, every unescaped `"` delimits a string. In other text it may be a
@@ -95,12 +95,11 @@ pub(super) fn assignments(
         }
         // A recognized cookie already has its exact value boundary. Do not
         // let the bare-word scanner absorb the following cookie or attribute.
-        let delimited_cookie = quote.is_none()
-            && cookies
-                .binary_search_by_key(&head_end, |r| r.start)
-                .is_ok_and(|i| text[cookies[i].end..].starts_with(';'));
-        if !delimited_cookie
-            && !(file_operand && head_start == 2 && text.starts_with("--"))
+        let prefix = &text[..head_start];
+        let path_flag =
+            file_operand && (prefix == "--" || prefix.ends_with("/--") || prefix.ends_with(r"\--"));
+        if !path_flag
+            && (quote.is_some() || !delimited_cookie(head_end))
             && !super::weak::is_identifier_name(name.as_str())
             && let Some((s, e)) = scan_value(text, head_end, quote, &ctx, &mut memo)
             && s <= e
