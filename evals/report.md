@@ -4,10 +4,10 @@
 
 Every gate executes the compiled `distill` and `distill-mcp` binaries inside an isolated temporary `HOME` and `DISTILL_HOME` with synthetic archives, zero network access, and clean teardown.
 
-## Observed run (`c1c3ad57`)
+## Observed run (`509927ba`)
 
-- **Commit:** `c1c3ad57f130df951c702d2073ed11395b0c1f4d`
-- **Evaluated at:** `2026-12-26T23:56:39.939Z`
+- **Commit:** `509927ba38e795237eefdc8adee4662fd0cdfc65`
+- **Evaluated at:** `2026-12-27T00:33:36.741Z`
 - **Environment:** `darwin/arm64 v26.15.1 distill-evals-v2`
 - **Hard gates:** `6/6` passed (`0` failed)
 - **Adversarial grader calibration:** `24/24` checks passed (`0` false passes, `0` false misses)
@@ -15,12 +15,12 @@ Every gate executes the compiled `distill` and `distill-mcp` binaries inside an 
 
 | Gate | Status | Elapsed | Soft metrics |
 | --- | --- | ---: | --- |
-| `multi-harness-capture` | PASS | 573 ms | — |
-| `secret-detection-and-redaction` | PASS | 285 ms | — |
-| `trust-gating-and-audit-log` | PASS | 218 ms | — |
-| `reveal-and-mcp-contract` | PASS | 547 ms | — |
-| `encrypted-backup-and-restore` | PASS | 581 ms | — |
-| `retrieval-quality` | PASS | 463 ms | `hit_at_1=1`, `recall_at_5=1`, `mrr=1`, `negative_fp_rate=0` |
+| `multi-harness-capture` | PASS | 592 ms | — |
+| `secret-detection-and-redaction` | PASS | 307 ms | — |
+| `trust-gating-and-audit-log` | PASS | 359 ms | — |
+| `reveal-and-mcp-contract` | PASS | 549 ms | — |
+| `encrypted-backup-and-restore` | PASS | 636 ms | — |
+| `retrieval-quality` | PASS | 511 ms | `hit_at_1=1`, `recall_at_5=1`, `mrr=1`, `negative_fp_rate=0` |
 
 ## Hard gates & soft metrics
 
