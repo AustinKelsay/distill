@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "project": "distill",
-  "commit": "509927ba38e795237eefdc8adee4662fd0cdfc65",
-  "builtAt": "2026-12-27T00:33:52Z",
+  "commit": "7ddf34388fd13f2312d2e9da09fb29c4575fb0f1",
+  "builtAt": "2026-12-27T00:46:44.825Z",
   "qaPassed": true,
   "formats": [
     "html",

@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "project": "distill",
-  "commit": "509927ba38e795237eefdc8adee4662fd0cdfc65",
-  "evaluatedAt": "2026-12-27T00:33:36.741Z",
+  "commit": "7ddf34388fd13f2312d2e9da09fb29c4575fb0f1",
+  "evaluatedAt": "2026-12-27T00:46:44.672Z",
   "status": "pass",
   "summary": "Hermetic multi-harness capture, secret redaction, trust gating, audit logging, reveal/MCP contracts, encrypted backup/restore, and retrieval metrics on synthetic archives.",
   "environment": "darwin/arm64 v26.15.1 distill-evals-v2",
@@ -17,15 +17,15 @@
     ],
     [
       "multi_harness_capture_ms",
-      592
+      588
     ],
     [
       "secret_detection_and_redaction_ms",
-      307
+      300
     ],
     [
       "trust_gating_and_audit_log_ms",
-      359
+      222
     ],
     [
       "reveal_and_mcp_contract_ms",
@@ -33,7 +33,7 @@
     ],
     [
       "encrypted_backup_and_restore_ms",
-      636
+      572
     ],
     [
       "hit_at_1",
@@ -53,7 +53,7 @@
     ],
     [
       "retrieval_quality_ms",
-      511
+      471
     ]
   ],
   "reportPath": "evals/report.md"
