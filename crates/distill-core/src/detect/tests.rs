@@ -2868,17 +2868,23 @@ fn earlier_literal_backticks_do_not_hide_inline_passwords() {
     let value = s(&["Cedar", "9!", "Lawn?7"]);
     let prefix = "Run printf '%s' prefix'show a ` marker 'suffix first.";
     let punctuated = format!("!{value}!");
-    let literal = format!("{value}`Quay1");
+    let literal = format!("{value}!`Quay1");
     for (line, expected) in [
         (
             format!("{prefix} Run `./deploy --user deployer --password` ``{value}``."),
             &value,
         ),
         (
-            format!(
-                "{prefix} Run ``deploy --password`` `{punctuated}`, then check --user in `deploy --help`."
-            ),
+            format!("{prefix} Run ``deploy --password`` `{punctuated}`. See --user (`name`)."),
             &punctuated,
+        ),
+        (
+            format!("Run ` deploy --password ` ``{value}``. See --user in `name`."),
+            &value,
+        ),
+        (
+            format!("Run ``deploy --password {literal}``. See --user (`name`)."),
+            &literal,
         ),
         (
             format!("Show ``` --label`. Run ``deploy --password`` ``{literal}``."),

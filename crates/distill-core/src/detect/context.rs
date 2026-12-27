@@ -183,6 +183,9 @@ struct InlineSpan {
     flag: Option<Context>,
     // Last delimiter of the adjacent value, or the command's own end.
     through: usize,
+    // A competing command can prevent this span from opening on its
+    // own, but a preceding flag can still claim it as its argument.
+    argument_only: bool,
 }
 
 /// Match equal-width runs. A stray backtick cannot close in the middle
@@ -196,14 +199,11 @@ fn inline_spans(
 ) {
     let mut next = HashMap::new();
     let mut spans: Vec<Option<InlineSpan>> = vec![None; runs.len()];
-    let mut command = None;
+    let mut command: Option<(usize, usize)> = None;
     for (i, run) in runs.iter().enumerate().rev() {
         let Some(end) = next.insert(run.len(), i) else {
             continue;
         };
-        if command.is_some_and(|(start, finish)| start <= end && end < finish) {
-            continue;
-        }
         let code = &text[run.end..runs[end].start];
         let flag = inline_command(code);
         let mut through = end;
@@ -216,13 +216,39 @@ fn inline_spans(
                 through = value.end;
             }
         }
-        spans[i] = Some(InlineSpan { end, flag, through });
-        // A closing delimiter followed by prose mentioning a flag is
-        // not itself the start of another command. At punctuation,
-        // require the command to fit snugly between its delimiters.
+        // Keep a complete command when its closer doubles as a possible
+        // opener in the following prose. A plain span at that boundary
+        // can only be used as the adjacent value of a preceding flag.
+        let overlap = command.filter(|&(start, finish)| start <= end && end < finish);
+        let argument_only = overlap.is_some_and(|(start, _)| {
+            if flag.is_none()
+                || (start < end && inline_command(&text[run.end..runs[start].start]).is_none())
+            {
+                return true;
+            }
+            if through > end {
+                return false;
+            }
+            let mut direct = Vec::new();
+            flags(code, Context::Plain, &mut direct);
+            direct.is_empty()
+        });
+        spans[i] = Some(InlineSpan {
+            end,
+            flag,
+            through,
+            argument_only,
+        });
+        if argument_only || (overlap.is_some() && through == end) {
+            continue;
+        }
+        // A flag with a separate argument establishes its own boundary.
+        // Otherwise a flag in the prose between two code spans could
+        // turn the first closing delimiter into an opener.
         let before = &text[..run.start];
         if flag.is_some()
-            && (before.is_empty()
+            && (through > end
+                || before.is_empty()
                 || before.ends_with(char::is_whitespace)
                 || (!before.ends_with(char::is_alphanumeric)
                     && !code.starts_with(char::is_whitespace)
@@ -236,14 +262,14 @@ fn inline_spans(
         let open = &runs[at];
         let span = spans[at];
         at += 1;
-        let Some(InlineSpan { end, flag, through }) = span else {
+        let Some(span) = span.filter(|span| !span.argument_only) else {
             continue;
         };
-        at = through + 1;
-        let Some(flag) = flag else { continue };
-        boundaries.extend([open.clone(), runs[end].clone()]);
-        if through > end {
-            let range = runs[end + 1].end..runs[through].start;
+        at = span.through + 1;
+        let Some(flag) = span.flag else { continue };
+        boundaries.extend([open.clone(), runs[span.end].clone()]);
+        if span.through > span.end {
+            let range = runs[span.end + 1].end..runs[span.through].start;
             let arg = unquote(text, range.clone());
             if inline_argument(&text[range], flag)
                 && let Some(r) = flag.argument(&text[arg.clone()])
