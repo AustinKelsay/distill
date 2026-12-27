@@ -112,7 +112,7 @@ pub(super) fn can_be_field_secret(name: &str, value: &str) -> bool {
             return false;
         }
         if let Some(arg) = auth_argument(value)
-            && (is_env_reference(arg.trim()) || is_placeholder_wrapper(arg.trim()))
+            && (simple_reference(arg.trim()) || is_placeholder_wrapper(arg.trim()))
         {
             return false;
         }
@@ -411,6 +411,11 @@ fn code_span(value: &str) -> Option<&str> {
         .map(|i| &rest[..i])
 }
 
+// Shell default expressions can contain literal credentials.
+fn simple_reference(value: &str) -> bool {
+    !value.contains([':', '-', '=', '+', '?']) && is_env_reference(value)
+}
+
 /// A command example can end in a sentence period. Test just the reference,
 /// never strip a dot from a literal password or a structured argument.
 pub(super) fn flag_reference_with_period(word: &str) -> bool {
@@ -422,8 +427,7 @@ pub(super) fn flag_reference_with_period(word: &str) -> bool {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(reference);
-        // A shell default expression can contain a literal credential.
-        !reference.contains([':', '-', '=', '+', '?']) && is_env_reference(reference)
+        simple_reference(reference)
     })
 }
 

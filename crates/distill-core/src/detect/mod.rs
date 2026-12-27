@@ -37,7 +37,7 @@ use context::Context;
 use json::Field;
 
 /// The detector's version. Findings made by another version are out of date.
-pub const DETECTOR_VERSION: u32 = 17;
+pub const DETECTOR_VERSION: u32 = 18;
 
 /// How many levels of JSON inside JSON strings are read token by token; deeper text goes to the
 /// text scanner rather than risk the stack.
@@ -330,15 +330,13 @@ impl Detector {
                     hit: whole(n.to_string()),
                 }),
             (Value::Array(a), _) => {
-                let mut next = Context::Plain;
+                let mut args = context::Arguments::default();
                 for (i, x) in a.iter().enumerate() {
                     path.push(i);
-                    let item = if let Some(arg) = x.as_str() {
-                        let item = field.argument(next);
-                        next = Context::after(arg);
-                        item
+                    let flag = args.advance(x.as_str().unwrap_or_default());
+                    let item = if x.is_string() {
+                        field.argument(flag)
                     } else {
-                        next = Context::Plain;
                         field
                     };
                     self.walk(x, path, item, out);
@@ -479,8 +477,9 @@ impl Detector {
         // Keep the decoded ID for fingerprinting, but mask its full written range.
         let mut sessions = json::auth_sessions(text);
         hits.extend(
-            context::credentials(text, context, sessions.keys().cloned())
+            context::credentials(text, context)
                 .into_iter()
+                .chain(sessions.keys().cloned())
                 .map(|r| (context_rank, Kind::AssignedSecret, r)),
         );
         for i in 0..hits.len() {
@@ -491,6 +490,15 @@ impl Detector {
                 hits.push((context_rank, Kind::AssignedSecret, second));
             }
         }
+        let disclosed = hits
+            .iter()
+            .filter(|(_, kind, _)| kind.class() == Class::Secret)
+            .map(|(_, _, range)| &text[range.clone()]);
+        hits.extend(
+            context::repetitions(text, disclosed)
+                .into_iter()
+                .map(|r| (context_rank, Kind::AssignedSecret, r)),
+        );
         resolve(hits)
             .into_iter()
             .map(|(kind, range)| Hit {

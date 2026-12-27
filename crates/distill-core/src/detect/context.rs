@@ -19,6 +19,36 @@ pub(super) enum Context {
     User,
 }
 
+/// File utilities take literal paths after `--`. Do not disable flag detection
+/// for command wrappers that forward everything after `--` to another tool.
+#[derive(Default)]
+pub(super) enum Arguments {
+    #[default]
+    Start,
+    Files(Context),
+    Paths,
+    Next(Context),
+}
+
+impl Arguments {
+    pub(super) fn advance(&mut self, arg: &str) -> Context {
+        let previous = match self {
+            Self::Next(context) | Self::Files(context) => *context,
+            _ => Context::Plain,
+        };
+        *self = match self {
+            Self::Start if matches!(arg.rsplit('/').next(), Some("cp" | "mv" | "ln" | "rm")) => {
+                Self::Files(Context::Plain)
+            }
+            Self::Files(_) if arg == "--" => Self::Paths,
+            Self::Files(_) => Self::Files(Context::after(arg)),
+            Self::Paths => Self::Paths,
+            _ => Self::Next(Context::after(arg)),
+        };
+        previous
+    }
+}
+
 impl Context {
     pub(super) fn after(flag: &str) -> Self {
         match flag {
@@ -54,11 +84,7 @@ impl Context {
     }
 }
 
-pub(super) fn credentials(
-    text: &str,
-    context: Context,
-    sessions: impl Iterator<Item = Range<usize>>,
-) -> Vec<Range<usize>> {
+pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     if matches!(context, Context::Cookie) {
         cookies(text, 0, &mut out);
@@ -94,7 +120,6 @@ pub(super) fn credentials(
         introduced_api_keys(text, &mut out);
         recovery_codes(text, &mut out);
     }
-    out.extend(sessions);
     if let Some(range) = context.argument(text) {
         out.push(range);
     }
@@ -103,26 +128,39 @@ pub(super) fn credentials(
         // Read one shell word, including spaces inside quotes. The quotes
         // can enclose either the whole pair or just its password.
         let flag = FLAG.get_or_init(|| {
-            Regex::new(r#"(?:^|\s)(--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)(?:[ \t]+|=)((?:[^\s"'|;\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*')+)"#)
+            Regex::new(r#"(?:^|[\s`])(--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)(?:[ \t]+|=)((?:[^\s"'|;\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*')+)"#)
                 .expect("valid credential flag regex")
         });
+        let mut delimiters = text.match_indices(['`', '\n', '\r']).peekable();
+        let mut inline = false;
         for c in flag.captures_iter(text) {
             let word = c.get(2).expect("argument");
             let attached = matches!(context, Context::ArrayItem)
                 && text.starts_with(&c[1])
                 && text.as_bytes().get(c[1].len()) == Some(&b'=')
                 && word.end() == text.len();
-            if !attached && weak::flag_reference_with_period(word.as_str()) {
+            let mut range = word.range();
+            // Keep the closing Markdown delimiter and punctuation outside the argument.
+            while let Some((_, delimiter)) = delimiters.next_if(|(i, _)| *i < range.start) {
+                inline = delimiter == "`" && !inline;
+            }
+            if inline
+                && !attached
+                && let Some(literal) = word
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';'])
+                    .strip_suffix('`')
+            {
+                range.end = range.start + literal.len();
+            }
+            if !attached && weak::flag_reference_with_period(&text[range.clone()]) {
                 continue;
             }
-            let arg = unquote(text, word.range());
+            let arg = unquote(text, range);
             if let Some(r) = Context::after(&c[1]).argument(&text[arg.clone()]) {
                 out.push(unquote(text, arg.start + r.start..arg.start + r.end));
             }
         }
-    }
-    if !out.is_empty() {
-        out.extend(repetitions(text, &out));
     }
     out
 }
@@ -493,10 +531,11 @@ pub(super) fn second_key(text: &str, first: &Range<usize>) -> Option<Range<usize
 
 /// Reuse only distinctive values explicitly disclosed in this string. Scan
 /// once for exact words, without spreading a match to other events or IDs.
-fn repetitions(text: &str, disclosed: &[Range<usize>]) -> Vec<Range<usize>> {
+pub(super) fn repetitions<'a>(
+    text: &str,
+    disclosed: impl Iterator<Item = &'a str>,
+) -> Vec<Range<usize>> {
     let values: std::collections::HashSet<_> = disclosed
-        .iter()
-        .map(|r| &text[r.clone()])
         .filter(|v| {
             v.chars().nth(weak::MIN_SECRET_CHARS - 1).is_some()
                 && (plausible_password(v) || weak::opaque_key(v))

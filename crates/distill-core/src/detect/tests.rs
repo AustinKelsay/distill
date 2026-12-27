@@ -1736,6 +1736,8 @@ fn credentials_in_context_leave_the_surrounding_text_intact() {
         ),
         (format!("redis://:{pw}@[::1]:6379/2"), &pw),
         (format!("sync --password {pw} --dry-run"), &pw),
+        (format!("Use `--password {pw}` here."), &pw),
+        (format!("Run `sync --password {pw}`."), &pw),
         (
             format!("curl -u 'reader:{pw}' https://example.invalid"),
             &pw,
@@ -1802,6 +1804,14 @@ fn context_survives_json_decoding_and_is_local_to_one_field_or_argument() {
     let args = json!(["--password", literal]);
     assert_eq!(places(&args)[0].3, literal);
     assert_eq!(detect(&args.to_string())[0].value, literal);
+
+    // A file operand can look like a flag. A wrapper can also forward real flags.
+    let paths = json!(["cp", "--", "--password", "release-notes.md"]);
+    assert!(places(&paths).is_empty());
+    assert!(found(&paths.to_string()).is_empty());
+    let forwarded = json!(["exec", "--", "tool", "--password", pw]);
+    assert_eq!(places(&forwarded)[0].3, pw);
+    assert_eq!(detect(&forwarded.to_string())[0].value, pw);
 }
 
 #[test]
@@ -2049,6 +2059,8 @@ fn a_repeated_password_is_only_matched_as_a_whole_word_in_the_same_text() {
     let line =
         format!("{pw} again. The password is {pw}. Repeat: '{pw}'. Leave prefix{pw} intact.");
     assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw, &pw, &pw]));
+    let url = format!("postgresql://reader:{pw}@db.invalid/app. Again: {pw}.");
+    assert_eq!(found(&url), hits(Kind::AssignedSecret, &[&pw, &pw]));
     assert_eq!(found(&pw), []);
     let pin = s(&["318", "042"]);
     assert_eq!(
@@ -2288,6 +2300,13 @@ fn auth_schemes_and_escaped_whitespace_are_outside_the_secret() {
         assert_eq!(
             found(&v.to_string()),
             hits(Kind::CredentialField, &[&token])
+        );
+        let fallback = format!("${{AUTH:-{token}}}");
+        let header = json!({"Authorization": format!("{scheme} {fallback}")});
+        assert_eq!(places(&header)[0].3, fallback);
+        assert_eq!(
+            found(&header.to_string()),
+            hits(Kind::CredentialField, &[&fallback])
         );
     }
 }
@@ -2592,6 +2611,7 @@ fn session_ids_are_credentials_only_in_authentication_responses() {
     assert_eq!(detect(&line)[0].value, value);
     for line in [
         format!("INFO POST /auth -> {body}"),
+        format!("INFO POST /auth -> {body} latency_ms=19"),
         format!("POST /login 200 {{\"expires\":60,\"session_id\":\"{value}\"}}\nDone"),
     ] {
         assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));

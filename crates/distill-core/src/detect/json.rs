@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::{Context, Detector, Hit, Kind, weak};
+use super::{Context, Detector, Hit, Kind, context::Arguments, weak};
 
 /// Preserve the HTTP authentication scheme, which is useful when reading a
 /// request. Keep the original field classification and fingerprint the value.
@@ -326,7 +326,8 @@ impl<K: Copy> Field<K> {
 }
 
 /// The strings (and numbers under credential-named keys) of a JSON document, with their byte ranges; `None` unless
-/// the whole text is valid JSON. Iterative, so nesting depth costs no stack.
+/// the whole text is valid JSON. An authentication log may append metadata after the response.
+/// Iterative, so nesting depth costs no stack.
 fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
     // A field applies to the elements of an array but not the members of an object.
     // A command flag only applies to the immediately following string at the same level.
@@ -339,7 +340,7 @@ fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
         },
         Arr {
             field: Field<(usize, usize)>,
-            next: Context,
+            args: Arguments,
         },
     }
     #[derive(PartialEq)]
@@ -355,6 +356,9 @@ fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
     let (mut toks, mut stack) = (Vec::new(), Vec::new());
     let (mut want, mut i) = (Want::Value, 0);
     loop {
+        if matches!(root, Field::AuthResponse) && stack.is_empty() && want == Want::CommaOrEnd {
+            return Some(toks);
+        }
         while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             i += 1;
         }
@@ -371,24 +375,31 @@ fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
                 }
                 let field = match stack.last_mut() {
                     Some(Frame::Obj { field, .. }) => *field,
-                    Some(Frame::Arr { field, next }) => {
-                        let flag = std::mem::take(next);
-                        if c == b'"' {
-                            field.argument(flag)
-                        } else {
-                            *field
+                    Some(Frame::Arr { field, args }) => {
+                        if c != b'"' {
+                            args.advance("");
                         }
+                        *field
                     }
                     None => root,
                 };
                 match c {
                     b'"' => {
                         let end = string_end(b, i)?;
-                        if let Some(Frame::Arr { next, .. }) = stack.last_mut()
-                            && matches!(b[i + 1], b'-' | b'\\')
-                        {
-                            *next = Context::after(&decode(&text[i..end]).0);
-                        }
+                        let field = if let Some(Frame::Arr { args, .. }) = stack.last_mut() {
+                            let arg = &text[i + 1..end - 1];
+                            let flag = if arg.contains('\\')
+                                && (matches!(args, Arguments::Start)
+                                    || arg.starts_with(['-', '\\']))
+                            {
+                                args.advance(&decode(&text[i..end]).0)
+                            } else {
+                                args.advance(arg)
+                            };
+                            field.argument(flag)
+                        } else {
+                            field
+                        };
                         if let Some(Frame::Obj {
                             env_name,
                             env_value,
@@ -422,7 +433,7 @@ fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
                     b'[' => {
                         stack.push(Frame::Arr {
                             field,
-                            next: Context::Plain,
+                            args: Arguments::default(),
                         });
                         i += 1;
                         want = Want::ValueOrEnd;
