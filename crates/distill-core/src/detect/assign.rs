@@ -36,7 +36,11 @@ fn is_diagnostic(prefix: &str, name: &str, value: &str) -> bool {
 /// ones joined. Every assignment is read, also one inside another's value, and their values are
 /// joined: an assignment inside a quoted value (`password='token=x abc'`) can neither hide the
 /// outer value nor be hidden by it.
-pub(super) fn assignments(text: &str, cookies: &[Range<usize>]) -> Vec<Range<usize>> {
+pub(super) fn assignments(
+    text: &str,
+    cookies: &[Range<usize>],
+    file_operand: bool,
+) -> Vec<Range<usize>> {
     // In valid JSON, every unescaped `"` delimits a string. In other text it may be a
     // character of the value (`DB_PASSWORD='abc"def'`).
     let t = text.trim_start();
@@ -96,6 +100,7 @@ pub(super) fn assignments(text: &str, cookies: &[Range<usize>]) -> Vec<Range<usi
                 .binary_search_by_key(&head_end, |r| r.start)
                 .is_ok_and(|i| text[cookies[i].end..].starts_with(';'));
         if !delimited_cookie
+            && !(file_operand && head_start == 2 && text.starts_with("--"))
             && !super::weak::is_identifier_name(name.as_str())
             && let Some((s, e)) = scan_value(text, head_end, quote, &ctx, &mut memo)
             && s <= e

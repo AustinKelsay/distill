@@ -41,7 +41,7 @@ pub(super) fn detect_json(det: &Detector, text: &str, depth: u32) -> Option<Vec<
     // The last credential key decoded, by its token's range: every element of an array under it
     // shares it, so it is decoded once.
     let mut last_key: Option<((usize, usize), String)> = None;
-    for tok in json_tokens(text, Field::PLAIN)? {
+    for tok in json_tokens(text, Field::PLAIN)?.0 {
         let raw = &text[tok.start..tok.end];
         let string = raw.starts_with('"');
         // A value under a credential-named key that cannot be a secret (too short, an id, a
@@ -97,7 +97,7 @@ pub(super) fn detect_personal_json(det: &Detector, text: &str, depth: u32) -> Op
         return None;
     }
     let mut hits = Vec::new();
-    for tok in json_tokens(text, Field::PLAIN)? {
+    for tok in json_tokens(text, Field::PLAIN)?.0 {
         let raw = &text[tok.start..tok.end];
         if !raw.starts_with('"') {
             continue;
@@ -127,23 +127,24 @@ pub(super) fn auth_sessions(text: &str) -> std::collections::HashMap<Range<usize
     let response = RESPONSE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\bPOST[ \t]+/(?:v[0-9]+/)?(?:auth|login|sign-?in)/?[ \t]+",
-            r"(?:->|=>|2[0-9]{2})[ \t]+(\{[^\r\n]*)"
+            r"(?:->|=>|2[0-9]{2})[ \t]+\{"
         ))
         .expect("valid authentication response regex")
     });
-    for c in response.captures_iter(text) {
-        let body = c.get(1).expect("response body");
-        let Some(tokens) = json_tokens(body.as_str(), Field::AuthResponse) else {
+    let mut at = 0;
+    while let Some(header) = response.find_at(text, at) {
+        at = header.end();
+        let start = at - 1;
+        let body = &text[start..];
+        let Some((tokens, len)) = json_tokens(body, Field::AuthResponse) else {
             continue;
         };
+        at = start + len;
         for tok in tokens {
             if matches!(tok.field, Field::SessionId) {
-                let (value, _) = decode(&body.as_str()[tok.start..tok.end]);
+                let (value, _) = decode(&body[tok.start..tok.end]);
                 if weak::opaque_token(&value) && weak::can_be_secret("token", &value) {
-                    out.insert(
-                        body.start() + tok.start + 1..body.start() + tok.end - 1,
-                        value,
-                    );
+                    out.insert(start + tok.start + 1..start + tok.end - 1, value);
                 }
             }
         }
@@ -327,8 +328,9 @@ impl<K: Copy> Field<K> {
 
 /// The strings (and numbers under credential-named keys) of a JSON document, with their byte ranges; `None` unless
 /// the whole text is valid JSON. An authentication log may append metadata after the response.
+/// Return the consumed length so the caller can resume at the next log entry.
 /// Iterative, so nesting depth costs no stack.
-fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
+fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<(Vec<Tok>, usize)> {
     // A field applies to the elements of an array but not the members of an object.
     // A command flag only applies to the immediately following string at the same level.
     enum Frame {
@@ -357,13 +359,16 @@ fn json_tokens(text: &str, root: Field<(usize, usize)>) -> Option<Vec<Tok>> {
     let (mut want, mut i) = (Want::Value, 0);
     loop {
         if matches!(root, Field::AuthResponse) && stack.is_empty() && want == Want::CommaOrEnd {
-            return Some(toks);
+            return Some((toks, i));
         }
         while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            if matches!(root, Field::AuthResponse) && matches!(b[i], b'\n' | b'\r') {
+                return None;
+            }
             i += 1;
         }
         let Some(&c) = b.get(i) else {
-            return (stack.is_empty() && want == Want::CommaOrEnd).then_some(toks);
+            return (stack.is_empty() && want == Want::CommaOrEnd).then_some((toks, i));
         };
         match want {
             Want::Value | Want::ValueOrEnd => {

@@ -1738,6 +1738,8 @@ fn credentials_in_context_leave_the_surrounding_text_intact() {
         (format!("sync --password {pw} --dry-run"), &pw),
         (format!("Use `--password {pw}` here."), &pw),
         (format!("Run `sync --password {pw}`."), &pw),
+        (format!("Retry (`sync --password={pw}`)."), &pw),
+        (format!("Run **``sync --password {pw}``**."), &pw),
         (
             format!("curl -u 'reader:{pw}' https://example.invalid"),
             &pw,
@@ -1806,7 +1808,13 @@ fn context_survives_json_decoding_and_is_local_to_one_field_or_argument() {
     assert_eq!(detect(&args.to_string())[0].value, literal);
 
     // A file operand can look like a flag. A wrapper can also forward real flags.
-    let paths = json!(["cp", "--", "--password", "release-notes.md"]);
+    let paths = json!([
+        "cp",
+        "--",
+        "--password",
+        "release-notes.md",
+        "--password=release-notes.md"
+    ]);
     assert!(places(&paths).is_empty());
     assert!(found(&paths.to_string()).is_empty());
     let forwarded = json!(["exec", "--", "tool", "--password", pw]);
@@ -2061,6 +2069,9 @@ fn a_repeated_password_is_only_matched_as_a_whole_word_in_the_same_text() {
     assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&pw, &pw, &pw]));
     let url = format!("postgresql://reader:{pw}@db.invalid/app. Again: {pw}.");
     assert_eq!(found(&url), hits(Kind::AssignedSecret, &[&pw, &pw]));
+    let dotted = format!("{pw}.");
+    let url = format!("postgresql://reader:{dotted}@db.invalid/app. Again: '{dotted}'.");
+    assert_eq!(found(&url), hits(Kind::AssignedSecret, &[&dotted, &dotted]));
     assert_eq!(found(&pw), []);
     let pin = s(&["318", "042"]);
     assert_eq!(
@@ -2609,6 +2620,11 @@ fn session_ids_are_credentials_only_in_authentication_responses() {
     );
     assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&escaped]));
     assert_eq!(detect(&line)[0].value, value);
+    let pair = format!("{line} latency_ms=19 | POST /login 200 {body} latency_ms=20");
+    assert_eq!(
+        found(&pair),
+        hits(Kind::AssignedSecret, &[&escaped, &value])
+    );
     for line in [
         format!("INFO POST /auth -> {body}"),
         format!("INFO POST /auth -> {body} latency_ms=19"),

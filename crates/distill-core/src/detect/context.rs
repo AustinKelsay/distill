@@ -1,6 +1,7 @@
 //! Credentials in command arguments, HTTP headers and explicit statements.
 //! The same context applies to a decoded JSON string and a parsed tool argument.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -13,6 +14,7 @@ pub(super) enum Context {
     #[default]
     Plain,
     ArrayItem,
+    FileOperand,
     Cookie,
     Password,
     Token,
@@ -34,6 +36,7 @@ impl Arguments {
     pub(super) fn advance(&mut self, arg: &str) -> Context {
         let previous = match self {
             Self::Next(context) | Self::Files(context) => *context,
+            Self::Paths => Context::FileOperand,
             _ => Context::Plain,
         };
         *self = match self {
@@ -84,6 +87,38 @@ impl Context {
     }
 }
 
+/// Both the assignment and flag scans can match `--flag=value`. Give them
+/// the same word boundary at the end of inline code, keeping byte offsets.
+fn command_text(text: &str) -> Cow<'_, str> {
+    let mut result = Cow::Borrowed(text);
+    if !text.contains('`') || !(text.contains("--") || text.contains("-u")) {
+        return result;
+    }
+    static DELIMITERS: OnceLock<Regex> = OnceLock::new();
+    let delimiters =
+        DELIMITERS.get_or_init(|| Regex::new(r"`+|[\r\n]").expect("valid delimiter regex"));
+    let mut opening = None;
+    for d in delimiters.find_iter(text) {
+        if !d.as_str().starts_with('`') {
+            opening = None;
+        } else if let Some((start, ticks)) = opening {
+            if ticks == d.len() {
+                let code = &text[start..d.start()];
+                if code.split_whitespace().any(|word| {
+                    let flag = word.split_once('=').map_or(word, |(name, _)| name);
+                    !matches!(Context::after(flag), Context::Plain)
+                }) {
+                    result.to_mut().replace_range(d.start()..d.start() + 1, " ");
+                }
+                opening = None;
+            }
+        } else {
+            opening = Some((d.end(), d.len()));
+        }
+    }
+    result
+}
+
 pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     if matches!(context, Context::Cookie) {
@@ -101,7 +136,9 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     // An auth_token cookie is also an assignment. Its semicolon belongs
     // to the header, whereas a shell or config value can contain one.
     out.sort_unstable_by_key(|r| r.start);
-    let assignments = super::assign::assignments(text, &out);
+    let path = matches!(context, Context::FileOperand);
+    let command = command_text(text);
+    let assignments = super::assign::assignments(&command, &out, path);
     out.retain(|r| weak::can_be_secret("cookie", &text[r.clone()]));
     out.extend(assignments);
     // Skip the more detailed prose rules for ordinary log lines and tool output.
@@ -123,7 +160,7 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
     if let Some(range) = context.argument(text) {
         out.push(range);
     }
-    if text.contains("-u") || text.contains("--") {
+    if !path && (text.contains("-u") || text.contains("--")) {
         static FLAG: OnceLock<Regex> = OnceLock::new();
         // Read one shell word, including spaces inside quotes. The quotes
         // can enclose either the whole pair or just its password.
@@ -131,28 +168,14 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
             Regex::new(r#"(?:^|[\s`])(--password|--passwd|--user|-u|--token|--access-token|--auth-token|--api-key|--client-secret)(?:[ \t]+|=)((?:[^\s"'|;\\]|\\[^\r\n]|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*')+)"#)
                 .expect("valid credential flag regex")
         });
-        let mut delimiters = text.match_indices(['`', '\n', '\r']).peekable();
-        let mut inline = false;
+        let text = command.as_ref();
         for c in flag.captures_iter(text) {
             let word = c.get(2).expect("argument");
             let attached = matches!(context, Context::ArrayItem)
                 && text.starts_with(&c[1])
                 && text.as_bytes().get(c[1].len()) == Some(&b'=')
                 && word.end() == text.len();
-            let mut range = word.range();
-            // Keep the closing Markdown delimiter and punctuation outside the argument.
-            while let Some((_, delimiter)) = delimiters.next_if(|(i, _)| *i < range.start) {
-                inline = delimiter == "`" && !inline;
-            }
-            if inline
-                && !attached
-                && let Some(literal) = word
-                    .as_str()
-                    .trim_end_matches(['.', ',', ';'])
-                    .strip_suffix('`')
-            {
-                range.end = range.start + literal.len();
-            }
+            let range = word.range();
             if !attached && weak::flag_reference_with_period(&text[range.clone()]) {
                 continue;
             }
@@ -535,12 +558,21 @@ pub(super) fn repetitions<'a>(
     text: &str,
     disclosed: impl Iterator<Item = &'a str>,
 ) -> Vec<Range<usize>> {
-    let values: std::collections::HashSet<_> = disclosed
-        .filter(|v| {
-            v.chars().nth(weak::MIN_SECRET_CHARS - 1).is_some()
-                && (plausible_password(v) || weak::opaque_key(v))
-        })
-        .collect();
+    use std::collections::{HashMap, HashSet};
+    // Group by the bare word, then match the longest known spelling including
+    // any punctuation that belongs to the password itself.
+    let punctuation = ['.', ',', ';'];
+    let mut values: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for value in disclosed {
+        if value.chars().nth(weak::MIN_SECRET_CHARS - 1).is_some()
+            && (plausible_password(value) || weak::opaque_key(value))
+        {
+            values
+                .entry(value.trim_end_matches(punctuation))
+                .or_default()
+                .insert(value);
+        }
+    }
     if values.is_empty() {
         return Vec::new();
     }
@@ -548,10 +580,15 @@ pub(super) fn repetitions<'a>(
     WORD.get_or_init(|| Regex::new(r#"[^\s"'`]+"#).expect("valid word regex"))
         .find_iter(text)
         .filter_map(|m| {
-            let word = m.as_str().trim_end_matches(['.', ',', ';']);
+            let word = m.as_str();
             values
-                .contains(word)
-                .then_some(m.start()..m.start() + word.len())
+                .get(word.trim_end_matches(punctuation))?
+                .iter()
+                .copied()
+                .filter(|candidate| word.starts_with(*candidate))
+                .map(str::len)
+                .max()
+                .map(|len| m.start()..m.start() + len)
         })
         .collect()
 }
