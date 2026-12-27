@@ -2829,6 +2829,11 @@ fn a_flag_can_take_an_adjacent_inline_literal() {
         let line = format!("Pass `--password` `{phrase}` to deploy.");
         assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&phrase]));
     }
+    let mixed = format!("{value}``Quay7?``Lawn8!");
+    assert_eq!(
+        found(&format!("Use `deploy --password` `{mixed}`.")),
+        hits(Kind::AssignedSecret, &[&mixed])
+    );
     assert!(found("Use `--password` `$INPUT_PASSWORD`.").is_empty());
 }
 

@@ -148,10 +148,60 @@ fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-#[derive(Default)]
-struct Inline {
-    openings: HashMap<usize, usize>,
-    pending: Option<(Context, usize)>,
+/// Pair runs in opening order. Inside a matched span, runs of any
+/// other width are literal. An unmatched opener cannot hide a later pair.
+fn inline_spans(
+    text: &str,
+    runs: &mut Vec<Range<usize>>,
+    boundaries: &mut Vec<Range<usize>>,
+    values: &mut Vec<Range<usize>>,
+) {
+    let last: HashMap<_, _> = runs.iter().map(|r| (r.len(), r.start)).collect();
+    let mut opening: Option<Range<usize>> = None;
+    let mut pending = None;
+    for d in runs.drain(..) {
+        let ticks = d.len();
+        let Some(open) = &opening else {
+            if d.start < last[&ticks] {
+                opening = Some(d);
+            }
+            continue;
+        };
+        if open.len() != ticks {
+            continue;
+        }
+        let start = open.end;
+        opening = None;
+        let code = &text[start..d.start];
+        let arg = unquote(text, start..d.start);
+        if arg.start == start
+            && code.split_whitespace().any(|word| {
+                let flag = word.split_once('=').map_or(word, |(name, _)| name);
+                !matches!(Context::after(flag), Context::Plain)
+            })
+        {
+            boundaries.extend([start - ticks..start, d.clone()]);
+            let last = code.split_whitespace().next_back().unwrap_or_default();
+            let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
+            pending = (!matches!(flag, Context::Plain)).then_some((flag, d.end));
+        } else if let Some((pending, from)) = pending.take() {
+            let gap = &text[from..start - ticks];
+            if !gap.is_empty()
+                && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                && inline_argument(code, pending)
+                && let Some(r) = pending.argument(&text[arg.clone()])
+            {
+                values.push(unquote(text, arg.start + r.start..arg.start + r.end));
+            }
+        } else if d.start < last[&ticks]
+            && code.ends_with(|c: char| !c.is_alphanumeric())
+            && text[d.end..].starts_with(|c: char| !c.is_whitespace())
+        {
+            // A stray backtick in a label can make a later opener
+            // look like a closer. Retry it at a word boundary.
+            opening = Some(d);
+        }
+    }
 }
 
 /// Split only at inline commands. A trailing flag can take an adjacent
@@ -173,64 +223,29 @@ fn command_sections(
             ))
             .expect("valid command delimiter regex")
         });
-        // Each run length pairs only with itself. A stray run in a label
-        // cannot replace an opener or block a command of a different width.
         let mut quotes = inline_quotes(text).peekable();
-        let mut outer = Inline::default();
-        let mut inner = Inline::default();
+        let mut outer = Vec::new();
+        let mut inner = Vec::new();
         for d in delimiters.find_iter(text) {
             if d.as_str().contains(['\r', '\n']) {
-                outer = Inline::default();
-                inner = Inline::default();
+                inline_spans(text, &mut inner, &mut boundaries, values);
+                inline_spans(text, &mut outer, &mut boundaries, values);
                 continue;
             }
             if !d.as_str().starts_with('`') {
                 continue;
             }
             while quotes.next_if(|r| r.end <= d.start()).is_some() {
-                inner = Inline::default();
+                inline_spans(text, &mut inner, &mut boundaries, values);
             }
-            let scope = if quotes.peek().is_some_and(|r| r.start <= d.start()) {
-                &mut inner
+            if quotes.peek().is_some_and(|r| r.start <= d.start()) {
+                inner.push(d.range());
             } else {
-                &mut outer
-            };
-            let ticks = d.len();
-            let Some(start) = scope.openings.remove(&ticks) else {
-                scope.openings.insert(ticks, d.end());
-                continue;
-            };
-            let code = &text[start..d.start()];
-            let arg = unquote(text, start..d.start());
-            if arg.start == start
-                && code.split_whitespace().any(|word| {
-                    let flag = word.split_once('=').map_or(word, |(name, _)| name);
-                    !matches!(Context::after(flag), Context::Plain)
-                })
-            {
-                scope.openings.clear();
-                boundaries.extend([start - ticks..start, d.range()]);
-                let last = code.split_whitespace().next_back().unwrap_or_default();
-                let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
-                scope.pending = (!matches!(flag, Context::Plain)).then_some((flag, d.end()));
-            } else if let Some((pending, from)) = scope.pending.take() {
-                let gap = &text[from..start - ticks];
-                if !gap.is_empty()
-                    && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
-                    && inline_argument(code, pending)
-                    && let Some(r) = pending.argument(&text[arg.clone()])
-                {
-                    scope.openings.clear();
-                    values.push(unquote(text, arg.start + r.start..arg.start + r.end));
-                }
-            } else if code.ends_with(|c: char| !c.is_alphanumeric())
-                && text[d.end()..].starts_with(|c: char| !c.is_whitespace())
-            {
-                // A stray backtick in a label can make a later opener
-                // look like a closer. Retry it at a word boundary.
-                scope.openings.insert(ticks, d.end());
+                outer.push(d.range());
             }
         }
+        inline_spans(text, &mut inner, &mut boundaries, values);
+        inline_spans(text, &mut outer, &mut boundaries, values);
     }
     // An inner pair closes first. Split at the delimiters in source order.
     boundaries.sort_unstable_by_key(|r| r.start);

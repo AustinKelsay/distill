@@ -37,7 +37,7 @@ use context::Context;
 use json::Field;
 
 /// The detector's version. Findings made by another version are out of date.
-pub const DETECTOR_VERSION: u32 = 26;
+pub const DETECTOR_VERSION: u32 = 27;
 
 /// How many levels of JSON inside JSON strings are read token by token; deeper text goes to the
 /// text scanner rather than risk the stack.
