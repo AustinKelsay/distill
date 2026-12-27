@@ -1,14 +1,17 @@
 {
   "schema": 1,
   "project": "distill",
+  "commit": "7ddf34388fd13f2312d2e9da09fb29c4575fb0f1",
+  "builtAt": "2026-12-27T00:46:44.825Z",
+  "qaPassed": true,
   "formats": [
     "html",
-    "md"
+    "md",
+    "pdf",
+    "video"
   ],
+  "guideCount": 6,
   "entry": "guides/index.html",
-  "guideCount": 3,
-  "qaPassed": true,
-  "summary": "You remember the deploy, but the chat is buried. Jump straight to the matching event, check what was hidden and see who read the session.",
-  "commit": "b0347dbb84b6917bc521318d7b0c2203a96cedef",
-  "builtAt": "2026-12-24T21:52:39.694Z"
+  "video": "guides/video/out/distill.mp4",
+  "summary": "Six-chapter offline DISTILL field guide (web, Markdown, 6-page PDF, and 1080p audio-reactive walkthrough film) with 18 unique focused desktop callout crops and a disposable CLI archive rehearsal."
 }

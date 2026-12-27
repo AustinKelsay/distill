@@ -1,0 +1,280 @@
+{
+  "schema": 1,
+  "generator": "guides/fixtures/reset.mjs",
+  "crops": {
+    "step-setup-1.png": {
+      "snapshot": "setup-harnesses",
+      "sourcePath": "crates/distill-app/snapshots/setup-harnesses.png",
+      "roi": [
+        194,
+        86,
+        876,
+        510
+      ],
+      "width": 892,
+      "height": 526,
+      "sha256": "7d05d98fede406238a38a747cfca9981e53325494071ff0d3b24f00320a414a4"
+    },
+    "step-setup-2.png": {
+      "snapshot": "setup-home",
+      "sourcePath": "crates/distill-app/snapshots/setup-home.png",
+      "roi": [
+        194,
+        86,
+        876,
+        520
+      ],
+      "width": 892,
+      "height": 536,
+      "sha256": "30ba3df8b7977eb52704d487aee182895ed756fdf05c8451df4ae2302c64e127"
+    },
+    "step-setup-3.png": {
+      "snapshot": "overview",
+      "sourcePath": "crates/distill-app/snapshots/overview.png",
+      "roi": [
+        194,
+        10,
+        876,
+        200
+      ],
+      "width": 892,
+      "height": 216,
+      "sha256": "4b258f6298b5ff6ac93b51e501e81e4c51c2f6fb5e5e56dbdf5799bc99465279"
+    },
+    "step-search-1.png": {
+      "snapshot": "sessions",
+      "sourcePath": "crates/distill-app/snapshots/sessions.png",
+      "roi": [
+        194,
+        10,
+        876,
+        435
+      ],
+      "width": 892,
+      "height": 451,
+      "sha256": "cc04243b542dd98800b5eda34fdfd0f1e210be402ae44e6cf5b5d22926c64b69"
+    },
+    "step-search-2.png": {
+      "snapshot": "sessions-search",
+      "sourcePath": "crates/distill-app/snapshots/sessions-search.png",
+      "roi": [
+        194,
+        10,
+        876,
+        460
+      ],
+      "width": 892,
+      "height": 476,
+      "sha256": "184a9c68012460afa2ea41f691a2ae5e09f748e5573dff1904561eaf3e486781"
+    },
+    "step-search-3.png": {
+      "snapshot": "sessions-open",
+      "sourcePath": "crates/distill-app/snapshots/sessions-open.png",
+      "roi": [
+        194,
+        0,
+        878,
+        780
+      ],
+      "width": 894,
+      "height": 796,
+      "sha256": "e5fde9bbaf4a0adbb0127f92d1d1c9d318e0ed01439da8099ca2167585084bb2"
+    },
+    "step-findings-1.png": {
+      "snapshot": "findings",
+      "sourcePath": "crates/distill-app/snapshots/findings.png",
+      "roi": [
+        194,
+        10,
+        876,
+        765
+      ],
+      "width": 892,
+      "height": 781,
+      "sha256": "a41b6cf3beccecfee72132648837771daa7ec42e50789db032a346607be06dd6"
+    },
+    "step-findings-2.png": {
+      "snapshot": "findings-search",
+      "sourcePath": "crates/distill-app/snapshots/findings-search.png",
+      "roi": [
+        194,
+        10,
+        876,
+        468
+      ],
+      "width": 892,
+      "height": 484,
+      "sha256": "81db60952d8931b8be6ebc82955ae567b28bbc735c6b2d061ee15318ef368861"
+    },
+    "step-findings-3.png": {
+      "snapshot": "findings-where",
+      "sourcePath": "crates/distill-app/snapshots/findings-where.png",
+      "roi": [
+        194,
+        198,
+        876,
+        550
+      ],
+      "width": 892,
+      "height": 566,
+      "sha256": "63ac034a3eba85a58293627ccdd5d1bb568d5077415bb85543252859a768c9c6"
+    },
+    "step-trust-1.png": {
+      "snapshot": "setup-providers",
+      "sourcePath": "crates/distill-app/snapshots/setup-providers.png",
+      "roi": [
+        406,
+        92,
+        666,
+        610
+      ],
+      "width": 682,
+      "height": 626,
+      "sha256": "2bdd9c7c8ca4c2785e4f26058c749b8ef23871e0dcd9c8a1492692aad86afcfa"
+    },
+    "step-trust-2.png": {
+      "snapshot": "setup-models",
+      "sourcePath": "crates/distill-app/snapshots/setup-models.png",
+      "roi": [
+        406,
+        92,
+        666,
+        520
+      ],
+      "width": 682,
+      "height": 536,
+      "sha256": "aa4497e50453549146e92dca5735f4886110132ecd6e20b4e7f2e0f4e822b5e6"
+    },
+    "step-trust-3.png": {
+      "snapshot": "setup-privacy",
+      "sourcePath": "crates/distill-app/snapshots/setup-privacy.png",
+      "roi": [
+        406,
+        92,
+        666,
+        540
+      ],
+      "width": 682,
+      "height": 556,
+      "sha256": "0bad28a231c503c2625366f5039dff1db9d7b275ed5982db5f27c490b2208d33"
+    },
+    "step-requests-1.png": {
+      "snapshot": "overview",
+      "sourcePath": "crates/distill-app/snapshots/overview.png",
+      "roi": [
+        0,
+        208,
+        1074,
+        224
+      ],
+      "width": 1090,
+      "height": 240,
+      "sha256": "868104016a1ae96dd7bcd3d3275c832f3272bbbab50e23d4af804c04da597778"
+    },
+    "step-requests-2.png": {
+      "snapshot": "reveals",
+      "sourcePath": "crates/distill-app/snapshots/reveals.png",
+      "roi": [
+        194,
+        12,
+        876,
+        244
+      ],
+      "width": 892,
+      "height": 260,
+      "sha256": "91d4c89f0aa302072a55e355ff12d35dd604f650ed5bdb3cefc0f5d3f348f951"
+    },
+    "step-requests-3.png": {
+      "snapshot": "reveals",
+      "sourcePath": "crates/distill-app/snapshots/reveals.png",
+      "roi": [
+        204,
+        248,
+        858,
+        386
+      ],
+      "width": 874,
+      "height": 402,
+      "sha256": "be23cb7c3c97724a5506b2df9f8bf83b728e0695a8b0ddd86a59650bb8b021de"
+    },
+    "step-audit-1.png": {
+      "snapshot": "read-log",
+      "sourcePath": "crates/distill-app/snapshots/read-log.png",
+      "roi": [
+        194,
+        12,
+        876,
+        320
+      ],
+      "width": 892,
+      "height": 336,
+      "sha256": "d4ab413875268cd28f9588e6b5e462a58a8b7dd9e40b2e19ab233636dc6efa90"
+    },
+    "step-audit-2.png": {
+      "snapshot": "read-log",
+      "sourcePath": "crates/distill-app/snapshots/read-log.png",
+      "roi": [
+        194,
+        452,
+        876,
+        206
+      ],
+      "width": 892,
+      "height": 222,
+      "sha256": "79e2b3c879a1c052794f76abcdf1b40dfa64d4dd28ac4a8d21ee17dae05c4f49"
+    },
+    "step-audit-3.png": {
+      "snapshot": "read-log",
+      "sourcePath": "crates/distill-app/snapshots/read-log.png",
+      "roi": [
+        194,
+        650,
+        876,
+        130
+      ],
+      "width": 892,
+      "height": 146,
+      "sha256": "ff30474a620fc330be1282281e134a287b179a108047b344d9b90321578ed2ff"
+    }
+  },
+  "rehearsal": {
+    "exercises": [
+      {
+        "id": "sweep",
+        "tag": "Capture & exclude",
+        "title": "Sweep two harnesses while excluding /demo/skip",
+        "command": "distill --json sweep && distill --json tick",
+        "lines": [
+          "seen: 3  new: 2  excluded: 1  errors: 0",
+          "repeat sweep new: 0 (idempotent)",
+          "keys: claude-code/tide, codex/map"
+        ],
+        "mark": 0
+      },
+      {
+        "id": "redaction",
+        "tag": "Secret redaction",
+        "title": "Detect exposed credentials and replace values on read",
+        "command": "distill --json read claude-code/tide --provider local",
+        "lines": [
+          "findings: 1 (anthropic_key #7abc90c4)",
+          "search \"lantern\" -> claude-code/tide (excluded /demo/skip omitted)",
+          "placeholder: [secret: anthropic_key #7abc90c4] (raw value absent)"
+        ],
+        "mark": 2
+      },
+      {
+        "id": "trust",
+        "tag": "Trust gate & audit log",
+        "title": "Refuse an unknown provider and record both decisions",
+        "command": "distill --json read claude-code/tide --provider local >/dev/null && { distill --json read claude-code/tide --provider example-invalid && exit 1 || true; } && distill --json reads",
+        "lines": [
+          "exit status: 1 (refused; zero stdout leaked)",
+          "stderr: error: refused: Provider \"example-invalid\" is not listed. The owner can add it as a trusted remote provider with `distill providers add example-invalid --trusted`.",
+          "read log: example-invalid -> refused  |  local -> served"
+        ],
+        "mark": 2
+      }
+    ]
+  }
+}

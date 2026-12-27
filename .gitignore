@@ -5,3 +5,10 @@
 
 # Disposable evaluation traces and checkpoints
 /evals/results/
+
+# Guide tooling dependencies and heavy rendered media
+/guides/node_modules/
+/guides/video/out/
+/guides/*.pdf
+/guides/video/*.mp4
+/guides/video/*.m4a

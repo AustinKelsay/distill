@@ -1,0 +1,20 @@
+{
+  "name": "distill-guides",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Build, render, and QA tooling for the DISTILL offline field guide.",
+  "scripts": {
+    "reset": "cd .. && node guides/fixtures/reset.mjs",
+    "build": "cd .. && node guides/src/site.mjs",
+    "video:proof": "cd .. && node guides/video/render.mjs proof",
+    "video:draft": "cd .. && node guides/video/render.mjs draft",
+    "video:master": "cd .. && node guides/video/render.mjs master && node guides/video/chapters.mjs",
+    "qa": "cd .. && node guides/qa.mjs",
+    "qa:print": "cd .. && node guides/qa.mjs --print"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "playwright-core": "1.66.0"
+  }
+}
