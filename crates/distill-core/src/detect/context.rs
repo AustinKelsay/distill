@@ -115,23 +115,43 @@ fn inline_argument(code: &str, pending: Context) -> bool {
             }))
 }
 
-/// Backticks inside a quoted shell fragment belong to the word. Keep
-/// scanning quotations that may themselves contain inline commands.
-fn literal_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+/// Pair backticks in a quotation independently of the containing command.
+/// A label can mention an option or contain an actual example with a value.
+fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     static QUOTES: OnceLock<Regex> = OnceLock::new();
     let quotes = QUOTES.get_or_init(|| {
         // Anchor a quoted value at a word boundary or after an option.
         // An apostrophe in prose must not pair with a later argument.
         Regex::new(&format!(
-            r#"(?:^|[ \t=]|--?[\w-]+(?:[ \t]+|=)[^\s"'`]*)({QUOTED})"#
+            r#"(?:^|[ \t=]|(--?[\w-]+(?:[ \t]+|=)[^\s"'`]*))({QUOTED})"#
         ))
         .expect("valid shell quotes")
     });
-    quotes.captures_iter(text).filter_map(|c| {
-        let m = c.get(1).expect("quoted argument");
-        let word = m.as_str();
-        (word.contains('`') && !word.contains("--") && !word.contains("-u")).then(|| m.range())
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        while let Some(c) = quotes.captures_at(text, from) {
+            let m = c.get(2).expect("quoted argument");
+            let word = m.as_str();
+            from = m.end();
+            if !word.contains('`') {
+                continue;
+            }
+            if c.get(1).is_none() && (word.contains("--") || word.contains("-u")) {
+                // Quoted prose can enclose the entire command. Look inside
+                // it for option values instead of treating it as one value.
+                from = m.start() + 1;
+                continue;
+            }
+            return Some(m.range());
+        }
+        None
     })
+}
+
+#[derive(Default)]
+struct Inline {
+    openings: HashMap<usize, usize>,
+    pending: Option<(Context, usize)>,
 }
 
 /// Split only at inline commands. A trailing flag can take an adjacent
@@ -140,8 +160,7 @@ fn command_sections(
     text: &str,
     values: &mut Vec<Range<usize>>,
 ) -> impl Iterator<Item = Range<usize>> + use<> {
-    let mut sections = Vec::new();
-    let mut from = 0;
+    let mut boundaries = Vec::new();
     if text.contains('`') && (text.contains("--") || text.contains("-u")) {
         // Only credential assignments and flags introduce protected words.
         // A colon in prose does not turn the following quotation into a value.
@@ -156,24 +175,29 @@ fn command_sections(
         });
         // Each run length pairs only with itself. A stray run in a label
         // cannot replace an opener or block a command of a different width.
-        let mut literals = literal_quotes(text).peekable();
-        let mut openings = HashMap::new();
-        let mut pending = Context::Plain;
+        let mut quotes = inline_quotes(text).peekable();
+        let mut outer = Inline::default();
+        let mut inner = Inline::default();
         for d in delimiters.find_iter(text) {
             if d.as_str().contains(['\r', '\n']) {
-                openings.clear();
+                outer = Inline::default();
+                inner = Inline::default();
                 continue;
             }
             if !d.as_str().starts_with('`') {
                 continue;
             }
-            while literals.next_if(|r| r.end <= d.start()).is_some() {}
-            if literals.peek().is_some_and(|r| r.start <= d.start()) {
-                continue;
+            while quotes.next_if(|r| r.end <= d.start()).is_some() {
+                inner = Inline::default();
             }
+            let scope = if quotes.peek().is_some_and(|r| r.start <= d.start()) {
+                &mut inner
+            } else {
+                &mut outer
+            };
             let ticks = d.len();
-            let Some(start) = openings.remove(&ticks) else {
-                openings.insert(ticks, d.end());
+            let Some(start) = scope.openings.remove(&ticks) else {
+                scope.openings.insert(ticks, d.end());
                 continue;
             };
             let code = &text[start..d.start()];
@@ -184,34 +208,41 @@ fn command_sections(
                     !matches!(Context::after(flag), Context::Plain)
                 })
             {
-                openings.clear();
-                sections.extend([from..start - ticks, start..d.start()]);
-                from = d.end();
+                scope.openings.clear();
+                boundaries.extend([start - ticks..start, d.range()]);
                 let last = code.split_whitespace().next_back().unwrap_or_default();
-                pending = Context::after(last.strip_suffix('=').unwrap_or(last));
-            } else if !matches!(pending, Context::Plain) {
+                let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
+                scope.pending = (!matches!(flag, Context::Plain)).then_some((flag, d.end()));
+            } else if let Some((pending, from)) = scope.pending.take() {
                 let gap = &text[from..start - ticks];
                 if !gap.is_empty()
                     && gap.bytes().all(|b| matches!(b, b' ' | b'\t'))
                     && inline_argument(code, pending)
                     && let Some(r) = pending.argument(&text[arg.clone()])
                 {
-                    openings.clear();
+                    scope.openings.clear();
                     values.push(unquote(text, arg.start + r.start..arg.start + r.end));
                 }
-                pending = Context::Plain;
             } else if code.ends_with(|c: char| !c.is_alphanumeric())
                 && text[d.end()..].starts_with(|c: char| !c.is_whitespace())
             {
                 // A stray backtick in a label can make a later opener
                 // look like a closer. Retry it at a word boundary.
-                openings.insert(ticks, d.end());
+                scope.openings.insert(ticks, d.end());
             }
         }
     }
-    sections
+    // An inner pair closes first. Split at the delimiters in source order.
+    boundaries.sort_unstable_by_key(|r| r.start);
+    let mut from = 0;
+    boundaries
         .into_iter()
-        .chain(std::iter::once(from..text.len()))
+        .chain(std::iter::once(text.len()..text.len()))
+        .map(move |r| {
+            let section = from..r.start;
+            from = r.end;
+            section
+        })
         .filter(|r| !r.is_empty())
 }
 

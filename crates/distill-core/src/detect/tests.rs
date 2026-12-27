@@ -2839,6 +2839,7 @@ fn quoting_prose_does_not_hide_inline_commands() {
         format!(r#"The instruction says: "Run `deploy` with `--password` `{value}`.""#),
         format!(r#"The instruction says: "Run (`deploy --password {value}`).""#),
         format!("Here's how: run `deploy --password` `'{value}'` and it's done."),
+        format!("deploy --message 'Use `--password` `{value}`.'"),
     ] {
         assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
     }
@@ -2874,8 +2875,14 @@ fn earlier_literal_backticks_do_not_hide_inline_passwords() {
 #[test]
 fn a_literal_backtick_run_does_not_replace_the_command_delimiter() {
     let value = s(&["Cedar", "9!", "Lawn?7"]);
-    for (ticks, literal) in [("`", "``"), ("``", "`"), ("`", "`")] {
-        let label = format!("--label 'use a {literal} mark'");
+    for (ticks, literal) in [
+        ("`", "use a `` mark"),
+        ("``", "use a ` mark"),
+        ("`", "use a ` mark"),
+        ("``", "show `--password` usage"),
+        ("`", "update ` marker --dry-run"),
+    ] {
+        let label = format!("--label '{literal}'");
         for prefix in [
             format!("Pass {ticks}deploy {label} --password{ticks}"),
             format!("Run deploy {label} with {ticks}--password{ticks}"),
@@ -2889,6 +2896,14 @@ fn a_literal_backtick_run_does_not_replace_the_command_delimiter() {
             assert_eq!(places(&json!({"command":line}))[0].3, value);
         }
     }
+    let example = s(&["Field", "7!", "Quay8?"]);
+    let line = format!(
+        r#"She wrote "Pass ``deploy --label 'use `--password` `{example}`' --password`` `{value}`.""#
+    );
+    assert_eq!(
+        found(&line),
+        hits(Kind::AssignedSecret, &[&example, &value])
+    );
 }
 
 #[test]
@@ -2915,12 +2930,19 @@ fn earlier_quotes_do_not_truncate_a_joined_password() {
 }
 
 #[test]
-fn a_quoted_export_ends_before_the_next_command() {
+fn a_quoted_assignment_ends_before_the_next_command() {
     let value = s(&["Cedar", "9!", "Lawn?7"]);
     for (q, inner) in [('"', "'"), ('\'', "\"")] {
         for v in [value.clone(), format!("{inner}{value}{inner}")] {
-            let line = format!("Run {q}export APP_PASSWORD={v}{q}, then {q}deploy --dry-run{q}.");
-            assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+            for command in ["export", "/usr/bin/env", "./env"] {
+                let line =
+                    format!("Run {q}{command} APP_PASSWORD={v}{q}, then {q}deploy --dry-run{q}.");
+                assert_eq!(
+                    found(&line),
+                    hits(Kind::AssignedSecret, &[&value]),
+                    "{line}"
+                );
+            }
         }
     }
 }

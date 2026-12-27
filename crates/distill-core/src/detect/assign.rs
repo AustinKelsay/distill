@@ -97,8 +97,9 @@ pub(super) fn assignments(
                 }
             } else if outer_quote.is_none()
                 && !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '`' | '\\'))
-                && text[at + 1..]
-                    .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                && text[at + 1..].starts_with(|c: char| {
+                    c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.' | '~')
+                })
             {
                 outer_quote = Some(q);
             }
