@@ -120,23 +120,36 @@ fn inline_argument(code: &str, pending: Context) -> bool {
 fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     static QUOTES: OnceLock<Regex> = OnceLock::new();
     let quotes = QUOTES.get_or_init(|| {
-        // A quote can start a word or follow a bare assignment or option prefix.
-        // An apostrophe in prose must not pair with a later argument.
+        // Shell words can combine bare prefixes with quoted fragments.
         Regex::new(&format!(
-            r#"(?:^|[ \t]|=[^\s"'`]*|(--?[\w-]+(?:[ \t]+|=)[^\s"'`]*))({QUOTED})"#
+            r#"(?:^|[ \t]|((?:=|--?[\w-]+(?:[ \t]+|=))[^\s"'`]*)|(?:^|[ \t])([^\s"'`=]+))({QUOTED})"#
         ))
         .expect("valid shell quotes")
     });
     let mut from = 0;
     std::iter::from_fn(move || {
         while let Some(c) = quotes.captures_at(text, from) {
-            let m = c.get(2).expect("quoted argument");
+            let m = c.get(3).expect("quoted argument");
             let word = m.as_str();
+            // In prose an apostrophe inside a word can otherwise pair
+            // with the opening quote of a later argument.
+            if c.get(2).is_some()
+                && word.starts_with('\'')
+                && word[1..].starts_with(char::is_alphanumeric)
+                && word[..word.len() - 1]
+                    .ends_with(|c: char| c.is_whitespace() || matches!(c, '`' | '='))
+            {
+                from = m.start() + 1;
+                continue;
+            }
             from = m.end();
             if !word.contains('`') {
                 continue;
             }
-            if c.get(1).is_none() && quotes.is_match(&word[1..word.len() - 1]) {
+            if quotes
+                .captures_iter(&word[1..word.len() - 1])
+                .any(|nested| nested.get(1).is_some() && nested[3].contains('`'))
+            {
                 // Quoted prose can enclose the entire command. Look inside
                 // it for option values instead of treating it as one value.
                 from = m.start() + 1;
@@ -148,8 +161,8 @@ fn inline_quotes(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// Pair runs in opening order. Inside a recognized command or argument,
-/// backticks of other widths are literal. Otherwise try the inner runs.
+/// Pair runs in opening order. A complete code span owns all of its
+/// backticks, including literal runs of different widths.
 fn inline_spans(
     text: &str,
     runs: &mut Vec<Range<usize>>,
@@ -172,6 +185,16 @@ fn inline_spans(
         let d = &runs[end];
         let start = open.end;
         let code = &text[start..d.start];
+        // A stray backtick before an inline word can make its opener
+        // look like a closer. Keep the complete span at the word boundary.
+        if closes[end].is_some()
+            && code.ends_with(char::is_whitespace)
+            && text[d.end..]
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '\'' | '"' | '$'))
+        {
+            continue;
+        }
+        at = end + 1;
         let arg = unquote(text, start..d.start);
         if arg.start == start
             && code.split_whitespace().any(|word| {
@@ -180,7 +203,6 @@ fn inline_spans(
             })
         {
             boundaries.extend([open.clone(), d.clone()]);
-            at = end + 1;
             let last = code.split_whitespace().next_back().unwrap_or_default();
             let flag = Context::after(last.strip_suffix('=').unwrap_or(last));
             pending = (!matches!(flag, Context::Plain)).then_some((flag, d.end));
@@ -192,15 +214,7 @@ fn inline_spans(
                 && let Some(r) = pending.argument(&text[arg.clone()])
             {
                 values.push(unquote(text, arg.start + r.start..arg.start + r.end));
-                at = end + 1;
             }
-        } else if at == end
-            && !(code.ends_with(|c: char| !c.is_alphanumeric())
-                && text[d.end..].starts_with(|c: char| !c.is_whitespace()))
-        {
-            // Skip a plain code span unless the closer could itself open
-            // the next word after a stray backtick.
-            at += 1;
         }
     }
     runs.clear();

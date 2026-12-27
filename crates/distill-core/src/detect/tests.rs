@@ -2870,6 +2870,17 @@ fn earlier_literal_backticks_do_not_hide_inline_passwords() {
         "Run NOTE='show a ` marker --dry-run' deploy, then pass ``deploy --password`` `{value}`."
     );
     assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&value]));
+    for prefix in [
+        "Show ``a ` character``.",
+        r#"Run NOTE='show "status" and a ` character' deploy."#,
+    ] {
+        let line = format!("{prefix} Run ``deploy --user deployer --password`` `{value}`.");
+        assert_eq!(
+            found(&line),
+            hits(Kind::AssignedSecret, &[&value]),
+            "{line}"
+        );
+    }
     for label in ["'copy the ` mark'", r"'copy the \` mark'", r"copy\`mark"] {
         let line = format!("Run deploy --label {label} with `--password` `{value}`.");
         assert_eq!(
