@@ -1796,6 +1796,12 @@ fn context_survives_json_decoding_and_is_local_to_one_field_or_argument() {
     }
     assert_eq!(parsed[1].hit.range.start, "reader:".len());
     assert_eq!(parsed[2].hit.range.start, "theme=dark; sessionid=".len());
+
+    // A literal command argument can itself look like a JSON string.
+    let literal = json!(pw).to_string();
+    let args = json!(["--password", literal]);
+    assert_eq!(places(&args)[0].3, literal);
+    assert_eq!(detect(&args.to_string())[0].value, literal);
 }
 
 #[test]
@@ -2241,7 +2247,7 @@ fn status_descriptions_and_help_are_not_credentials() {
     assert!(found(&input.to_string()).is_empty());
     let pw = s(&["disabled", "-Root9!"]);
     assert!(found_under("password", &pw));
-    assert!(found_under("password", "disabled"));
+    assert!(found_under("password", &s(&["dis", "abled"])));
 }
 
 #[test]
@@ -2538,6 +2544,13 @@ fn phone_codes_require_a_login_purpose() {
 fn only_extend_a_recognized_key_to_an_explicit_second_key() {
     let first = s(&["gh", "p_", &"u7P1".repeat(9)]);
     let next = s(&["gSy8Zm11", "8Hwcvr47", "TJ787sbP"]);
+    let generic = s(&["D8pyT5uB", "hU672uy3", "RcG9y4yt"]);
+    assert_eq!(
+        found(&format!(
+            "The first API key is {generic}, the second key is {next}."
+        )),
+        hits(Kind::AssignedSecret, &[&generic, &next])
+    );
     for line in [
         format!("Key one is {first}, and the second is {next}."),
         format!("The first API key is {first}, the second key is {next}."),
@@ -2570,6 +2583,13 @@ fn only_extend_a_recognized_key_to_an_explicit_second_key() {
 fn session_ids_are_credentials_only_in_authentication_responses() {
     let value = s(&["cd73048d", "cb7608f4", "05aff9cc"]);
     let body = json!({"sessionId":value,"ttl":3600});
+    let escaped = value.replacen('c', r"\u0063", 1);
+    let line = format!(
+        "POST /auth -> {}",
+        body.to_string().replace(&value, &escaped)
+    );
+    assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&escaped]));
+    assert_eq!(detect(&line)[0].value, value);
     for line in [
         format!("INFO POST /auth -> {body}"),
         format!("POST /login 200 {{\"expires\":60,\"session_id\":\"{value}\"}}\nDone"),
@@ -2662,6 +2682,13 @@ fn letter_only_keys_require_strong_context_and_mixed_case() {
 }
 
 #[test]
+fn token_instructions_keep_internal_dots_in_the_same_finding() {
+    let key = s(&["Q8v4EXF1", "FwSa9XkA.", "XmP6q1kF", "tQ8vVxRo"]);
+    let line = format!("Copy the token here: {key}.");
+    assert_eq!(found(&line), hits(Kind::AssignedSecret, &[&key]));
+}
+
+#[test]
 fn api_documentation_and_port_fragments_are_not_credentials() {
     for text in [
         "Here is the API key: ApplicationConfigurationManager",
@@ -2694,6 +2721,7 @@ fn a_sentence_period_after_a_flag_reference_is_not_part_of_a_token() {
     for line in [
         "Run with --access-token $INPUT_TOKEN.",
         r#"Run with --access-token "$INPUT_TOKEN"."#,
+        r#"Run `tool --token "$INPUT_TOKEN"`."#,
         r#"Run with --api-key="$PROJECT_KEY"."#,
         r#"For this project use --token "$api_key". Then continue."#,
         "The manual shows --token $service_token. Continue.",
@@ -2720,6 +2748,9 @@ fn a_sentence_period_after_a_flag_reference_is_not_part_of_a_token() {
     // Literal arguments and data fields have no sentence punctuation.
     let literal = s(&["$", "UPPER_CASE", "."]);
     assert_eq!(places(&json!({"args":["--token",literal]}))[0].3, literal);
+    let args = json!({"args":["tool",format!("--token={literal}")]});
+    assert_eq!(places(&args)[0].3, literal);
+    assert_eq!(detect(&args.to_string())[0].value, literal);
     assert_eq!(
         found(&format!("tool --token '{literal}'")),
         hits(Kind::AssignedSecret, &[&literal])

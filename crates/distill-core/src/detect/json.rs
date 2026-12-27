@@ -19,11 +19,10 @@ pub(super) fn field_hit(key: &str, value: &str) -> Option<Hit> {
     }
     let mut secret = value;
     if key.eq_ignore_ascii_case("authorization")
-        && let Some((scheme, arg)) = value.split_once(char::is_whitespace)
-        && (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
-        && !arg.trim_start().is_empty()
+        && let Some(arg) = weak::auth_argument(value)
+        && !arg.is_empty()
     {
-        secret = arg.trim_start();
+        secret = arg;
     }
     Some(Hit {
         kind: Kind::CredentialField,
@@ -119,7 +118,11 @@ pub(super) fn detect_personal_json(det: &Detector, text: &str, depth: u32) -> Op
 /// A session ID is often a harmless correlation ID. Only treat a direct
 /// string value in an authentication POST response as a credential. Parse
 /// the complete object so nested diagnostics and following lines stay separate.
-pub(super) fn auth_sessions(text: &str, out: &mut Vec<Range<usize>>) {
+pub(super) fn auth_sessions(text: &str) -> std::collections::HashMap<Range<usize>, String> {
+    let mut out = std::collections::HashMap::new();
+    if !text.contains('{') || !text.contains('/') {
+        return out;
+    }
     static RESPONSE: OnceLock<Regex> = OnceLock::new();
     let response = RESPONSE.get_or_init(|| {
         Regex::new(concat!(
@@ -137,11 +140,15 @@ pub(super) fn auth_sessions(text: &str, out: &mut Vec<Range<usize>>) {
             if matches!(tok.field, Field::SessionId) {
                 let (value, _) = decode(&body.as_str()[tok.start..tok.end]);
                 if weak::opaque_token(&value) && weak::can_be_secret("token", &value) {
-                    out.push(body.start() + tok.start + 1..body.start() + tok.end - 1);
+                    out.insert(
+                        body.start() + tok.start + 1..body.start() + tok.end - 1,
+                        value,
+                    );
                 }
             }
         }
     }
+    out
 }
 
 /// Whether a key names a credential, so that its value is a secret whole.
@@ -302,6 +309,9 @@ impl<K: Copy> Field<K> {
     pub(super) fn argument(self, flag: Context) -> Self {
         match self {
             Self::TokenList(key) if matches!(flag, Context::Plain) => Self::Secret(key),
+            Self::Text(Context::Plain) if matches!(flag, Context::Plain) => {
+                Self::Text(Context::ArrayItem)
+            }
             Self::SessionId | Self::TokenList(_) | Self::Text(Context::Plain) => Self::Text(flag),
             _ => self,
         }

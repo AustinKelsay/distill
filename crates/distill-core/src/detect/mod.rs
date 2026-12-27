@@ -37,7 +37,7 @@ use context::Context;
 use json::Field;
 
 /// The detector's version. Findings made by another version are out of date.
-pub const DETECTOR_VERSION: u32 = 16;
+pub const DETECTOR_VERSION: u32 = 17;
 
 /// How many levels of JSON inside JSON strings are read token by token; deeper text goes to the
 /// text scanner rather than risk the stack.
@@ -449,6 +449,7 @@ impl Detector {
 
     fn detect_at(&self, text: &str, depth: u32, context: Context) -> Vec<Hit> {
         if depth < MAX_JSON_DEPTH
+            && context.argument(text).is_none()
             && let Some(hits) = json::detect_json(self, text, depth)
         {
             return hits;
@@ -472,24 +473,31 @@ impl Detector {
                     (None, Some(keep)) => keep.end()..whole.end(),
                     (None, None) => whole.range(),
                 };
-                if rule.kind.class() == Class::Secret
-                    && let Some(second) = context::second_key(text, &range)
-                {
-                    hits.push((context_rank, Kind::AssignedSecret, second));
-                }
                 hits.push((rank, rule.kind, range));
             }
         }
+        // Keep the decoded ID for fingerprinting, but mask its full written range.
+        let mut sessions = json::auth_sessions(text);
         hits.extend(
-            context::credentials(text, context)
+            context::credentials(text, context, sessions.keys().cloned())
                 .into_iter()
                 .map(|r| (context_rank, Kind::AssignedSecret, r)),
         );
+        for i in 0..hits.len() {
+            let (_, kind, first) = &hits[i];
+            if kind.class() == Class::Secret
+                && let Some(second) = context::second_key(text, first)
+            {
+                hits.push((context_rank, Kind::AssignedSecret, second));
+            }
+        }
         resolve(hits)
             .into_iter()
             .map(|(kind, range)| Hit {
                 kind,
-                value: text[range.clone()].to_string(),
+                value: sessions
+                    .remove(&range)
+                    .unwrap_or_else(|| text[range.clone()].to_string()),
                 range,
             })
             .collect()

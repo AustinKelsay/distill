@@ -12,6 +12,7 @@ use super::weak;
 pub(super) enum Context {
     #[default]
     Plain,
+    ArrayItem,
     Cookie,
     Password,
     Token,
@@ -32,7 +33,7 @@ impl Context {
 
     /// A flag and its argument can be separate array elements. For a user/password
     /// pair keep the username and colon. A URL after an unrelated -u is not a pair.
-    fn argument(self, word: &str) -> Option<Range<usize>> {
+    pub(super) fn argument(self, word: &str) -> Option<Range<usize>> {
         let value = match self {
             Self::Password if !word.starts_with('-') && !matches!(word, "PASSWORD" | "PASSWD") => {
                 word
@@ -53,7 +54,11 @@ impl Context {
     }
 }
 
-pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
+pub(super) fn credentials(
+    text: &str,
+    context: Context,
+    sessions: impl Iterator<Item = Range<usize>>,
+) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     if matches!(context, Context::Cookie) {
         cookies(text, 0, &mut out);
@@ -89,9 +94,7 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
         introduced_api_keys(text, &mut out);
         recovery_codes(text, &mut out);
     }
-    if text.contains('{') && text.contains('/') {
-        super::json::auth_sessions(text, &mut out);
-    }
+    out.extend(sessions);
     if let Some(range) = context.argument(text) {
         out.push(range);
     }
@@ -105,7 +108,11 @@ pub(super) fn credentials(text: &str, context: Context) -> Vec<Range<usize>> {
         });
         for c in flag.captures_iter(text) {
             let word = c.get(2).expect("argument");
-            if weak::flag_reference_with_period(word.as_str()) {
+            let attached = matches!(context, Context::ArrayItem)
+                && text.starts_with(&c[1])
+                && text.as_bytes().get(c[1].len()) == Some(&b'=')
+                && word.end() == text.len();
+            if !attached && weak::flag_reference_with_period(word.as_str()) {
                 continue;
             }
             let arg = unquote(text, word.range());
@@ -431,11 +438,11 @@ fn key_instructions(text: &str, out: &mut Vec<Range<usize>>) {
         r"(?:paste|copy|enter)[ \t]+(?:(?:this|your|the)[ \t]+)?(?:api[ \t]+)?(?:key|token)(?:[ \t]+(?:here|into[ \t]+[\w.-]+))?",
         r"|(?:new|generated|temporary)[ \t]+(?:[\w.-]+[ \t]+)?(?:credentials?|key|token)",
         r"|(?P<service>credentials?[ \t]+for[ \t]+(?:(?:the|a)[ \t]+)?service[ -]account))",
-        r"[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(?P<key>[a-z0-9_+/=-]+)"
+        r"[ \t]*:[ \t]*(?:\r?\n[ \t]*)?(?P<key>[a-z0-9_+/=.-]+)"
     )).expect("valid key instruction regex"));
     for c in re.captures_iter(text) {
         let v = c.name("key").expect("key");
-        let value = v.as_str();
+        let value = v.as_str().trim_end_matches('.');
         let plausible = if c.name("service").is_some() {
             // Require one opaque value on the line, not a prefix of a URL,
             // account email, or an instruction with more words after it.
@@ -448,7 +455,7 @@ fn key_instructions(text: &str, out: &mut Vec<Range<usize>>) {
                 || (weak::letter_key(value) && !text[v.end()..].starts_with('@'))
         };
         if plausible && weak::can_be_secret("key", value) {
-            out.push(v.range());
+            out.push(v.start()..v.start() + value.len());
         }
     }
 }

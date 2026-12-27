@@ -84,6 +84,13 @@ pub(super) fn can_be_bare_secret(name: &str, value: &str, json_key: bool) -> boo
     gate(name, value, number)
 }
 
+/// The HTTP scheme is public. Validate and fingerprint the same argument.
+pub(super) fn auth_argument(value: &str) -> Option<&str> {
+    let (scheme, arg) = value.split_once(char::is_whitespace)?;
+    (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        .then_some(arg.trim_start())
+}
+
 /// [`can_be_secret`] for a value under a JSON credential key, which also refuses prose and a
 /// shell command (C1 and C4, issue #120).
 pub(super) fn can_be_field_secret(name: &str, value: &str) -> bool {
@@ -104,8 +111,7 @@ pub(super) fn can_be_field_secret(name: &str, value: &str) -> bool {
         if value.eq_ignore_ascii_case("optional") || value.eq_ignore_ascii_case("required") {
             return false;
         }
-        if let Some((scheme, arg)) = value.split_once(char::is_whitespace)
-            && (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        if let Some(arg) = auth_argument(value)
             && (is_env_reference(arg.trim()) || is_placeholder_wrapper(arg.trim()))
         {
             return false;
@@ -409,6 +415,7 @@ fn code_span(value: &str) -> Option<&str> {
 /// never strip a dot from a literal password or a structured argument.
 pub(super) fn flag_reference_with_period(word: &str) -> bool {
     word.strip_suffix('.').is_some_and(|reference| {
+        let reference = reference.strip_suffix('`').unwrap_or(reference);
         // Double quotes allow expansion. Only unwrap them after removing
         // the sentence period, so a period inside the quotes stays literal.
         let reference = reference

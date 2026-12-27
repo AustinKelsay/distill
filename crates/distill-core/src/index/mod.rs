@@ -48,7 +48,8 @@ use segment::{Posting, Segment, Writer};
 
 /// The version of the index's format and of how it splits text into words. An index of another
 /// version is rebuilt. 4: a card's tags as shown, and [`MadeFrom::tags`] (#158).
-pub const INDEX_VERSION: u32 = 4;
+/// 5: discard postings made before contextual credential masking.
+pub const INDEX_VERSION: u32 = 5;
 
 /// Words longer than this many characters are not indexed.
 pub const MAX_WORD: usize = 64;
