@@ -14,10 +14,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, bail};
 use regex::Regex;
+use serde::Serialize;
 use serde_json::Value;
 
 use super::list::{LEFT_OUT, card_or_opening, facts_line_for_model, opening_of};
 use super::{Filter, NOTICE_END, NOTICE_START, Opening, PAGE_MAX, Page, defuse, mask, scanned};
+use super::{
+    ScanCoverage, StreamOptions, StructuredCard, append_log, prepare_structured_locked, transform,
+};
 use crate::cards::Shown;
 use crate::config::Config;
 use crate::findings::{Field, Finding, Findings};
@@ -273,6 +277,69 @@ fn serve(
     if let Access::Refused(why) = trust.check(reader, runtime) {
         return Ok(Searched::Refused(why));
     }
+    let ranked = rank(home, runtime, &config, query, filter, page)?;
+    let hits: Vec<Hit> = ranked
+        .rows
+        .into_iter()
+        .map(|row| {
+            let mut h = hit(
+                home,
+                &config,
+                reader,
+                &row.facts,
+                row.matched,
+                &ranked.words,
+            );
+            h.started_from = row.started_from;
+            h.child_count = row.child_count;
+            h
+        })
+        .collect();
+    *served = hits.len() as u64;
+    let hits = Hits {
+        next: ranked.next,
+        hits,
+        total: ranked.total,
+        unindexed: ranked.unindexed,
+        meaning: ranked.meaning,
+    };
+    Ok(match reader {
+        Caller::Model { .. } => {
+            let detector = crate::detect::Detector::new(&crate::findings::owner(&config));
+            let key = crate::findings::FingerprintKey::existing(home)
+                .ok()
+                .flatten();
+            Searched::Text(render(&hits, page.offset, &detector, key.as_ref()))
+        }
+        Caller::Owner | Caller::Distill => Searched::Hits(Box::new(hits)),
+    })
+}
+
+struct RankedRow {
+    facts: SessionFacts,
+    matched: Merged,
+    started_from: Option<SessionFacts>,
+    child_count: u64,
+}
+
+struct RankedPage {
+    words: Vec<String>,
+    rows: Vec<RankedRow>,
+    total: u64,
+    next: Option<usize>,
+    unindexed: u64,
+    meaning: Meaning,
+}
+
+// Only rank and paginate here. Each read path prepares its own projection after authorization.
+fn rank(
+    home: &Home,
+    runtime: &LocalRuntime,
+    config: &Config,
+    query: &str,
+    filter: &Filter,
+    page: Page,
+) -> Result<RankedPage> {
     let words = index::query_words(query);
     if words.is_empty() {
         bail!("a search needs at least one word");
@@ -289,53 +356,190 @@ fn serve(
     let key = crate::findings::FingerprintKey::existing(home)
         .ok()
         .flatten();
-    let finds = crate::cards::finder(&config);
+    let finds = crate::cards::finder(config);
     let candidates: HashMap<String, &SessionFacts> = all
         .iter()
         .filter(|m| filter.matches(m, &originals))
         .filter(|m| filter.tree_matches(m, &roots, visible_child))
-        .filter(|m| filter.card_matches(home, &config, key.as_ref(), m, &finds))
-        .filter(|m| filter.detail_scan_matches(home, &config, key.as_ref(), m))
+        .filter(|m| filter.card_matches(home, config, key.as_ref(), m, &finds))
+        .filter(|m| filter.detail_scan_matches(home, config, key.as_ref(), m))
         .map(|m| (m.key(), m))
         .collect();
-    let (lists, indexed, meaning) = found(home, &config, runtime, query, &words, &candidates)?;
+    let (lists, indexed, meaning) = found(home, config, runtime, query, &words, &candidates)?;
     let merged = merge(lists);
     let total = merged.len() as u64;
     let limit = page.limit.min(PAGE_MAX);
-    let hits: Vec<Hit> = merged
+    let rows: Vec<_> = merged
         .into_iter()
         .skip(page.offset)
         .take(limit)
-        .map(|m| {
-            let mut h = hit(home, &config, reader, candidates[&m.key], m, &words);
-            let h_key = h.facts.key();
-            h.started_from = roots
-                .started_from_visible(&h_key, visible_child)
+        .map(|matched| RankedRow {
+            facts: candidates[&matched.key].clone(),
+            started_from: roots
+                .started_from_visible(&matched.key, visible_child)
                 .and_then(|r| by_key.get(r).copied())
-                .cloned();
-            h.child_count = roots.child_count(&h_key, visible_child);
-            h
+                .cloned(),
+            child_count: roots.child_count(&matched.key, visible_child),
+            matched,
         })
         .collect();
-    *served = hits.len() as u64;
-    let end = page.offset + hits.len();
-    let hits = Hits {
-        next: ((end as u64) < total && !hits.is_empty()).then_some(end),
-        hits,
+    let end = page.offset + rows.len();
+    Ok(RankedPage {
+        next: ((end as u64) < total && !rows.is_empty()).then_some(end),
+        rows,
+        words,
         total,
         unindexed: (all.len() as u64).saturating_sub(indexed),
         meaning,
-    };
-    Ok(match reader {
-        Caller::Model { .. } => {
-            let detector = crate::detect::Detector::new(&crate::findings::owner(&config));
-            let key = crate::findings::FingerprintKey::existing(home)
-                .ok()
-                .flatten();
-            Searched::Text(render(&hits, page.offset, &detector, key.as_ref()))
-        }
-        Caller::Owner | Caller::Distill => Searched::Hits(Box::new(hits)),
     })
+}
+
+/// A page of authorized, machine-readable matches. Offsets count ranked candidates, even
+/// when a stale scan keeps a candidate off the wire.
+#[derive(Debug, Serialize)]
+pub struct StructuredSearch {
+    pub schema_version: u32,
+    pub total: u64,
+    pub next: Option<usize>,
+    pub unindexed: u64,
+    pub withheld: usize,
+    pub semantic: bool,
+    pub matches: Vec<SearchMatch>,
+}
+
+/// Only data needed to display and reopen a match, never raw findings or full events.
+#[derive(Debug, Serialize)]
+pub struct SearchMatch {
+    pub session: String,
+    pub revision: String,
+    pub harness: crate::Harness,
+    pub started_at: Option<String>,
+    pub opening: Option<String>,
+    pub card: Option<StructuredCard>,
+    pub passage: Option<SearchPassage>,
+    pub scan_coverage: ScanCoverage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchPassage {
+    pub event: u64,
+    pub kind: EventKind,
+    pub position: PassagePosition,
+    pub text: String,
+    pub cut_before: bool,
+    pub cut_after: bool,
+}
+
+/// Where the displayed passage starts in the masked event. Tool input uses
+/// member ordinals so that a locator never needs to carry an input key or value.
+#[derive(Debug, Serialize)]
+pub struct PassagePosition {
+    #[serde(flatten)]
+    pub field: Field,
+    pub start_char: usize,
+}
+
+/// Search with the same scan checks and transformations as a structured read. Authorize
+/// before ranking and record the delivered count before returning the page.
+pub fn search_structured(
+    home: &Home,
+    runtime: &LocalRuntime,
+    reader: &Caller,
+    query: &str,
+    filter: &Filter,
+    page: Page,
+    options: &StreamOptions,
+) -> Result<StructuredSearch> {
+    let (config, trust) = Trust::of(home);
+    if let Access::Refused(reason) = trust.check(reader, runtime) {
+        append_log(
+            home,
+            runtime,
+            reader,
+            None,
+            ReadResult::Refused {
+                reason: reason.clone(),
+            },
+        )?;
+        bail!("refused: {reason}");
+    }
+    let result = (|| -> Result<StructuredSearch> {
+        if options.with_children || options.range != super::Range::default() {
+            bail!("a structured search cannot include a range or children");
+        }
+        let ranked = rank(home, runtime, &config, query, filter, page)?;
+        let key = crate::findings::FingerprintKey::existing(home)?;
+        let detector = crate::detect::Detector::new(&crate::findings::owner(&config));
+        let terms = (options.placeholders == super::PlaceholderMode::All)
+            .then(|| transform::TagTermMatcher::of(&config.privacy.personal_terms));
+        let mut matches = Vec::new();
+        let count = ranked.rows.len();
+        for row in ranked.rows {
+            let Some(key) = &key else { continue };
+            let Ok(record) = prepare_structured_locked(
+                home,
+                &config,
+                &row.facts,
+                options,
+                &detector,
+                terms.as_ref(),
+                key,
+            )?
+            else {
+                continue;
+            };
+            let opening = if record.card.is_none() {
+                match opening_of(&record.events, None).0 {
+                    Opening::Text(t) => Some(t),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let passage = passage(&record.events, None, &ranked.words, &row.matched.events).map(
+                |(p, start_char)| SearchPassage {
+                    event: p.event,
+                    kind: p.kind,
+                    position: PassagePosition {
+                        field: p.field,
+                        start_char,
+                    },
+                    text: p.text,
+                    cut_before: p.cut_before,
+                    cut_after: p.cut_after,
+                },
+            );
+            matches.push(SearchMatch {
+                session: record.session,
+                revision: record.revision,
+                harness: record.facts.harness,
+                started_at: record.facts.started_at,
+                opening,
+                card: record.card,
+                passage,
+                scan_coverage: record.scan_coverage,
+            });
+        }
+        Ok(StructuredSearch {
+            schema_version: 1,
+            total: ranked.total,
+            next: ranked.next,
+            unindexed: ranked.unindexed,
+            withheld: count - matches.len(),
+            semantic: matches!(ranked.meaning, Meaning::Used { .. }),
+            matches,
+        })
+    })();
+    let entry = match &result {
+        Ok(page) => ReadResult::Listed {
+            sessions: page.matches.len() as u64,
+        },
+        Err(e) => ReadResult::Failed {
+            error: format!("{e:#}"),
+        },
+    };
+    append_log(home, runtime, reader, None, entry)?;
+    result
 }
 
 /// One hit, read through the read path for `reader`.
@@ -381,7 +585,7 @@ fn hit(
         card,
         opening,
         opening_findings,
-        passage: passage(&events, owner_findings, words, &m.events),
+        passage: passage(&events, owner_findings, words, &m.events).map(|(p, _)| p),
         found_by: m.found_by,
         started_from: None,
         child_count: 0,
@@ -392,6 +596,7 @@ fn hit(
 const BEFORE: usize = 80;
 const AFTER: usize = 240;
 
+/// The passage and its start in Unicode scalar values within the selected field.
 /// The passage of `events` that best matches `words`: the string, in the events the index pointed
 /// at, holding the most of them, and around the first. When none holds any (a word the index
 /// found in a placeholder, which the owner's stored text doesn't have), the start of the first
@@ -402,7 +607,7 @@ fn passage(
     findings: Option<&Findings>,
     words: &[String],
     pointed: &[u64],
-) -> Option<Passage> {
+) -> Option<(Passage, usize)> {
     let by_seq: HashMap<u64, &Event> = events.iter().map(|e| (e.seq, e)).collect();
     let pointed: Vec<&Event> = pointed
         .iter()
@@ -478,7 +683,7 @@ fn passage(
             ..f.clone()
         })
         .collect();
-    Some(Passage {
+    let passage = Passage {
         event: e.seq,
         kind: e.kind,
         field,
@@ -486,7 +691,8 @@ fn passage(
         cut_before: start > 0,
         cut_after: end < text.len(),
         findings,
-    })
+    };
+    Some((passage, text[..start].chars().count()))
 }
 
 /// Every string of an event a passage can come from, with where it is: its text, then each key

@@ -1338,3 +1338,26 @@ fn the_tags_in_use_are_counted_through_the_view_and_the_read_is_logged() {
         crate::readlog::ReadResult::Refused { .. }
     ));
 }
+
+#[test]
+fn structured_search_keeps_card_only_matches_distinct_from_direct_evidence() {
+    let (_d, home, _) = carded_home();
+    let page = crate::read::search_structured(
+        &home,
+        &FakeRuntime::not_installed().runtime(),
+        &crate::trust::Caller::model(Some("local"), None),
+        "staging",
+        &Default::default(),
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(page.matches.len(), 1);
+    let hit = &page.matches[0];
+    assert_eq!(
+        hit.card.as_ref().unwrap().summary,
+        "The deploy to staging timed out twice."
+    );
+    assert!(hit.passage.is_none());
+    assert!(hit.opening.is_none());
+}

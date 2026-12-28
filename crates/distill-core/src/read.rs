@@ -32,7 +32,10 @@ pub use fingerprints::{
 pub use list::{
     Filter, Listed, ListedKeys, Opening, PAGE_MAX, Page, Row, Rows, date, list, list_all, list_keys,
 };
-pub use search::{Hit, Hits, Meaning, Passage, SEARCH_DEFAULT, Searched, Source, search};
+pub use search::{
+    Hit, Hits, Meaning, Passage, PassagePosition, SEARCH_DEFAULT, SearchMatch, SearchPassage,
+    Searched, Source, StructuredSearch, search, search_structured,
+};
 pub use tags::{TagCount, Tagged, tags};
 pub use transform::PlaceholderMode;
 
@@ -568,6 +571,9 @@ pub struct ScanCoverage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructuredSession {
     pub schema_version: u32,
+    /// Opaque version of the events and current card, independent of the requested range.
+    #[serde(default)]
+    pub revision: String,
     pub session: String,
     pub facts: StructuredFacts,
     pub card: Option<StructuredCard>,
@@ -1247,6 +1253,11 @@ fn prepare_structured_locked(
         )));
     }
     let raw_card = loaded_card.filter(|c| crate::cards::is_current(c, &facts, &scan));
+    let revision = crate::util::sha256_hex(&serde_json::to_vec(&(
+        facts.key(),
+        &scan.events_sha256,
+        raw_card.as_ref().map(|c| c.hash()),
+    ))?);
     let model_details_current = scan.model_details_current(config);
     if options.require_detail_scan && !model_details_current {
         return Ok(Err(format!(
@@ -1378,8 +1389,16 @@ fn prepare_structured_locked(
         }),
         models: facts.models.clone(),
         harness_version: facts.harness_version.clone(),
-        started_at: facts.started_at.clone(),
-        ended_at: facts.ended_at.clone(),
+        // Some harnesses accept any string as a timestamp. Display metadata
+        // must never become an unscanned free-text field.
+        started_at: facts
+            .started_at
+            .clone()
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
+        ended_at: facts
+            .ended_at
+            .clone()
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
         duration_secs: facts.duration_secs,
         parent_session: facts.parent_session.clone(),
         parent: None,
@@ -1392,6 +1411,7 @@ fn prepare_structured_locked(
     };
     Ok(Ok(StructuredSession {
         schema_version: STRUCTURED_SCHEMA_VERSION,
+        revision,
         session: facts.key(),
         facts: wire_facts,
         card,
