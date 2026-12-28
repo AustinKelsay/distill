@@ -279,8 +279,20 @@ fn capture_one(
                 report.excluded += 1;
                 return Ok(());
             }
-            let bytes = copy_sqlite(path)?;
-            archive.put(*kind, &origin, &change_signal, &bytes[..])?
+            match copy_sqlite(path) {
+                Ok(bytes) => archive.put(*kind, &origin, &change_signal, &bytes[..])?,
+                Err(err) if !kind.is_primary(&origin) && is_sqlite_not_a_database(&err) => {
+                    // Non-primary sidecars named *.db/*.sqlite may not be SQLite databases
+                    // (e.g. text caches or test fixtures under a harness root). Archive their
+                    // raw bytes instead of failing every sweep.
+                    let Some(file) = open_or_vanished(path)? else {
+                        report.vanished += 1;
+                        return Ok(());
+                    };
+                    archive.put(*kind, &origin, &change_signal, file)?
+                }
+                Err(err) => return Err(err),
+            }
         }
         Candidate::T3Thread { db, thread_id, .. } => {
             let export = t3code::export_thread(db, thread_id)?;
@@ -340,6 +352,16 @@ fn capture_one(
         }
     }
     Ok(())
+}
+
+fn is_sqlite_not_a_database(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(inner, _))
+                if inner.code == rusqlite::ErrorCode::NotADatabase
+        )
+    })
 }
 
 #[cfg(test)]
@@ -832,5 +854,78 @@ mod tests {
         let r: SweepReport = serde_json::from_value(json).unwrap();
         assert_eq!(r.vanished, 0);
         assert!(!r.summary().contains("vanished"), "{}", r.summary());
+    }
+
+    #[test]
+    fn a_non_sqlite_sidecar_db_is_archived_as_a_raw_file_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scratch = root.join("ag/brain/c1/scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let text_db = scratch.join("state.db");
+        std::fs::write(&text_db, b"volatile").unwrap();
+
+        let fake_hdr_db = scratch.join("sx_chat.db");
+        let mut fake_bytes = b"SQLite format 3\0".to_vec();
+        fake_bytes.extend(std::iter::repeat_n(0x41u8, 50_000));
+        std::fs::write(&fake_hdr_db, &fake_bytes).unwrap();
+
+        let real_db = scratch.join("real.db");
+        let conn = rusqlite::Connection::open(&real_db).unwrap();
+        conn.execute("CREATE TABLE t (x INT)", []).unwrap();
+        drop(conn);
+
+        let home = Home::new(root.join("home"));
+        let mut config = Config {
+            harnesses: vec![],
+            ..Default::default()
+        };
+        let c = config.harness_mut(Harness::Antigravity);
+        c.enabled = true;
+        c.roots = vec![root.join("ag")];
+
+        let r = sweep(&home, &config, None).unwrap();
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert!(r.errors_by_harness.is_empty(), "{r:?}");
+        assert_eq!((r.seen, r.new), (3, 3), "{r:?}");
+
+        let archive = Archive::open(&home).unwrap();
+        assert!(archive.verify().unwrap().ok());
+        let latest = archive.latest();
+        for (path, expected) in [
+            (&text_db, b"volatile".as_slice()),
+            (&fake_hdr_db, fake_bytes.as_slice()),
+        ] {
+            let origin = path.to_string_lossy().into_owned();
+            let rec = latest.get(&origin).expect("sidecar archived");
+            assert_eq!(rec.size, expected.len() as u64);
+            let blob = archive.blob_path(&rec.capture_hash);
+            assert_eq!(std::fs::read(&blob).unwrap(), expected);
+        }
+        assert!(latest.contains_key(&real_db.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn a_corrupt_primary_sqlite_store_still_fails_the_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let chat = root.join("cursor/chats/hash1/session1");
+        std::fs::create_dir_all(&chat).unwrap();
+        let store = chat.join("store.db");
+        std::fs::write(&store, b"not a database").unwrap();
+
+        let home = Home::new(root.join("home"));
+        let mut config = Config {
+            harnesses: vec![],
+            ..Default::default()
+        };
+        let c = config.harness_mut(Harness::Cursor);
+        c.enabled = true;
+        c.roots = vec![root.join("cursor/chats")];
+
+        let r = sweep(&home, &config, None).unwrap();
+        assert_eq!(r.errors.len(), 1, "{r:?}");
+        assert_eq!(r.errors_by_harness.get(&Harness::Cursor), Some(&1), "{r:?}");
     }
 }
