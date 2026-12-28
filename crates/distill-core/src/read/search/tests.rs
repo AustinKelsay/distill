@@ -354,3 +354,18 @@ fn a_hit_an_agent_started_names_the_session_it_was_started_from() {
     assert_eq!(h.hits[0].facts.key(), "claude-code/p");
     assert!(h.hits[0].started_from.is_none());
 }
+
+#[test]
+fn clipping_preserves_detail_placeholders_with_their_fingerprints() {
+    let text = format!("cobalt {} [detail: email #12345678] tail", "x".repeat(215));
+    let mut event = crate::model::Event::new(crate::model::EventKind::User);
+    event.seq = 1;
+    event.text = Some(text);
+    let words = vec!["cobalt".to_string()];
+    let (p, _) = passage(&[event], None, &words, &[1]).expect("a passage");
+    assert!(
+        !p.text.contains("[detail:") || p.text.contains("[detail: email #12345678]"),
+        "passage must not cut inside a detail placeholder: {:?}",
+        p.text
+    );
+}

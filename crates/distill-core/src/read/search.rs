@@ -746,7 +746,9 @@ fn strings(e: &Event) -> Vec<(Field, &str)> {
 fn placeholders(text: &str) -> Vec<(usize, usize)> {
     static PLACEHOLDER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     PLACEHOLDER
-        .get_or_init(|| Regex::new(r"\[secret: [a-z0-9_]+ #[0-9a-f]+\]").expect("a valid regex"))
+        .get_or_init(|| {
+            Regex::new(r"\[(?:secret|detail): [a-z0-9_]+(?: #[0-9a-f]+)?\]").expect("a valid regex")
+        })
         .find_iter(text)
         .map(|m| (m.start(), m.end()))
         .collect()
