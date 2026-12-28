@@ -8,8 +8,15 @@ use distill_core::read::{self, PAGE_MAX, Page, SEARCH_DEFAULT, Searched};
 use distill_core::runtime::LocalRuntime;
 use distill_core::trust::Caller;
 
-use super::{Ctx, FilterArgs};
+use super::{Ctx, FilterArgs, read::PlaceholdersArg};
 use crate::output::out;
+
+#[derive(clap::ValueEnum, Clone, Copy, Default, PartialEq, Eq)]
+enum Format {
+    #[default]
+    Text,
+    Structured,
+}
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -24,6 +31,18 @@ pub struct Args {
     model: Option<String>,
     #[command(flatten)]
     filter: FilterArgs,
+    /// Text (including the original --json text wrapper) or a versioned JSON page
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    /// Mask detected secrets or all findings in structured matches
+    #[arg(long, value_enum)]
+    placeholders: Option<PlaceholdersArg>,
+    /// Replace project and home prefixes in structured matches
+    #[arg(long)]
+    normalize_paths: bool,
+    /// Withhold structured matches without a current personal-detail scan
+    #[arg(long)]
+    require_detail_scan: bool,
     /// How many matching sessions to skip
     #[arg(long, default_value_t = 0)]
     offset: usize,
@@ -44,6 +63,24 @@ pub fn run(ctx: &Ctx, a: Args) -> Result<()> {
     };
     let query = a.words.join(" ");
     let runtime = LocalRuntime::for_home(&ctx.home);
+    if a.format == Format::Structured {
+        let options = read::StreamOptions {
+            placeholders: a.placeholders.unwrap_or_default().into(),
+            normalize_paths: a.normalize_paths,
+            require_detail_scan: a.require_detail_scan,
+            ..Default::default()
+        };
+        let results = read::search_structured(
+            &ctx.home, &runtime, &reader, &query, &filter, page, &options,
+        )?;
+        println!("{}", serde_json::to_string(&results)?);
+        return Ok(());
+    }
+    if a.placeholders.is_some() || a.normalize_paths || a.require_detail_scan {
+        bail!(
+            "--placeholders, --normalize-paths and --require-detail-scan require --format structured"
+        );
+    }
     match read::search(&ctx.home, &runtime, &reader, &query, &filter, page)? {
         Searched::Text(text) => out(ctx.json, &serde_json::json!({ "text": text }), || {
             print!("{text}")

@@ -32,7 +32,10 @@ pub use fingerprints::{
 pub use list::{
     Filter, Listed, ListedKeys, Opening, PAGE_MAX, Page, Row, Rows, date, list, list_all, list_keys,
 };
-pub use search::{Hit, Hits, Meaning, Passage, SEARCH_DEFAULT, Searched, Source, search};
+pub use search::{
+    Hit, Hits, Meaning, Passage, PassagePosition, SEARCH_DEFAULT, SearchMatch, SearchPassage,
+    Searched, Source, StructuredSearch, search, search_structured,
+};
 pub use tags::{TagCount, Tagged, tags};
 pub use transform::PlaceholderMode;
 
@@ -568,6 +571,13 @@ pub struct ScanCoverage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructuredSession {
     pub schema_version: u32,
+    /// Opaque version of the events and current card, independent of the requested range.
+    #[serde(default)]
+    pub revision: String,
+    /// Present for an exact one-event range. Unrelated turns and card generation
+    /// do not change this identifier for the masked exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_revision: Option<String>,
     pub session: String,
     pub facts: StructuredFacts,
     pub card: Option<StructuredCard>,
@@ -1247,6 +1257,11 @@ fn prepare_structured_locked(
         )));
     }
     let raw_card = loaded_card.filter(|c| crate::cards::is_current(c, &facts, &scan));
+    let revision = crate::util::sha256_hex(&serde_json::to_vec(&(
+        facts.key(),
+        &scan.events_sha256,
+        raw_card.as_ref().map(|c| c.hash()),
+    ))?);
     let model_details_current = scan.model_details_current(config);
     if options.require_detail_scan && !model_details_current {
         return Ok(Err(format!(
@@ -1378,8 +1393,16 @@ fn prepare_structured_locked(
         }),
         models: facts.models.clone(),
         harness_version: facts.harness_version.clone(),
-        started_at: facts.started_at.clone(),
-        ended_at: facts.ended_at.clone(),
+        // Some harnesses accept any string as a timestamp. Display metadata
+        // must never become an unscanned free-text field.
+        started_at: facts
+            .started_at
+            .clone()
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
+        ended_at: facts
+            .ended_at
+            .clone()
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
         duration_secs: facts.duration_secs,
         parent_session: facts.parent_session.clone(),
         parent: None,
@@ -1390,9 +1413,16 @@ fn prepare_structured_locked(
         steward: facts.steward,
         mirror: facts.mirror,
     };
+    let session = facts.key();
+    let event_revision = match (options.range.from, options.range.to, masked.as_slice()) {
+        (Some(from), Some(to), [event]) if from == to => Some(event_revision_for(&session, event)?),
+        _ => None,
+    };
     Ok(Ok(StructuredSession {
         schema_version: STRUCTURED_SCHEMA_VERSION,
-        session: facts.key(),
+        revision,
+        event_revision,
+        session,
         facts: wire_facts,
         card,
         events: masked,
@@ -1404,6 +1434,30 @@ fn prepare_structured_locked(
         children: None,
         withheld_children: 0,
     }))
+}
+
+/// Bind the event to its archive identity, position, speaker and masked content.
+/// Stream into the digest so a large tool result needs no second copy.
+fn event_revision_for(session: &str, event: &Event) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            "event-v1",
+            session,
+            event.seq,
+            event.kind,
+            &event.ts,
+            &event.text,
+            &event.tool,
+            &event.call_id,
+            &event.input,
+            event.is_error,
+            &event.model,
+        ),
+    )?;
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Replace any detected secrets in free-text session facts (`project`, `git_branch`) with their

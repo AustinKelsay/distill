@@ -115,6 +115,24 @@ fn a_spokes_captures_are_sessions_keyed_by_its_machine() {
     assert_eq!(parsed["sessions"], 2, "{parsed}");
     assert_eq!(list(), before);
 
+    json(&user, &home, &["tick"]);
+    let page = json(
+        &user,
+        &home,
+        &[
+            "search",
+            "--format",
+            "structured",
+            "--provider",
+            "local",
+            "--machine",
+            "nas",
+            "--mirrors",
+            "failing",
+        ],
+    );
+    assert_eq!(page["matches"][0]["session"], "nas:claude-code/s1");
+
     // A spoke's blob that changed is the spoke's, by name.
     let blob = walk(&home.join("machines/nas/raw"))
         .into_iter()

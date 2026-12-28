@@ -9,6 +9,8 @@ Instead, structured reads extend the one read path. A downstream program reads t
 The read path offers one versioned JSONL wire shape (`schema_version: 1`), distinct from DISTILL's internal on-disk `events.jsonl` and `meta.json` (which stay private to DISTILL and rebuildable from the raw archives, ADR 0001). Each line is one JSON object for a session:
 
 - `schema_version` (`1`)
+- `revision` (opaque version of the events and current card, independent of the requested range, added alongside [structured search](../structured-search.md))
+- `event_revision` (optional, for a range that requests and returns exactly one event). This matches the structured search passage revision for the same reader and masking options. It covers the session key, sequence, speaker, timestamp, masked content and tool fields, error flag and model. Later turns, usage accounting and card changes are outside this comparison. Missing or changed evidence requires a new search.
 - `session` (the session's key, `<harness>/<id>` or `<machine>:<harness>/<id>`)
 - `facts` (a wire-level projection of session facts—harness, machine, project, branch, models, times, raw `parent_session`, resolved archive `parent`, `started_from`, `child_count`, counts and shape stats—excluding internal rebuild fields such as raw capture origins and parser versions)
 - `card` (the current card, or `null` when the session has no current card)

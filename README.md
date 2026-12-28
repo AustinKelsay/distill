@@ -116,6 +116,12 @@ Press **⌘F** on macOS or **Ctrl+F** on Linux to focus search in Findings, Sess
 
 `distill <command> --help` lists every flag. `list`, `search`, `tags` and `read` answer only a caller named with `--provider` (or `DISTILL_PROVIDER`; local programs with no remote model use `--provider local`). Session text and secret values reach a caller only through the read path: `list`, `read`, `search`, `tags`, `reveal collect`, the app, the MCP tools, and the tick's model steps. Two other ways out of the home are not reads, and no caller gets text from them: a backup carries the backup set encrypted on this machine (ADR 0009), and a linked machine's capture export carries its raw captures to its primary machine over SSH (ADR 0010).
 
+### Structured search for tools
+
+Use `distill search --format structured --provider local --placeholders all --normalize-paths -- "sqlite"` for a versioned JSON page with ranked session keys, current cards or openings, scan coverage and matching event numbers. Use `local` only for a local, non-model program. For an agent, name its actual provider and model. [Structured search](docs/structured-search.md) shows how to reopen a match safely. Plain text and the existing `--json` text wrapper are unchanged.
+
+Passage links can survive new turns by comparing the passage revision with a fresh single-event read. To keep these records out of an ordinary file index, use `distill --json harnesses --roots-only` privately to find the storage locations to exclude. This reads configuration without walking sessions.
+
 ## The MCP server
 
 `distill-mcp` speaks MCP over stdio, opens no network port, and reads the home from `DISTILL_HOME` or `~/distill`. Its tools are `search_sessions`, `list_sessions`, `list_tags`, `read_session`, `list_findings`, `request_reveal` and `collect_reveal`.
