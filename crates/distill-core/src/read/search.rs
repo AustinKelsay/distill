@@ -423,6 +423,7 @@ pub struct SearchMatch {
 #[derive(Debug, Serialize)]
 pub struct SearchPassage {
     pub event: u64,
+    pub revision: String,
     pub kind: EventKind,
     pub position: PassagePosition,
     pub text: String,
@@ -496,19 +497,27 @@ pub fn search_structured(
             } else {
                 None
             };
-            let passage = passage(&record.events, None, &ranked.words, &row.matched.events).map(
-                |(p, start_char)| SearchPassage {
-                    event: p.event,
-                    kind: p.kind,
-                    position: PassagePosition {
-                        field: p.field,
-                        start_char,
-                    },
-                    text: p.text,
-                    cut_before: p.cut_before,
-                    cut_after: p.cut_after,
-                },
-            );
+            let passage = passage(&record.events, None, &ranked.words, &row.matched.events)
+                .map(|(p, start_char)| -> Result<SearchPassage> {
+                    let event = record
+                        .events
+                        .iter()
+                        .find(|event| event.seq == p.event)
+                        .ok_or_else(|| anyhow::anyhow!("missing passage event"))?;
+                    Ok(SearchPassage {
+                        event: p.event,
+                        revision: super::event_revision_for(&record.session, event)?,
+                        kind: p.kind,
+                        position: PassagePosition {
+                            field: p.field,
+                            start_char,
+                        },
+                        text: p.text,
+                        cut_before: p.cut_before,
+                        cut_after: p.cut_after,
+                    })
+                })
+                .transpose()?;
             matches.push(SearchMatch {
                 session: record.session,
                 revision: record.revision,

@@ -120,6 +120,8 @@ Press **⌘F** on macOS or **Ctrl+F** on Linux to focus search in Findings, Sess
 
 Use `distill search --format structured --provider local --placeholders all --normalize-paths -- "sqlite"` for a versioned JSON page with ranked session keys, current cards or openings, scan coverage and matching event numbers. Use `local` only for a local, non-model program. For an agent, name its actual provider and model. [Structured search](docs/structured-search.md) shows how to reopen a match safely. Plain text and the existing `--json` text wrapper are unchanged.
 
+Passage links can survive new turns by comparing the passage revision with a fresh single-event read. To keep these records out of an ordinary file index, use `distill --json harnesses --roots-only` privately to find the storage locations to exclude. This reads configuration without walking sessions.
+
 ## The MCP server
 
 `distill-mcp` speaks MCP over stdio, opens no network port, and reads the home from `DISTILL_HOME` or `~/distill`. Its tools are `search_sessions`, `list_sessions`, `list_tags`, `read_session`, `list_findings`, `request_reveal` and `collect_reveal`.

@@ -39,7 +39,7 @@ What DISTILL does not do, or does only partly. Update this page when a change ad
 
 ## Search
 
-- Structured search checks stored scans only on the requested page. Missing, outdated or inconsistent scans count toward `withheld` instead of returning a session. A page can be empty and still have a `next` offset. The revision identifies the session’s events and current card. An append can invalidate a saved reference. Repeat the search before displaying changed evidence. As with structured reads, masking is best effort and machine and session identifiers remain visible to trusted callers.
+- Structured search checks stored scans only on the requested page. Missing, outdated or inconsistent scans count toward `withheld` instead of returning a session. A page can be empty and still have a `next` offset. An append can invalidate a whole-session revision. [Passage revisions](structured-search.md#open-a-passage) survive unrelated turns and change when the selected event or its masking changes. Recheck each read. Masking is best effort and machine and session identifiers remain visible to trusted callers.
 
 - Words longer than 64 characters are not indexed, and there is no phrase or prefix search.
 - Words inside encoded data are not indexed: a run of at least 100 bytes of base64's characters (letters, digits, `+`, `/`, `=`, `_`, `-`) with a digit in it (#154). On the owner's archive that was half of the tool output and 97% of the distinct words. A token that long without a `.`, a space or another separator, such as a long hex string, is not found either.

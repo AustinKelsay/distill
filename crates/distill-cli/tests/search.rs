@@ -513,6 +513,58 @@ fn a_changed_session_invalidates_a_saved_revision() {
 }
 
 #[test]
+fn a_saved_event_survives_new_turns_but_changes_with_the_exchange() {
+    let m = Machine::new(&sessions());
+    let find = || {
+        let page: serde_json::Value = serde_json::from_str(&m.ok(&[
+            "search",
+            "--format",
+            "structured",
+            "--provider",
+            "local",
+            "panicked",
+        ]))
+        .unwrap();
+        page["matches"][0]["passage"]["revision"].clone()
+    };
+    let read = || {
+        let row: serde_json::Value = serde_json::from_str(&m.ok(&[
+            "read",
+            "--format",
+            "jsonl",
+            "--provider",
+            "local",
+            "--from",
+            "2",
+            "--to",
+            "2",
+            "claude-code/s1",
+        ]))
+        .unwrap();
+        row["event_revision"].clone()
+    };
+    let original = find();
+    assert!(original.as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(read(), original);
+    let path = m._tmp.path().join("claude/proj/s1.jsonl");
+    let mut body = sessions()[0].1.clone();
+    body.push_str(r#"{"type":"user","timestamp":"2026-11-01T11:00:00Z","message":{"role":"user","content":"A new question"}}"#);
+    fs::write(&path, &body).unwrap();
+    m.ok(&["tick"]);
+    assert_eq!(find(), original);
+    assert_eq!(read(), original);
+    fs::write(
+        path,
+        body.replace("overflow_check", "a new location in the code"),
+    )
+    .unwrap();
+    m.ok(&["tick"]);
+    let edited = find();
+    assert_ne!(edited, original);
+    assert_eq!(read(), edited);
+}
+
+#[test]
 fn a_non_timestamp_in_harness_metadata_is_not_a_display_date() {
     let m = Machine::new(&[(
         "demo",
@@ -538,4 +590,26 @@ fn a_non_timestamp_in_harness_metadata_is_not_a_display_date() {
     assert_eq!(page["matches"][0]["session"], "claude-code/demo");
     assert!(page["matches"][0]["started_at"].is_null());
     assert!(!page.to_string().contains("author@example.test"));
+}
+
+#[test]
+fn roots_only_reports_custom_storage_without_session_data_and_rejects_invalid_config() {
+    let machine = Machine::new(&sessions());
+    let args = ["--json", "harnesses", "--roots-only"];
+    let raw = machine.ok(&args);
+    let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(result["home"], machine.home.to_str().unwrap());
+    let roots = result["roots"].as_array().unwrap();
+    assert!(roots.contains(&serde_json::json!(machine._tmp.path().join("claude"))));
+    assert!(roots.contains(&serde_json::json!(machine.user.join(".codex/sessions"))));
+    assert!(roots.contains(&serde_json::json!(
+        machine.user.join(".local/share/opencode/tool-output")
+    )));
+    assert!(!raw.contains("fix the failing test") && !raw.contains("s1.jsonl"));
+    fs::write(machine.home.join("config.toml"), "malformed = [").unwrap();
+    let (ok, out, _) = machine.run(&args);
+    assert!(
+        !ok && out.is_empty(),
+        "never silently replace invalid roots with defaults"
+    );
 }

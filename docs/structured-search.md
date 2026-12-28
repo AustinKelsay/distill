@@ -16,7 +16,7 @@ This is a synthetic page with one direct match and one generated card match. Rev
     {
       "session": "claude-code/example", "revision": "a1", "harness": "claude-code",
       "started_at": "2026-11-20T11:00:00Z", "opening": "Compare SQLite stores", "card": null,
-      "passage": {"event": 0, "kind": "user", "position": {"field": "text", "start_char": 0}, "text": "Compare SQLite stores", "cut_before": false, "cut_after": false},
+      "passage": {"event": 0, "revision": "e1", "kind": "user", "position": {"field": "text", "start_char": 0}, "text": "Compare SQLite stores", "cut_before": false, "cut_after": false},
       "scan_coverage": {"pattern_current": true, "model_details_current": false, "model_details_scope": "written_only"}
     },
     {
@@ -41,6 +41,15 @@ This is a synthetic page with one direct match and one generated card match. Rev
 distill read --format jsonl --provider local --placeholders all --normalize-paths --from 0 --to 0 -- claude-code/example
 ```
 
-Check the schema version, session key and revision against the match before showing the response. All event ranges of a session share the same revision. Repeat the search on a mismatch or when an older reader omits the revision. Revisions identify the events and current card, not access rights. Check permission again on every read. See [ADR 0011](adr/0011-structured-reads-through-the-read-path.md) for the structured read contract.
+Always make a fresh authorized read using the same masking options. Before displaying the response, verify the schema version, the exact machine-qualified session key and the event number.
+
+- For a new passage link, save `passage.revision`. Request that single event with identical `--from` and `--to` values. Compare the response's `event_revision` to the saved passage revision. Later turns and card generation leave the link valid when the masked exchange is unchanged. A missing or different event revision requires a new search. Never fall back to the session revision for this link.
+- The top-level `revision` still identifies the events and current card across all ranges. Use it for a whole-session snapshot or a legacy link that only has this revision. An append can invalidate such a link. An old session revision alone cannot prove which event was originally shown.
+
+Revisions grant no access. See [ADR 0011](adr/0011-structured-reads-through-the-read-path.md) for the structured read contract.
 
 For a long message, open the same event with the same masking options. Use `passage.position.start_char` to find the beginning of the displayed passage in the masked field, counting Unicode scalar values from zero. For `field: "text"`, use the event's text. For `field: "input"`, start at the tool input and follow the zero-based positions in `path` through arrays and object members in wire order. Use the last member's name when `key` is true, otherwise its string value. These coordinates let a client save a reference without storing any of the message, tool arguments or keys.
+
+## Keep ordinary folder searches separate
+
+An owner setting up a local index can run `distill --json harnesses --roots-only` privately. It returns the resolved archive setting in `home` and configured or default harness paths in `roots`, including disabled harnesses and OpenCode tool outputs. It reads the configuration without enumerating sessions. Missing or malformed configuration fails the command. Treat these paths as private. Include any separate exports and copies when configuring the folder index. This check leaves capture, scans, model access and indexing unchanged.

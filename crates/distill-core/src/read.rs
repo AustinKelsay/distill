@@ -574,6 +574,10 @@ pub struct StructuredSession {
     /// Opaque version of the events and current card, independent of the requested range.
     #[serde(default)]
     pub revision: String,
+    /// Present for an exact one-event range. Unrelated turns and card generation
+    /// do not change this identifier for the masked exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_revision: Option<String>,
     pub session: String,
     pub facts: StructuredFacts,
     pub card: Option<StructuredCard>,
@@ -1409,10 +1413,16 @@ fn prepare_structured_locked(
         steward: facts.steward,
         mirror: facts.mirror,
     };
+    let session = facts.key();
+    let event_revision = match (options.range.from, options.range.to, masked.as_slice()) {
+        (Some(from), Some(to), [event]) if from == to => Some(event_revision_for(&session, event)?),
+        _ => None,
+    };
     Ok(Ok(StructuredSession {
         schema_version: STRUCTURED_SCHEMA_VERSION,
         revision,
-        session: facts.key(),
+        event_revision,
+        session,
         facts: wire_facts,
         card,
         events: masked,
@@ -1424,6 +1434,30 @@ fn prepare_structured_locked(
         children: None,
         withheld_children: 0,
     }))
+}
+
+/// Bind the event to its archive identity, position, speaker and masked content.
+/// Stream into the digest so a large tool result needs no second copy.
+fn event_revision_for(session: &str, event: &Event) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            "event-v1",
+            session,
+            event.seq,
+            event.kind,
+            &event.ts,
+            &event.text,
+            &event.tool,
+            &event.call_id,
+            &event.input,
+            event.is_error,
+            &event.model,
+        ),
+    )?;
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Replace any detected secrets in free-text session facts (`project`, `git_branch`) with their
