@@ -385,7 +385,10 @@ fn serve(
                     && full.len() > budget
                 {
                     let mut written: Vec<Event> = masked.into_iter().filter(is_written).collect();
-                    if !written.is_empty() {
+                    if written
+                        .iter()
+                        .any(|e| e.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                    {
                         written.iter_mut().for_each(|e| e.input = None);
                         seen.events = written.len() as u64;
                         return Ok(Read::Text(render(
