@@ -1197,6 +1197,131 @@ fn a_long_session_is_cut_in_the_middle_keeping_its_start_and_its_closing_notice(
 }
 
 #[test]
+fn a_long_tool_heavy_session_keeps_its_middle_conversation_by_dropping_tool_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().join("home"));
+    home.ensure().unwrap();
+
+    let early_tool = "test pass line ".repeat(1150);
+    let late_tool = "cleanup log line ".repeat(560);
+    let lines = [
+        serde_json::json!({
+            "type": "user", "cwd": "/work/app", "timestamp": "2026-11-10T10:00:00Z",
+            "message": {"role": "user", "content": "Ship the billing migration to prod and confirm."}
+        }),
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-11-10T10:01:00Z",
+            "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test", "stdout_capture": early_tool}},
+                {"type": "text", "text": "Initial migration checks passed and deployed to prod."}
+            ]}
+        }),
+        serde_json::json!({
+            "type": "user", "timestamp": "2026-11-10T10:05:00Z",
+            "message": {"role": "user", "content": "STOP — revert the billing migration immediately! Prod checkout broke, mark the rollout FAILED."}
+        }),
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-11-10T10:06:00Z",
+            "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "text", "text": "Reverted the billing migration and rolled prod back; rollout failed."}
+            ]}
+        }),
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-11-10T10:08:00Z",
+            "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "cleanup", "stdout_capture": late_tool}},
+                {"type": "text", "text": "Temporary scratch files cleaned up."}
+            ]}
+        }),
+    ];
+    let raw: String = lines.iter().map(|v| format!("{v}\n")).collect();
+
+    let mut a = Archive::open(&home).unwrap();
+    a.put(
+        Harness::ClaudeCode,
+        "/s/proj/long-rev.jsonl",
+        "1",
+        raw.as_bytes(),
+    )
+    .unwrap();
+    drop(a);
+    crate::parse::parse_all(&home, false).unwrap();
+
+    let mut config = Config {
+        harnesses: vec![],
+        ..Default::default()
+    };
+    config.steward.card_model = Some(MODEL.into());
+    config.save(&home.config_path()).unwrap();
+
+    let fake = model(|_, _| reply("Billing migration"));
+    let r = write(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
+    assert_eq!((r.written, r.failed), (1, 0), "{r:?}");
+
+    let Call::Generate { prompt, .. } = &fake.calls()[0] else {
+        panic!()
+    };
+    let session = &prompt[PROMPT.len()..];
+    assert!(session.contains("revert the billing migration immediately"));
+    assert!(!session.contains(" left out …]"));
+    assert!(!session.contains("test pass line"));
+    assert!(!session.contains("cleanup log line"));
+
+    // Only one read-log entry is written for the card.
+    let log = crate::readlog::list(&home, None, usize::MAX).unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+}
+
+#[test]
+fn a_short_session_still_keeps_tool_input_for_its_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().join("home"));
+    home.ensure().unwrap();
+
+    let lines = [
+        serde_json::json!({
+            "type": "user", "cwd": "/work/app", "timestamp": "2026-11-10T10:00:00Z",
+            "message": {"role": "user", "content": "Run the linter."}
+        }),
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-11-10T10:01:00Z",
+            "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo clippy --all-targets"}},
+                {"type": "text", "text": "Clippy passed."}
+            ]}
+        }),
+    ];
+    let raw: String = lines.iter().map(|v| format!("{v}\n")).collect();
+
+    let mut a = Archive::open(&home).unwrap();
+    a.put(
+        Harness::ClaudeCode,
+        "/s/proj/short-tool.jsonl",
+        "1",
+        raw.as_bytes(),
+    )
+    .unwrap();
+    drop(a);
+    crate::parse::parse_all(&home, false).unwrap();
+
+    let mut config = Config {
+        harnesses: vec![],
+        ..Default::default()
+    };
+    config.steward.card_model = Some(MODEL.into());
+    config.save(&home.config_path()).unwrap();
+
+    let fake = model(|_, _| reply("Run linter"));
+    let r = write(&home, &config, &fake.runtime(), Deadline::NONE).unwrap();
+    assert_eq!((r.written, r.failed), (1, 0), "{r:?}");
+
+    let Call::Generate { prompt, .. } = &fake.calls()[0] else {
+        panic!()
+    };
+    assert!(prompt.contains("cargo clippy --all-targets"));
+}
+
+#[test]
 fn a_tag_with_a_finding_in_it_is_shown_as_written_and_its_finding_follows_it() {
     use crate::findings::CardFinding;
     let finding = |field: &str| CardFinding {

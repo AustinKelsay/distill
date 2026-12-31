@@ -146,12 +146,36 @@ pub(crate) fn read_written(
     )
 }
 
+/// Like [`read`] of the whole session for card generation: serves all events when the rendered
+/// text fits within `budget`, and otherwise drops tool calls, tool output, reasoning and system
+/// text so the written conversation stays whole whenever it fits (falling back to all events only
+/// when the session has no written messages).
+pub(crate) fn read_for_card(
+    home: &Home,
+    runtime: &LocalRuntime,
+    reader: &Caller,
+    session: &str,
+    budget: usize,
+) -> Result<Read> {
+    read_events(
+        home,
+        runtime,
+        reader,
+        session,
+        Range::default(),
+        Events::Card { budget },
+        PlaceholderMode::SecretsOnly,
+    )
+}
+
 /// Which of a session's events a read serves.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Events {
     All,
     /// The owner's and the agent's messages.
     Written,
+    /// All events if rendered within `budget`, else written messages only (when non-empty).
+    Card { budget: usize },
 }
 
 fn read_events(
@@ -279,13 +303,12 @@ fn serve(
     };
     let in_range =
         |seq: u64| range.from.is_none_or(|f| seq >= f) && range.to.is_none_or(|t| seq <= t);
-    let written = |e: &Event| {
-        which == Events::All
-            || (matches!(e.kind, EventKind::User | EventKind::Assistant) && e.text.is_some())
-    };
+    let is_written =
+        |e: &Event| matches!(e.kind, EventKind::User | EventKind::Assistant) && e.text.is_some();
+    let keep = |e: &Event| which != Events::Written || is_written(e);
     let events: Vec<Event> = all_events
         .into_iter()
-        .filter(|e| in_range(e.seq) && written(e))
+        .filter(|e| in_range(e.seq) && keep(e))
         .collect();
     seen.events = events.len() as u64;
     Ok(match reader {
@@ -355,7 +378,24 @@ fn serve(
                         None,
                     )
                 });
-                Read::Text(render(&facts, project.as_deref(), &masked, total))
+                let full = render(&facts, project.as_deref(), &masked, total);
+                if let Events::Card { budget } = which
+                    && full.len() > budget
+                {
+                    let mut written: Vec<Event> =
+                        masked.into_iter().filter(is_written).collect();
+                    if !written.is_empty() {
+                        written.iter_mut().for_each(|e| e.input = None);
+                        seen.events = written.len() as u64;
+                        return Ok(Read::Text(render(
+                            &facts,
+                            project.as_deref(),
+                            &written,
+                            total,
+                        )));
+                    }
+                }
+                Read::Text(full)
             }
         }
     })
