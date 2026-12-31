@@ -175,7 +175,9 @@ enum Events {
     /// The owner's and the agent's messages.
     Written,
     /// All events if rendered within `budget`, else written messages only (when non-empty).
-    Card { budget: usize },
+    Card {
+        budget: usize,
+    },
 }
 
 fn read_events(
@@ -382,8 +384,7 @@ fn serve(
                 if let Events::Card { budget } = which
                     && full.len() > budget
                 {
-                    let mut written: Vec<Event> =
-                        masked.into_iter().filter(is_written).collect();
+                    let mut written: Vec<Event> = masked.into_iter().filter(is_written).collect();
                     if !written.is_empty() {
                         written.iter_mut().for_each(|e| e.input = None);
                         seen.events = written.len() as u64;
